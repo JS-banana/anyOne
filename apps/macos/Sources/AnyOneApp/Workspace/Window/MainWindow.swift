@@ -31,7 +31,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var sidebarCollapseObservation: NSKeyValueObservation?
   private(set) var snapshotValue: WorkspaceSnapshot?
   private var directoryChecks = WorkspaceDirectoryChecks()
-  private(set) var selection: UUID?
+  private(set) var selection: UUID? {
+    didSet { if selection != oldValue { clearCopyConfirmation() } }
+  }
   private(set) var selectionRevision: UInt64 = 0
   private(set) var workspace: WorkspaceRuntime?
   var onOpenSettings: ((SettingsDestination) -> Void)?
@@ -63,6 +65,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var historyReopening = false
   private let historyButton = HoverIconButton(
     symbol: "clock.arrow.circlepath", accessibilityDescription: "历史会话")
+  private let writePathToPasteboard: (String) -> Bool
   private var copyNoticeTask: Task<Void, Never>?
   private var expandedGitProjects: Set<Int64> = []
   private var gitSelection: UUID?
@@ -103,6 +106,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   init(
     size: NSSize, terminal: TerminalView? = nil, instance: WorkspaceInstance = .standard,
     submitSubcallCommand: SubmitSubcallCommand? = nil,
+    writePathToPasteboard: @escaping (String) -> Bool = { copyWorkspacePath($0) },
     nativeWindow: WorkspaceWindow? = nil, titleClock: @escaping () -> Date = Date.init
   ) {
     window =
@@ -113,6 +117,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         backing: .buffered, defer: false)
     self.terminal = terminal
     self.submitSubcallCommand = submitSubcallCommand
+    self.writePathToPasteboard = writePathToPasteboard
     clock = titleClock
     super.init()
     window.delegate = self
@@ -509,7 +514,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let path = directory.path
     switch action {
     case .copy:
-      if copyWorkspacePath(path) { showCopyConfirmation() }
+      copyDirectoryPath(directory)
       return
     case .launch:
       guard canOpenDirectoryPanel else { return }
@@ -521,6 +526,41 @@ final class MainWindow: NSObject, NSWindowDelegate {
     case .reveal: break
     }
     revealDirectory(path) { $0.titleContent.directory?.hasSameDestination(as: directory) == true }
+  }
+
+  func copyDirectoryPath(_ directory: WorkspaceDirectory, fromProject name: String? = nil) {
+    clearCopyConfirmation()
+    guard writePathToPasteboard(directory.path) else { return }
+    // Animate success and expiry, never cancellation alongside a new path.
+    let animation = MotionTokens.animation(.confirmation, reduceMotion: MotionTokens.reduceMotion)
+    let label: String
+    if titleContent.directory?.hasSameDestination(as: directory) == true {
+      withAnimation(animation) { titleBarState.copiedDirectory = directory }
+      label = WorkspaceTitleBarState.copyLabel
+    } else if let name {
+      withAnimation(animation) { sidebarState.copiedRoot = directory }
+      label = "已拷贝「\(name)」的项目根路径"
+    } else {
+      return
+    }
+    NSAccessibility.post(
+      element: window, notification: .announcementRequested,
+      userInfo: [
+        .announcement: label, .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+      ])
+    copyNoticeTask = Task { @MainActor [weak self] in
+      do { try await Task.sleep(for: MotionTokens.confirmationDwell) } catch { return }
+      guard !Task.isCancelled else { return }
+      withAnimation(animation) { self?.clearCopyConfirmation() }
+    }
+  }
+
+  private func clearCopyConfirmation() {
+    guard let task = copyNoticeTask else { return }
+    task.cancel()
+    copyNoticeTask = nil
+    titleBarState.copiedDirectory = nil
+    sidebarState.copiedRoot = nil
   }
 
   func revealDirectory(_ path: String, whileCurrent: @escaping (MainWindow) -> Bool) {
@@ -545,6 +585,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
       project: project, session: selectedSession, rootAliases: directoryChecks.rootAliases,
       subscriptions: subscriptions, launchDirectory: project.flatMap { launchDirectory(for: $0.id) }
     )
+    if copyNoticeTask != nil, let previous = titleContent.directory,
+      content.directory?.hasSameDestination(as: previous) != true
+    {
+      clearCopyConfirmation()
+    }
     if titleBarState.content != content { titleBarState.content = content }
     let balances = subscriptions.lowBalances(
       in: snapshotValue?.sessions ?? [], excluding: selection)
@@ -854,6 +899,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let previous = snapshotValue
     let preferredProject = selectedSession?.projectID
     snapshotValue = snapshot
+    if let copied = sidebarState.copiedRoot,
+      !snapshot.projects.contains(where: {
+        $0.id == copied.projectID && $0.root.utf8.elementsEqual(copied.root.utf8)
+      })
+    {
+      clearCopyConfirmation()
+    }
     if let picked = sidebarState.pickedDirectory,
       !snapshot.projects.contains(where: {
         $0.id == picked.project && $0.root.utf8.elementsEqual(picked.root.utf8)
@@ -1035,8 +1087,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         self.selectSession(current.id, viaActivity: self.activityDetail == drawer.call.id)
       }
     }
-    drawer.onClose = { [weak self] in self?.closeSubcallDrawer(animated: true) }
-    drawer.onAutoClose = { [weak self] in self?.closeSubcallDrawer(animated: false) }
+    drawer.onClose = { [weak self] in self?.closeSubcallDrawer() }
     drawer.onStream = { [weak self] stream in self?.drawers.followLog(stream) }
     drawer.onTimeline = { [weak self] in self?.drawers.followTimeline() }
     drawer.onNewSession = { [weak self] sender in
@@ -1068,12 +1119,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     guard let drawer = subcallDrawer, drawer.window === window, isWindowVisible,
       !drawer.isHiddenOrHasHiddenAncestor, !drawer.visibleRect.isEmpty, subcallDrawerHasFocus
     else { return false }
-    closeSubcallDrawer(animated: true)
+    closeSubcallDrawer()
     return true
   }
 
-  private func closeSubcallDrawer(restoreFocus: Bool = true, animated: Bool = false) {
-    if !animated { terminalPane.clearDrawerGhost() }
+  private func closeSubcallDrawer(restoreFocus: Bool = true) {
     guard subcallDrawer != nil else { return }
     if activityDetail != nil {
       activityDetail = nil
@@ -1085,7 +1135,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if launchPopover?.state.fromSubcall == true { closePicker() }
     drawers.close()
     sidebarState.viewedSubcallID = nil
-    terminalPane.showDrawer(nil, animated: animated)
+    terminalPane.showDrawer(nil)
     if restoreFocus { restoreTerminalFocusIfNeeded() }
     updateTimeRefresh()
   }
@@ -1168,7 +1218,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
         confirmRecovery
         ? .confirmed
         : session.lifecycle == AnyoneDormant.rawValue && !session.adopted ? .ifNeeded : .never
-      terminalPane.clearDrawerGhost()
       terminal?.bind(to: id, recovery: recovery)
       updateWorkspacePresentation()
       if let history = historyPopover, previousProject != session.projectID {
@@ -1628,27 +1677,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     companion.updateFlow()
     companion.retryRecap()
   }
-  func showCopyConfirmation(_ label: String = "已拷贝路径") {
-    copyNoticeTask?.cancel()
-    titleBarState.copyNotice = label
-    NSAccessibility.post(
-      element: window, notification: .announcementRequested,
-      userInfo: [
-        .announcement: label, .priority: NSAccessibilityPriorityLevel.medium.rawValue,
-      ])
-    copyNoticeTask = Task { @MainActor [weak self] in
-      do { try await Task.sleep(for: MotionTokens.confirmationDwell) } catch { return }
-      self?.titleBarState.copyNotice = nil
-      self?.copyNoticeTask = nil
-    }
-  }
 
   func windowDidResignKey(_ notification: Notification) {
     stopReading()
     window.draggingSelection = false
-    copyNoticeTask?.cancel()
-    copyNoticeTask = nil
-    titleBarState.copyNotice = nil
+    clearCopyConfirmation()
     companion.dismissNotice()
     companion.stopFlow()
     sidebarState.watchSubcalls(of: nil)
@@ -1668,9 +1701,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func windowDidDeminiaturize(_ notification: Notification) { updateWindowVisibility() }
 
   func windowWillClose(_ notification: Notification) {
-    copyNoticeTask?.cancel()
-    copyNoticeTask = nil
-    titleBarState.copyNotice = nil
+    clearCopyConfirmation()
     findBar.dismiss(restoreFocus: false)
     panels.close(.activity)
     companion.dismissNotice()

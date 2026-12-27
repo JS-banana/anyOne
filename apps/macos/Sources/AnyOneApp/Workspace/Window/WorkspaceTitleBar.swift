@@ -127,7 +127,13 @@ final class WorkspaceTitleBarState {
   var activity: WorkspaceSidebarContent.Activity.Badge?
   var backTitle: String?
   var backIssue: String?
-  var copyNotice: String?
+  static let copyLabel = "已拷贝路径"
+  var copiedDirectory: WorkspaceDirectory?
+  var copyNotice: String? {
+    guard let copiedDirectory, content.directory?.hasSameDestination(as: copiedDirectory) == true
+    else { return nil }
+    return Self.copyLabel
+  }
   var searching = false
   var hasTerminal = false
   @ObservationIgnored var openActivity: () -> Void = {}
@@ -206,7 +212,8 @@ struct WorkspaceTitleBar: View {
         if let name = content.project {
           let returning = backTitle != nil || backIssue != nil
           let expanded = slots.pathWidth >= 396
-          let noticeRoom: CGFloat = state.copyNotice == nil ? 0 : 96
+          let notice = state.copyNotice
+          let noticeRoom: CGFloat = notice == nil ? 0 : 96
           let pathWidth = max(
             0, slots.pathWidth - (returning ? (expanded ? 132 : 34) : 0) - noticeRoom)
           HStack(spacing: 6) {
@@ -239,7 +246,7 @@ struct WorkspaceTitleBar: View {
               .help("\(hint)（⌘[）")
             }
             path(name, available: pathWidth)
-            if let notice = state.copyNotice {
+            if let notice {
               copyConfirmationPill(notice)
                 .transition(
                   reduceMotion
@@ -247,10 +254,6 @@ struct WorkspaceTitleBar: View {
                     : .opacity.combined(with: .scale(scale: 0.95)))
             }
           }
-          .animation(
-            MotionTokens.animation(.confirmation, reduceMotion: reduceMotion),
-            value: state.copyNotice
-          )
           .frame(width: slots.pathWidth, alignment: .leading)
           .padding(.leading, slots.leading)
         }

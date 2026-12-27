@@ -111,17 +111,18 @@ extension MainWindow {
   ) {
     let id = group.id
     let root = group.root
-    func current(_ main: MainWindow) -> Bool {
-      main.snapshotValue?.projects.contains {
+    func current(_ main: MainWindow) -> WorkspaceSnapshot.Project? {
+      main.snapshotValue?.projects.first {
         $0.id == id && $0.root.utf8.elementsEqual(root.utf8)
-      } == true
+      }
     }
-    guard current(self), canOpenDirectoryPanel else { return }
+    guard let project = current(self), canOpenDirectoryPanel else { return }
     switch action {
     case .chooseDirectory: projectPlus(id, chooseFolder: true)
-    case .reveal: revealDirectory(root, whileCurrent: current)
+    case .reveal: revealDirectory(root) { current($0) != nil }
     case .copy:
-      if copyWorkspacePath(root) { showCopyConfirmation() }
+      guard let directory = WorkspaceDirectory(project: project, session: nil) else { return }
+      copyDirectoryPath(directory, fromProject: project.name)
     case .archive: archiveFinished(group)
     case .remove: removeProject(id)
     }

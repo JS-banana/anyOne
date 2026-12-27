@@ -470,11 +470,16 @@ extension WorkspaceIntegrationTests {
       native.setContentSize(NSSize(width: 720, height: 440))
       native.contentView?.layoutSubtreeIfNeeded()
       try await poll { workspace.snapshot?.sessions.first?.visible == false }
-      // The fixture echoes bytes with tee. Move the cursor off the first line
-      // so a previously painted frame cannot satisfy the check after reveal.
+      // Wrap a line in the echo fixture to check the restored grid as well as
+      // distinguishing the revealed cursor from a previously painted frame.
       let input = try #require(terminal.inputSession)
-      await onUtility { input.send(.text("\r\n\r\nrevealed")) }
-      pane.showDrawer(nil)
+      let line = String(repeating: "x", count: 240)
+      await onUtility { input.send(.text("\r\n" + line + "\r\nrevealed")) }
+      let content = try #require(drawer.superview)
+      pane.showDrawer(nil, animated: true)
+      #expect(drawer.superview == nil && !terminal.coveredByDetails)
+      #expect(
+        content.layer?.sublayers?.contains { $0.animation(forKey: "subcall.exit") != nil } != true)
       try await poll { workspace.snapshot?.sessions.first?.visible == true }
       #expect(terminal.inputSession?.id == core && terminal.frame == original)
       let scale = native.backingScaleFactor
@@ -500,6 +505,13 @@ extension WorkspaceIntegrationTests {
       } catch WorkspaceTestError.timeout {
         Issue.record("The revealed PTY did not paint its new cursor position")
       }
+      let metrics = try #require(terminal.cursor?.metrics)
+      let grid = metrics.grid(pixelWidth: descriptor.width, pixelHeight: descriptor.height)
+      let runtime = try #require(workspace.terminalRuntime)
+      let text = await onUtility { screenText(runtime.raw, core) }
+      let rows = try #require(text).split(separator: "\n", omittingEmptySubsequences: false)
+      #expect(rows.count == Int(grid.rows))
+      #expect(rows.contains(line.prefix(Int(grid.cols))))
     }
   }
 

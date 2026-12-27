@@ -9,6 +9,13 @@ final class SidebarState {
     let cwd: String
   }
   var pickedDirectory: PickedDirectory?
+  var copiedRoot: WorkspaceDirectory?
+
+  func confirmsRootCopy(for group: WorkspaceSidebarContent.Group) -> Bool {
+    guard let copiedRoot else { return false }
+    return copiedRoot.projectID == group.id && copiedRoot.path.utf8.elementsEqual(group.root.utf8)
+  }
+
   var content = WorkspaceSidebarContent() {
     didSet {
       if oldValue.selected != content.selected { revealSelection() }
@@ -610,6 +617,7 @@ struct WorkspaceSidebar: View {
         ProjectHeaderView(
           group: group,
           folderAccent: folderAccent,
+          copiedRoot: state.confirmsRootCopy(for: group),
           active: active,
           branch: inline ? branch : nil,
           fullBranch: branch,
@@ -1017,6 +1025,7 @@ private struct ProjectHeaderView<MenuContent: View>: View {
   enum ActionFocus { case terminal, newSession }
   let group: WorkspaceSidebarContent.Group
   let folderAccent: Color
+  let copiedRoot: Bool
   let active: Bool
   let branch: String?
   let fullBranch: String?
@@ -1052,9 +1061,9 @@ private struct ProjectHeaderView<MenuContent: View>: View {
             .frame(width: 12)
             .foregroundStyle(DesignTokens.Text.tertiary.color)
             .opacity(group.sessions.isEmpty && !hasBody ? 0.3 : 1)
-          Image(systemName: "folder")
+          Image(systemName: copiedRoot ? "checkmark.circle.fill" : "folder")
             .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(folderAccent)
+            .foregroundStyle(copiedRoot ? DesignTokens.Semantic.success.color : folderAccent)
             .frame(width: 14)
           Text(group.name)
             .font(.system(size: 13, weight: .semibold))
@@ -1093,13 +1102,15 @@ private struct ProjectHeaderView<MenuContent: View>: View {
       .accessibilityValue(
         [
           group.collapsed ? "已折叠" : "已展开", fullBranch.map { "\(group.git.scope) 分支 \($0)" },
-          pointDetail, WorkspaceDirectory.display(group.root),
+          pointDetail, copiedRoot ? "已拷贝项目根路径" : WorkspaceDirectory.display(group.root),
         ]
         .compactMap { $0 }.joined(separator: "，")
       )
       .help(
-        [group.name, fullBranch, WorkspaceDirectory.display(group.root)].compactMap { $0 }
-          .joined(separator: "\n"))
+        copiedRoot
+          ? "已拷贝项目根路径"
+          : [group.name, fullBranch, WorkspaceDirectory.display(group.root)].compactMap { $0 }
+            .joined(separator: "\n"))
 
       HStack(spacing: 1) {
         Button(action: newTerminal) {

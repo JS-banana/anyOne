@@ -31,7 +31,6 @@ final class WorkspaceTerminalPane: ThemePane {
   private let banner = NSStackView()
   private let bannerLine = ThemePane(DesignTokens.Stroke.hairline)
   private var currentNotice: WorkspacePresentation.Banner?
-  private weak var drawerGhost: CALayer?
 
   init() {
     super.init(DesignTokens.Surface.canvas)
@@ -99,13 +98,7 @@ final class WorkspaceTerminalPane: ThemePane {
     }
   }
 
-  func clearDrawerGhost() {
-    drawerGhost?.removeFromSuperlayer()
-    drawerGhost = nil
-  }
-
   func install(_ view: NSView) {
-    clearDrawerGhost()
     view.translatesAutoresizingMaskIntoConstraints = false
     if let cover = (agentEnd?.showsPage == true ? endHost : nil) ?? content.drawer {
       content.addSubview(view, positioned: .below, relativeTo: cover)
@@ -126,7 +119,6 @@ final class WorkspaceTerminalPane: ThemePane {
 
   func showEnd(_ end: AgentEnd?) {
     guard agentEnd != end else { return }
-    clearDrawerGhost()
     if let host = endHost {
       if host.superview === stack { stack.removeArrangedSubview(host) }
       host.removeFromSuperview()
@@ -159,48 +151,15 @@ final class WorkspaceTerminalPane: ThemePane {
   }
 
   func showDrawer(_ drawer: WorkspaceSubcallDrawer?, animated: Bool = false) {
-    drawerGhost?.removeFromSuperlayer()
-    drawerGhost = nil
-    let outgoing = content.drawer
-    let opening = outgoing == nil
-    let shouldAnimateExit =
-      animated && drawer == nil && outgoing != nil && window?.isVisible == true
-      && !MotionTokens.reduceMotion
-    let ghost = shouldAnimateExit ? outgoing.flatMap(makeDrawerGhost) : nil
-
-    // Detach the view synchronously so responder/layout invariants and tests
-    // observe `drawer.superview == nil` immediately on close.
-    outgoing?.removeFromSuperview()
+    let opening = content.drawer == nil
+    // Input resumes immediately. Even beside the terminal, a snapshot could
+    // cover the next cursor position as soon as the PTY produces output.
+    content.drawer?.layer?.removeAnimation(forKey: "subcall.arrival")
+    content.drawer?.removeFromSuperview()
     content.drawer = drawer
     if let drawer { content.addSubview(drawer, positioned: .above, relativeTo: nil) }
     content.needsLayout = true
     layoutSubtreeIfNeeded()
-
-    if let ghost {
-      content.wantsLayer = true
-      content.layer?.addSublayer(ghost)
-      drawerGhost = ghost
-      CATransaction.begin()
-      CATransaction.setCompletionBlock { [weak ghost] in
-        ghost?.removeFromSuperlayer()
-      }
-      let slide = CABasicAnimation(keyPath: "transform.translation.x")
-      slide.fromValue = 0
-      slide.toValue = 14
-      let fade = CABasicAnimation(keyPath: "opacity")
-      fade.fromValue = 1.0
-      fade.toValue = 0.0
-      let exit = CAAnimationGroup()
-      exit.animations = [slide, fade]
-      exit.duration = MotionTokens.panelExitDuration
-      exit.timingFunction = MotionTokens.timingFunction(.hover)
-      exit.preferredFrameRateRange = MotionTokens.interactiveFrameRate
-      exit.fillMode = .forwards
-      exit.isRemovedOnCompletion = false
-      ghost.add(exit, forKey: "subcall.exit")
-      CATransaction.commit()
-      return
-    }
 
     guard animated, opening, let layer = drawer?.layer, window?.isVisible == true,
       !MotionTokens.reduceMotion
@@ -218,19 +177,6 @@ final class WorkspaceTerminalPane: ThemePane {
     arrival.timingFunction = MotionTokens.timingFunction(.panel)
     arrival.preferredFrameRateRange = MotionTokens.interactiveFrameRate
     layer.add(arrival, forKey: "subcall.arrival")
-  }
-
-  private func makeDrawerGhost(_ view: NSView) -> CALayer? {
-    guard !view.isHidden, view.bounds.width > 0, view.bounds.height > 0,
-      let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
-    else { return nil }
-    view.cacheDisplay(in: view.bounds, to: rep)
-    guard let image = rep.cgImage else { return nil }
-    let ghost = CALayer()
-    ghost.frame = view.frame
-    ghost.contents = image
-    ghost.contentsScale = window?.backingScaleFactor ?? 2
-    return ghost
   }
 
   func canShowAutomatically(cursor: CGRect?) -> Bool {
@@ -320,11 +266,7 @@ private final class TerminalContent: NSView {
         let terminal = self.window?.firstResponder as? TerminalView,
         terminal.isDescendant(of: self)
       else { return }
-      if let autoClose = drawer.onAutoClose {
-        autoClose()
-      } else {
-        drawer.onClose?()
-      }
+      drawer.onClose?()
     }
   }
 }

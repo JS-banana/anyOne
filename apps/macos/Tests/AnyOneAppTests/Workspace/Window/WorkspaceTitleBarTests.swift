@@ -689,6 +689,113 @@ struct WorkspaceTitleBarTests {
     #expect(main.pathMenu()?.item(withTitle: "查看工作树改动") == nil)
   }
 
+  @Test func projectCopyConfirmsOnlyTheExactRootWithoutMovingFocus() throws {
+    _ = NSApplication.shared
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let terminal = TerminalView(argv: [])
+    let main = MainWindow(
+      size: .init(width: 900, height: 600), terminal: terminal,
+      writePathToPasteboard: { copyWorkspacePath($0, to: board) })
+    defer { main.window.close() }
+    let other = WorkspaceSnapshot.Project(id: 2, name: project.name, root: "/other/project")
+    let root = session("shell")
+    let checkout = session("shell", cwd: "/linked/project")
+    let snapshot = WorkspaceSnapshot.make(projects: [project, other], sessions: [root, checkout])
+    main.showSnapshot(snapshot, selected: root.id, collapsed: [2], now: now, preview: nil)
+    try #require(main.window.makeFirstResponder(terminal))
+    let revision = main.selectionRevision
+    let groups = main.sidebarState.content.groups
+    let active = try #require(groups.first { $0.id == project.id })
+    let background = try #require(groups.first { $0.id == other.id })
+    main.manageProject(active, .copy)
+    #expect(board.string(forType: .string) == project.root)
+    #expect(main.titleBarState.copyNotice == "已拷贝路径")
+    main.manageProject(background, .copy)
+    #expect(board.string(forType: .string) == other.root)
+    #expect(main.titleBarState.copyNotice == nil)
+    #expect(main.sidebarState.confirmsRootCopy(for: background))
+    #expect(!main.sidebarState.confirmsRootCopy(for: active))
+    #expect(main.selection == root.id && main.selectionRevision == revision)
+    #expect(main.window.firstResponder === terminal)
+
+    main.selectSession(checkout.id)
+    #expect(main.sidebarState.copiedRoot == nil)
+    main.manageProject(active, .copy)
+    #expect(board.string(forType: .string) == project.root)
+    #expect(main.titleContent.directory?.path == checkout.cwd)
+    #expect(main.titleBarState.copyNotice == nil)
+    #expect(main.sidebarState.confirmsRootCopy(for: active))
+    main.selectSession(root.id)
+    #expect(main.titleBarState.copyNotice == nil && main.sidebarState.copiedRoot == nil)
+
+    main.manageProject(background, .copy)
+    let marker = board.changeCount
+    let replaced = WorkspaceSnapshot.Project(id: other.id, name: other.name, root: "/new/project")
+    main.updateWorkspace(.make(projects: [project, replaced], sessions: snapshot.sessions))
+    main.manageProject(background, .copy)
+    #expect(board.changeCount == marker && main.sidebarState.copiedRoot == nil)
+  }
+
+  @Test func copyFeedbackTracksThePickedDirectoryWithoutASelectedSession() throws {
+    _ = NSApplication.shared
+    let main = MainWindow(
+      size: .init(width: 900, height: 600), writePathToPasteboard: { _ in true })
+    defer { main.window.close() }
+    let root = WorkspaceSnapshot.Project(id: 1, name: "café", root: "/caf\u{e9}")
+    main.updateWorkspace(.make(projects: [root, .init(id: 2, name: "B", root: "/b")]))
+    let group = try #require(main.sidebarState.content.groups.first)
+    main.manageProject(group, .copy)
+    #expect(main.titleBarState.copyNotice != nil)
+    // The displayed name is unchanged, but the copied bytes would differ.
+    main.sidebarState.pickedDirectory = .init(
+      project: root.id, root: root.root, cwd: "/cafe\u{301}")
+    main.updateTitle()
+    #expect(main.titleBarState.copiedDirectory == nil)
+    main.manageProject(group, .copy)
+    #expect(main.titleBarState.copyNotice == nil && main.sidebarState.confirmsRootCopy(for: group))
+    main.projectContext = 2
+    #expect(main.sidebarState.copiedRoot == nil)
+  }
+
+  @Test func pathMenuCopyDoesNotFollowSelectionOrSurviveAFailedWrite() throws {
+    _ = NSApplication.shared
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let window = VisibleWorkspaceWindow(
+      contentRect: .init(x: 0, y: 0, width: 900, height: 600),
+      styleMask: .titled, backing: .buffered, defer: false)
+    var succeeds = true
+    let main = MainWindow(
+      size: window.frame.size,
+      writePathToPasteboard: { succeeds && copyWorkspacePath($0, to: board) }, nativeWindow: window)
+    defer { window.close() }
+    let first = session("shell", cwd: "/a/app")
+    let second = session("shell", cwd: "/b/app")
+    let snapshot = WorkspaceSnapshot.make(projects: [project], sessions: [first, second])
+    main.showSnapshot(snapshot, selected: first.id, collapsed: [], now: now, preview: nil)
+    let menu = try #require(main.pathMenu())
+    let item = try #require(menu.item(withTitle: "拷贝目录路径"))
+    let action = try #require(item.action)
+    func copy() { NSApp.sendAction(action, to: item.target, from: item) }
+    copy()
+    #expect(board.string(forType: .string) == first.cwd)
+    #expect(main.titleBarState.copyNotice == "已拷贝路径")
+    main.selectSession(second.id)
+    #expect(main.titleBarState.copyNotice == nil)
+    let marker = board.changeCount
+    copy()
+    #expect(board.changeCount == marker && main.titleBarState.copyNotice == nil)
+    main.selectSession(first.id)
+    #expect(main.titleBarState.copyNotice == nil)
+    copy()
+    succeeds = false
+    copy()
+    #expect(main.titleBarState.copyNotice == nil)
+    main.manageProject(try #require(main.sidebarState.content.groups.first), .copy)
+    #expect(main.sidebarState.copiedRoot == nil)
+  }
+
   @Test func folderUsesTheSelectedWorkingDirectoryAndFallsBackToTheProject() {
     _ = NSApplication.shared
     let main = MainWindow(size: NSSize(width: 720, height: 440))

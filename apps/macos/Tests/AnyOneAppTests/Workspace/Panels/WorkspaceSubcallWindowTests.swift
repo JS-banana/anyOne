@@ -431,6 +431,50 @@ struct WorkspaceSubcallWindowTests {
     #expect(stops == 2)
   }
 
+  @Test(arguments: [720.0, 1100.0])
+  func closingDetailsRevealsInputBeforeTheNextKey(width: CGFloat) throws {
+    _ = NSApplication.shared
+    let (snapshot, call) = fixture(activeCore: 1)
+    let window = VisibleWorkspaceWindow(
+      contentRect: .init(x: 0, y: 0, width: width, height: 500),
+      styleMask: .titled, backing: .buffered, defer: false)
+    let terminal = TerminalView(argv: [])
+    let main = MainWindow(size: window.frame.size, terminal: terminal, nativeWindow: window)
+    defer { window.close() }
+    main.showSnapshot(snapshot, selected: call.session, collapsed: [], now: Date(), preview: nil)
+    window.contentView?.layoutSubtreeIfNeeded()
+    let frame = terminal.frame
+    main.openSubcall(call)
+    let drawer = try #require(main.subcallDrawer)
+    let content = try #require(drawer.superview)
+    try #require(main.subcallDrawerHasFocus && !drawer.frame.isEmpty)
+    #expect(terminal.coveredByDetails == (width == 720))
+    #expect(terminal.frame == frame)
+    let arriving = drawer.layer?.animation(forKey: "subcall.arrival") != nil
+    #expect(arriving == !MotionTokens.reduceMotion)
+    var input: [TerminalInputEvent] = []
+    terminal.sendInput = { event in
+      if case .focus = event { return }
+      input.append(event)
+    }
+    let escape = try key(53, "\u{1b}", windowNumber: window.windowNumber)
+    window.sendEvent(escape)
+    #expect(drawer.superview == nil && main.subcallDrawer == nil)
+    #expect(window.firstResponder === terminal && !terminal.coveredByDetails)
+    #expect(terminal.frame == frame)
+    // No snapshot may remain above the live terminal, even for one animation frame.
+    let snapshotRemains = content.layer?.sublayers?.contains { layer in
+      layer.contents != nil && !content.subviews.contains { $0.layer === layer }
+    }
+    #expect(snapshotRemains != true)
+    #expect(drawer.layer?.animation(forKey: "subcall.arrival") == nil)
+    window.sendEvent(try key(53, "\u{1b}", repeatKey: true, windowNumber: window.windowNumber))
+    window.sendEvent(try key(53, "\u{1b}", type: .keyUp, windowNumber: window.windowNumber))
+    #expect(input.isEmpty)
+    window.sendEvent(escape)
+    #expect(input == [.key(.init(escape, action: UInt32(ANYONE_KEY_PRESS)))])
+  }
+
   @Test func switchingSessionsClosesDrawerStopsFollowAndReturnsEscapeToTerminal() throws {
     _ = NSApplication.shared
     let (snapshot, call) = fixture()
