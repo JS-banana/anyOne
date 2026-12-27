@@ -62,7 +62,30 @@ struct Fixture {
     project: PathBuf,
 }
 
+struct BundledApp(std::process::Child);
+
+impl Drop for BundledApp {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 impl Fixture {
+    fn open_window(&self) -> BundledApp {
+        let app = std::env::var_os("ANYONE_BENCH_APP").expect("absolute bundled executable path");
+        assert!(Path::new(&app).is_absolute());
+        BundledApp(
+            Process::new(app)
+                .env_clear()
+                .envs(self.vars(None))
+                .env("ANYONE_HOME", &self.home)
+                .env("CFFIXED_USER_HOME", &self.home)
+                .spawn()
+                .unwrap(),
+        )
+    }
+
     fn new(home: &Path) -> Self {
         fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
         let bin = home.join("bin");

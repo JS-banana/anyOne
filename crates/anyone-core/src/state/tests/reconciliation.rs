@@ -206,16 +206,6 @@ fn reopening_ten_full_rings_finishes_invisibly_before_the_io_barrier() {
 #[test]
 #[ignore = "requires the bundled App and an AppKit session; run alone with ANYONE_BENCH_APP"]
 fn bundled_app_and_daemon_idle_after_ten_full_rings() {
-    struct App(std::process::Child);
-    impl Drop for App {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    let executable =
-        std::env::var_os("ANYONE_BENCH_APP").expect("absolute bundled executable path");
     let daemon = crate::test_support::RealDaemon::new();
     let f = Fixture::new(daemon.home());
     seed_full_rings(&f, daemon.executable());
@@ -235,13 +225,7 @@ fn bundled_app_and_daemon_idle_after_ten_full_rings() {
     drop(store);
     let database = db(&f.home);
     let started = Instant::now();
-    let mut app = App(Process::new(executable)
-        .env_clear()
-        .envs(f.vars(None))
-        .env("ANYONE_HOME", &f.home)
-        .env("CFFIXED_USER_HOME", &f.home)
-        .spawn()
-        .unwrap());
+    let mut app = f.open_window();
     let pid = app.0.id() as i32;
     let daemon_pid = daemon.pid();
     eventually(|| {
