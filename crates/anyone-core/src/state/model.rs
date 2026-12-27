@@ -568,6 +568,7 @@ impl State {
                 Message::Hydrated(result, ms) => self.finish_hydration(result, ms),
                 Message::Inspected(request, report) => self.inspected(request, report),
                 Message::ProjectResolved(result) => self.project_resolved(result),
+                Message::FileRead(request, result) => self.preview_finished(request, result),
                 Message::ChangesCollected(project, result) => {
                     self.changes_collected(project, result)
                 }

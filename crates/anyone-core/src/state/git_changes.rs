@@ -1,6 +1,8 @@
 use super::*;
 use std::{collections::BTreeMap, time::Duration};
 
+mod reading;
+
 const COOLDOWN: Duration = Duration::from_secs(3);
 const RUNNING_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_WORKERS: usize = 2;
@@ -30,6 +32,7 @@ enum Report {
 
 #[derive(Default)]
 pub(super) struct Changes {
+    reading: reading::Previews,
     projects: BTreeMap<i64, ProjectChanges>,
     workers: BTreeMap<i64, Worker>,
     running_due: BTreeMap<i64, Instant>,
@@ -122,7 +125,8 @@ impl Changes {
     }
 
     pub(super) fn has_slot(&self, identity_running: bool) -> bool {
-        self.workers.len() + usize::from(identity_running) < MAX_WORKERS
+        self.workers.len() + usize::from(identity_running) + usize::from(self.reading.busy())
+            < MAX_WORKERS
     }
 
     fn next_pending(&self) -> Option<(Instant, i64)> {
@@ -266,6 +270,7 @@ impl Changes {
     }
 
     pub(super) fn remove(&mut self, id: i64) -> impl Iterator<Item = CommandId> + use<> {
+        self.reading.forget(id);
         self.preferred.take_if(|preferred| *preferred == id);
         self.running_due.remove(&id);
         if let Some(worker) = self.workers.get_mut(&id) {
@@ -336,6 +341,7 @@ impl State {
     }
 
     pub(super) fn tick_git_changes(&mut self, now: Instant) {
+        self.start_preview();
         if self.git_changes.running_due.values().any(|&due| due <= now) {
             self.git_changes.sync_running(
                 self.sessions

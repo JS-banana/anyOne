@@ -31,7 +31,7 @@ anyOne/
 │   │   ├── Terminal/             # 终端视图、键盘、鼠标、粘贴、输入法、查找栏；Render/ 是 Metal 渲染器
 │   │   ├── Workspace/Window/     # 主窗口、顶栏、终端面板、欢迎页、结束页、快捷键
 │   │   ├── Workspace/Sidebar/    # 侧栏、连线与信号、子调用行
-│   │   ├── Workspace/Panels/     # 历史、改动、活动、额度等弹层及其协调，子调用抽屉与时间线
+│   │   ├── Workspace/Panels/     # 历史、改动、活动、额度等弹层，单文件预览与 Diff、子调用抽屉与时间线
 │   │   ├── Workspace/Launch/     # 启动选择器
 │   │   ├── Workspace/Model/      # 工作区快照、运行时桥、展示判定
 │   │   ├── Companion/            # 伙伴形象、提示与「此刻」面板

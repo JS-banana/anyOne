@@ -118,19 +118,15 @@ impl Request {
         check()?;
         let path = root.join(&self.file.path);
         let deleted = self.file.kind == ChangeKind::Deleted;
-        let mut doc = Document {
-            mode: if deleted { Mode::Base } else { Mode::Source },
-            head: self.head.clone(),
-            previous_path: self
-                .file
+        let mut doc = Document::new(
+            if deleted { Mode::Base } else { Mode::Source },
+            self.head.clone(),
+            self.file
                 .base
                 .as_ref()
                 .and_then(|base| base.previous.clone()),
-            allows_diff: !deleted && self.file.kind != ChangeKind::Untracked,
-            truncated: false,
-            lines: Vec::new(),
-            remaining: MAX_BYTES,
-        };
+            !deleted && self.file.kind != ChangeKind::Untracked,
+        );
         if deleted {
             ensure_absent(&path)?;
             let old = self.base_text(&probe, &git, root)?;
@@ -307,6 +303,23 @@ impl Prefix {
 }
 
 impl Document {
+    pub(crate) fn new(
+        mode: Mode,
+        head: Option<String>,
+        previous_path: Option<PathBuf>,
+        allows_diff: bool,
+    ) -> Self {
+        Self {
+            mode,
+            head,
+            previous_path,
+            allows_diff,
+            truncated: false,
+            lines: Vec::new(),
+            remaining: MAX_BYTES,
+        }
+    }
+
     fn push(&mut self, kind: LineKind, old: usize, new: usize, value: &str) -> bool {
         if self.lines.len() == MAX_LINES || self.remaining == 0 {
             self.truncated = true;

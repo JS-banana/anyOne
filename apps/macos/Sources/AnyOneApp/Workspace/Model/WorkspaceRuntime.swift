@@ -48,6 +48,7 @@ enum WorkspaceOutcome: Equatable, Sendable {
   case rebuildTerminal(UInt64)
   case recovery(WorkspaceRecoveryPlan)
   case changes(Int64, WorkspaceGitChanges?)
+  case filePreview(Result<WorkspaceFileDocument, WorkspaceFileIssue>)
   case history([WorkspaceHistoryRow])
 }
 
@@ -178,6 +179,11 @@ final class WorkspaceCallbacks: Sendable {
         case UInt32(AnyoneWorkspaceChanges.rawValue):
           result = .success(
             .changes(borrowed.row_id, borrowed.changes.map { WorkspaceGitChanges($0.pointee) }))
+        case AnyoneWorkspaceFilePreview.rawValue:
+          let document = borrowed.preview.map {
+            WorkspaceFileDocument.decode($0.pointee, token: borrowed.request)
+          }
+          result = .success(.filePreview(document ?? .failure(.unavailable)))
         case UInt32(AnyoneWorkspaceHistory.rawValue):
           let list = borrowed.history?.pointee
           result = .success(
@@ -295,6 +301,11 @@ final class WorkspaceHandle: @unchecked Sendable {
         path.withUnsafeBufferPointer {
           anyone_workspace_check_change(raw, id, revision, $0.baseAddress, $0.count, &request)
         }
+      case .previewChange(let id, let revision, let path, let mode, let previous):
+        path.withUnsafeBufferPointer {
+          anyone_workspace_preview_change(
+            raw, id, revision, $0.baseAddress, $0.count, mode == .source, previous, &request)
+        }
       case .listHistory(let project, let filter):
         withTerminalText(filter) { anyone_workspace_list_history(raw, project ?? 0, $0, &request) }
       case .inspectRecovery(let run):
@@ -406,6 +417,9 @@ final class WorkspaceRuntime {
     case cachedChanges(Int64)
     case listChanges(Int64)
     case checkChange(Int64, UInt64, [UInt8])
+    case previewChange(
+      project: Int64, revision: UInt64, path: [UInt8], mode: WorkspaceFileDocument.Mode,
+      previous: UInt64)
     case listHistory(preferredProject: Int64?, filter: String)
     case inspectRecovery(WorkspaceSnapshot.FinishedRun)
     case reopenSession(UUID?)

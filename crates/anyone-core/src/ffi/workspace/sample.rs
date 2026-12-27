@@ -270,6 +270,38 @@ pub(super) fn emit(variant: usize, callback: ForeignCallback) -> bool {
                 subcall,
             });
         }
+        6 => {
+            use git::preview::{Document, Line, LineKind, Mode};
+            let mut doc = Document::new(
+                Mode::Diff,
+                Some("1a2b3c4".into()),
+                Some(PathBuf::from(std::ffi::OsStr::from_bytes(b"src/old\xff"))),
+                true,
+            );
+            doc.lines = [
+                (LineKind::Hunk, 0, 0, "@@ -3,2 +8,2 @@"),
+                (LineKind::Context, 3, 8, "中文 🧭"),
+                (LineKind::Removed, 4, 0, ""),
+                (LineKind::Added, 0, 9, "新增"),
+                (LineKind::Note, 0, 0, "说明"),
+            ]
+            .into_iter()
+            .map(|(kind, old, new, text)| Line {
+                kind,
+                old,
+                new,
+                text: text.into(),
+            })
+            .collect();
+            callback.emit(state::Event::FilePreview {
+                request: u64::MAX - 7,
+                result: Ok(&doc),
+            });
+        }
+        7 => callback.emit(state::Event::FilePreview {
+            request: 81,
+            result: Err(git::preview::Problem::Changed),
+        }),
         _ => return false,
     }
     true

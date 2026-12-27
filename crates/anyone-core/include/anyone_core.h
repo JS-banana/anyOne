@@ -360,6 +360,7 @@ enum AnyoneWorkspaceOutcome
   AnyoneWorkspaceLaunchReview = 6,
   AnyoneWorkspaceRecoveryPlan = 7,
   AnyoneWorkspaceDirectory = 8,
+  AnyoneWorkspaceFilePreview = 9,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneWorkspaceOutcome AnyoneWorkspaceOutcome;
@@ -458,6 +459,60 @@ enum AnyoneTimelineKind
 typedef enum AnyoneTimelineKind AnyoneTimelineKind;
 #else
 typedef uint32_t AnyoneTimelineKind;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyonePreviewIssue
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyonePreviewOK = 0,
+  AnyonePreviewChanged = 1,
+  AnyonePreviewMissing = 2,
+  AnyonePreviewUnsafe = 3,
+  AnyonePreviewDenied = 4,
+  AnyonePreviewConflict = 5,
+  AnyonePreviewBinary = 6,
+  AnyonePreviewEncoding = 7,
+  AnyonePreviewUnavailable = 8,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyonePreviewIssue AnyonePreviewIssue;
+#else
+typedef uint32_t AnyonePreviewIssue;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyonePreviewMode
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyonePreviewDiff = 0,
+  AnyonePreviewSource = 1,
+  AnyonePreviewBase = 2,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyonePreviewMode AnyonePreviewMode;
+#else
+typedef uint32_t AnyonePreviewMode;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyonePreviewLineKind
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneLineText = 0,
+  AnyoneLineContext = 1,
+  AnyoneLineAdded = 2,
+  AnyoneLineRemoved = 3,
+  AnyoneLineHunk = 4,
+  AnyoneLineNote = 5,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyonePreviewLineKind AnyonePreviewLineKind;
+#else
+typedef uint32_t AnyonePreviewLineKind;
 #endif // __STDC_VERSION__ >= 202311L
 
 enum AnyoneProfileField
@@ -1015,6 +1070,34 @@ typedef struct {
   size_t item_count;
 } AnyoneSubcallTimeline;
 
+typedef struct {
+  AnyonePreviewLineKind kind;
+  /**
+   * One-based. An absent side has line number zero.
+   */
+  size_t old_line;
+  size_t new_line;
+  AnyoneText text;
+} AnyonePreviewLine;
+
+/**
+ * On failure only issue is meaningful. No document data is retained.
+ */
+typedef struct {
+  AnyonePreviewIssue issue;
+  AnyonePreviewMode mode;
+  AnyoneText head;
+  /**
+   * Original relative filesystem bytes for a rename or copy.
+   */
+  const uint8_t *previous_path;
+  size_t previous_len;
+  bool allows_diff;
+  bool truncated;
+  const AnyonePreviewLine *lines;
+  size_t line_count;
+} AnyoneFilePreview;
+
 /**
  * All pointers are valid only for the callback. Inactive fields are zero/NULL.
  */
@@ -1079,6 +1162,10 @@ typedef struct {
    * Notification only. Matches the parent session's run_us at emission.
    */
   int64_t notification_run_us;
+  /**
+   * FilePreview command only. All nested data is borrowed for this callback.
+   */
+  const AnyoneFilePreview *preview;
 } AnyoneWorkspaceEvent;
 
 typedef struct {
@@ -1378,7 +1465,8 @@ AnyoneStatus anyone_workspace_open(AnyoneText home,
 
 /**
  * Synchronously calls back once with a fixed snapshot (variants 0 to 3)
- * or session/subcall notification (4 or 5). No I/O or workspace state;
+ * or session/subcall notification (4 or 5) or file preview (6 or 7).
+ * No I/O or workspace state;
  * checks that the Swift side decodes this header's layout. As for a live
  * update, the event, its arrays and all nested strings are borrowed only
  * until the callback returns. An unknown variant is an invalid argument.
@@ -1493,6 +1581,24 @@ AnyoneStatus anyone_workspace_check_change(const AnyoneWorkspace *ws,
                                            const uint8_t *path,
                                            size_t len,
                                            uint64_t *request);
+
+/**
+ * Preview a raw path from a specific change list. Use source to request
+ * the current text instead of a diff. Pass the previous successful command
+ * ID to restore a reading position only if the file identity still matches.
+ * Pass zero on an explicit fresh read. Replies once unless the workspace closes.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, readable path bytes and writable request.
+ */
+AnyoneStatus anyone_workspace_preview_change(const AnyoneWorkspace *ws,
+                                             int64_t project_id,
+                                             uint64_t revision,
+                                             const uint8_t *path,
+                                             size_t len,
+                                             bool source,
+                                             uint64_t previous,
+                                             uint64_t *request);
 
 /**
  * Verify a launch folder without creating a project or session. A project
