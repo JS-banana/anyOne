@@ -66,6 +66,7 @@ extension MainWindow {
         close()
       }
     case .confirm(let running):
+      advanceSelectionRevision()
       let alert = Self.closeAlert(
         for: session, instance: window.instance, running: running, context: closeContext(for: id))
       alert.beginCancelFirstSheet(for: window) { [weak self] response in

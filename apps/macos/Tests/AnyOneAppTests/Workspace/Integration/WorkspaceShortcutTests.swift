@@ -209,6 +209,12 @@ extension WorkspaceIntegrationTests {
       main.performEndAction(.archive, for: original.run)
       try await poll { main.canReopenLatest && main.selection == nil }
       main.reopenSession(nil)
+      main.showProfiles(for: project.id, cwd: cwd.path)
+      try await poll { main.canReopenLatest }
+      #expect(main.pickingProfile && main.panels.open[.history] == nil)
+      main.closePicker()
+      try await poll { !main.pickingProfile }
+      main.reopenSession(nil)
       try await poll { main.historyHasKeyWindow && main.canReopenLatest }
       let history = try #require(panel(WorkspaceHistoryPopover.self, in: main))
       try await poll { !history.state.loading }
@@ -332,6 +338,62 @@ extension WorkspaceIntegrationTests {
       main.recoverSelectedSession(nil)
       try await poll { main.selectedSession?.coreID != nil }
       #expect(main.selectedSession?.coreID != old.coreID)
+    }
+  }
+
+  @Test(arguments: [.close, .choosePreset, .history, .find, nil] as [WorkspaceShortcut.Action?])
+  @MainActor func aLateReopenCannotReplaceANewerDialogOrActivateAnotherShell(
+    _ next: WorkspaceShortcut.Action?
+  ) async throws {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: .titled, backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { main, workspace, project, preset, cwd in
+      native.instance = .isolated(87)
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      // Leave one archive so canReopenLatest becomes true again only when
+      // the previous completion has actually run.
+      for id in [first, second] {
+        _ = try await submit(.closeSession(id), to: workspace)
+        try await poll { workspace.snapshot?.sessions.contains { $0.id == id } == false }
+      }
+      try #require(main.perform(.newTerminal))
+      try await poll { main.selectedSession?.coreID != nil && main.canReopenLatest && main.canFind }
+      let active = try #require(main.selectedSession)
+      if let next {
+        try #require(main.perform(.reopenLatest))
+        try #require(main.perform(next))
+      } else {
+        // An in-place edit of the original popup also owns its focus.
+        main.openHistory()
+        let history = try #require(panel(WorkspaceHistoryPopover.self, in: main))
+        try await poll { !history.state.loading }
+        history.state.open(second)
+        history.state.search("new search")
+      }
+      #expect(!main.canReopenLatest)
+      defer {
+        if let sheet = native.attachedSheet {
+          native.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+        }
+        main.panels.closeAll()
+      }
+      try await poll { main.canReopenLatest && workspace.snapshot?.sessions.count == 2 }
+      #expect(main.selection == active.id && main.selectedSession?.coreID == active.coreID)
+      let resumed = try #require(workspace.snapshot?.sessions.first { $0.id != active.id })
+      #expect(resumed.lifecycle == AnyoneDormant.rawValue && resumed.coreID == nil)
+      switch next {
+      case .close: #expect(native.attachedSheet != nil)
+      case .choosePreset: #expect(main.pickingProfile)
+      case .history: #expect(main.panels.open[.history] != nil)
+      case nil:
+        let history = try #require(panel(WorkspaceHistoryPopover.self, in: main))
+        #expect(history.state.filter == "new search")
+      case .find: #expect(!main.findBar.isHidden)
+      default: Issue.record("Unexpected shortcut")
+      }
     }
   }
 

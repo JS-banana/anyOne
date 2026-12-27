@@ -410,6 +410,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func openFind() {
     guard canFind, let terminal else { return }
+    advanceSelectionRevision()
     panels.closeAll(except: .launch)
     companion.dismissNotice()
     closeSubcallDrawer(restoreFocus: false)
@@ -626,6 +627,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     _ picker: LaunchPickerState, at rect: NSRect, in anchor: NSView, edge: NSRectEdge,
     project: Int64? = nil
   ) {
+    advanceSelectionRevision()
     panels.closeConflicts(with: .launch)
     if let cwd = picker.directory {
       picker.checkingDirectory = true
@@ -1812,7 +1814,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func windowWillClose(_ notification: Notification) {
     clearCopyConfirmation()
-    withdrawNotification()
+    advanceSelectionRevision()
     findBar.dismiss(restoreFocus: false)
     panels.close(.activity)
     companion.dismissNotice()
@@ -1896,6 +1898,7 @@ extension MainWindow {
       project.git.state != AnyoneGitNotRepository.rawValue
     else { return }
     if changesPopover?.state.project.id == id { return }
+    advanceSelectionRevision()
     panels.closeConflicts(with: .changes)
     let session = selectedSession.flatMap { $0.projectID == id ? $0 : nil }
     let changes = WorkspaceChangesPopover(project: project, owner: window, session: session)
@@ -1971,6 +1974,7 @@ extension MainWindow {
   @objc func openHistory() {
     panels.close(.activity)
     guard let workspace else { return }
+    advanceSelectionRevision()
     closePicker()
     panels.close(.shortcuts)
     if let historyPopover {
@@ -2012,19 +2016,26 @@ extension MainWindow {
     historyReopening = true
     historyPopover?.state.setReopenError(nil)
     let revision = advanceSelectionRevision()
+    let source = historyPopover
+    let filter = source?.state.filter
     workspace.submit(.reopenSession(id)) { [weak self] result in
       guard let self else { return }
       self.historyReopening = false
+      // Unarchiving and focusing are separate. A later action can take
+      // focus while the core is checking the original transcript. Keep
+      // the returned row dormant and leave the newer interaction intact.
+      guard self.selectionRevision == revision, self.window.isVisible,
+        self.window.attachedSheet == nil, self.historyPopover === source,
+        source?.state.filter == filter
+      else { return }
       switch result {
       case .success(.session(let id)):
-        self.panels.close(.history)
-        guard self.selectionRevision == revision, self.window.isVisible,
-          let project = self.snapshotValue?.sessions.first(where: { $0.id == id })?.projectID
+        guard let project = self.snapshotValue?.sessions.first(where: { $0.id == id })?.projectID
         else { return }
+        self.panels.close(.history)
         self.revealProject(project)
         self.selectSession(id)
       case .failure(let error):
-        guard self.window.isVisible, self.selectionRevision == revision else { return }
         if let history = self.historyPopover?.state {
           history.search(history.filter)
         } else {
