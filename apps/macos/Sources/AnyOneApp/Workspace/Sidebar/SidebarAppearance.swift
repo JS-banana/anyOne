@@ -7,9 +7,10 @@ enum SidebarAppearance {
   static let sessionHeight: CGFloat = DesignTokens.SidebarGeometry.sessionSlotHeight
   static let projectHeader: CGFloat = DesignTokens.SidebarGeometry.cardHeaderHeight
   static let sessionInset: CGFloat = DesignTokens.SidebarGeometry.sessionInset
-  static let sessionIconInset: CGFloat =
-    DesignTokens.SidebarGeometry.pillLeadingInList + DesignTokens.SidebarGeometry.iconLeadingInPill
+  static let sessionIconInset = DesignTokens.SidebarGeometry.iconLeading
   static let sessionIconSize: CGFloat = DesignTokens.SidebarGeometry.iconSize
+  // Keep the terminal and menu visibly actionable before the first hover.
+  static func actionOpacity(active: Bool) -> Double { active ? 0.78 : 0.68 }
   static let ease = MotionTokens.animation(.disclosure, reduceMotion: false) ?? .default
   static let connector = DesignTokens.Stroke.tree.color
   static let amber = DesignTokens.Semantic.waiting.color

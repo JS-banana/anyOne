@@ -693,6 +693,8 @@ struct WorkspaceSidebar: View {
       }
 
       if !group.collapsed, !group.sessions.isEmpty {
+        let selected = state.content.selected
+        let beforeSelection = group.sessions.prefix { $0.id != selected }.last?.id
         VStack(spacing: 0) {
           ForEach(group.sessions) { session in
             let track: SidebarTrack.State = session.displaced ? .idle : .init(session.status)
@@ -709,6 +711,21 @@ struct WorkspaceSidebar: View {
               SidebarTrack(
                 kind: .session, last: session.id == group.sessions.last?.id,
                 state: state.content.selected == session.id ? track : .idle, contrast: contrast)
+            }
+            .overlay(alignment: .bottom) {
+              // Keep descendants with their owner. Only separate sibling
+              // groups that do not already share a selection boundary.
+              if session.id != group.sessions.last?.id, session.id != selected,
+                session.id != beforeSelection
+              {
+                Rectangle()
+                  .fill(DesignTokens.Stroke.hairline.color)
+                  .frame(height: contrast == .increased ? 1 : 0.5)
+                  .padding(.leading, DesignTokens.SidebarGeometry.titleLeading)
+                  .padding(.trailing, 8)
+                  .allowsHitTesting(false)
+                  .accessibilityHidden(true)
+              }
             }
           }
         }
@@ -789,6 +806,17 @@ struct WorkspaceSidebar: View {
   }
 
   private func sessionRow(_ row: WorkspaceSidebarContent.Row, width: CGFloat) -> some View {
+    SessionActions(action: state.canManage ? row.closeTitle : nil, title: row.title) {
+      closeSession(row.id)
+    } label: { showingAction in
+      sessionButton(row, width: width, showingAction: showingAction)
+    }
+    .id(row.id)
+  }
+
+  private func sessionButton(
+    _ row: WorkspaceSidebarContent.Row, width: CGFloat, showingAction: Bool
+  ) -> some View {
     let selected = state.content.selected == row.id
     let hint = state.content.positionHint(for: row.id)
     let low = state.lowBalances[row.id]
@@ -796,7 +824,6 @@ struct WorkspaceSidebar: View {
     let status =
       row.displaced
       ? "已在别处打开" : row.status.unreadResult ? "本轮结束 · 未读" : row.errorDetail ?? row.status.text
-    let pillLeading = DesignTokens.SidebarGeometry.pillLeadingInList
     // A fixed timestamp needs no recurring refresh while the sidebar is idle.
     let timestamp = row.lastActive.formatted(date: .abbreviated, time: .shortened)
     return Button {
@@ -828,13 +855,17 @@ struct WorkspaceSidebar: View {
             }
             if replaceTime, let low {
               lowBalance(low)
+                .opacity(showingAction ? 0 : 1)
             } else {
               Text(WorkspacePresentation.localTime(row.lastActive))
                 .monospacedDigit()
                 .help(timestamp)
-                .font(.system(size: 11))
-                .foregroundStyle(DesignTokens.Text.secondary.color)
+                .font(.system(size: 10.5))
+                .foregroundStyle(
+                  selected ? DesignTokens.Text.secondary.color : DesignTokens.Text.tertiary.color
+                )
                 .fixedSize()
+                .opacity(showingAction ? 0 : 1)
             }
           }
           HStack(spacing: 5) {
@@ -853,7 +884,7 @@ struct WorkspaceSidebar: View {
                 .fontWeight(.medium)
                 .fixedSize()
             }
-            if let label, !(row.agent == "shell" && row.directory?.isRoot == true) {
+            if let label, hint != nil || !(row.agent == "shell" && row.directory?.isRoot == true) {
               Text(verbatim: "· \(label)").lineLimit(1).truncationMode(.middle)
             } else if let model = row.model, !model.isEmpty {
               ViewThatFits(in: .horizontal) {
@@ -897,24 +928,19 @@ struct WorkspaceSidebar: View {
                   width: DesignTokens.SidebarGeometry.selectionBarWidth,
                   height: DesignTokens.SidebarGeometry.selectionBarHeight
                 )
-                .padding(.leading, 1.5)
+                .padding(.leading, 2)
             }
-            .padding(.leading, pillLeading)
         }
       }
       .overlay {
         if focusedSession == row.id {
           SidebarAppearance.row
             .strokeBorder(DesignTokens.Semantic.accent.color, lineWidth: 2)
-            .padding(.leading, pillLeading)
         }
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(
-      SidebarRowStyle(
-        radius: DesignTokens.Radius.row, pressScale: 0.994, leadingInset: pillLeading)
-    )
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row, pressScale: 0.994))
     .focusable(interactions: .activate)
     .focused($focusedSession, equals: row.id)
     .onKeyPress(.return) {
@@ -954,7 +980,6 @@ struct WorkspaceSidebar: View {
         state.sessionAnchors.setObject(view, forKey: row.id as NSUUID)
       }.allowsHitTesting(false)
     }
-    .id(row.id)
   }
 
   private func lowBalance(_ limit: WorkspaceTitleBarContent.Quota) -> some View {
@@ -1025,6 +1050,45 @@ struct WorkspaceSidebar: View {
   }
 }
 
+/// The close action is a sibling of the selection button. Keep the timestamp
+/// in layout, so pointer movement never changes title wrapping or hit areas.
+private struct SessionActions<Label: View>: View {
+  let action: String?
+  let title: String
+  let close: () -> Void
+  @ViewBuilder let label: (Bool) -> Label
+  @State private var hovering = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    let visible = hovering && action != nil
+    label(visible)
+      .overlay(alignment: .topTrailing) {
+        if visible, let action {
+          Button(action: close) {
+            Image(systemName: "xmark")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(DesignTokens.Text.secondary.color)
+              .frame(width: 24, height: 24)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
+          .focusable(false)
+          .accessibilityLabel("\(action) \(title)")
+          .help("\(action) \(title)")
+          .padding(.top, 4)
+          .padding(.trailing, 4)
+          .transition(.opacity)
+        }
+      }
+      .onHover { inside in
+        withAnimation(MotionTokens.animation(.hover, reduceMotion: reduceMotion)) {
+          hovering = inside
+        }
+      }
+  }
+}
+
 /// Self-contained project card header with quiet-at-rest actions that reveal smoothly
 /// on hover or keyboard focus without shifting the project title or branch pill.
 private struct ProjectHeaderView<MenuContent: View>: View {
@@ -1051,8 +1115,8 @@ private struct ProjectHeaderView<MenuContent: View>: View {
 
   var body: some View {
     let revealed = hoveringHeader || hoveringMenu || focusedAction != nil || contrast == .increased
-    let secondaryAlpha: Double = revealed ? 1.0 : (active ? 0.58 : 0.36)
-    let plusAlpha: Double = revealed ? 1.0 : (active ? 0.90 : 0.62)
+    let secondaryAlpha = revealed ? 1 : SidebarAppearance.actionOpacity(active: active)
+    let plusAlpha: Double = revealed ? 1 : (active ? 0.92 : 0.80)
 
     HStack(spacing: 2) {
       Button(action: toggle) {
@@ -1119,9 +1183,9 @@ private struct ProjectHeaderView<MenuContent: View>: View {
           : [group.name, fullBranch, WorkspaceDirectory.display(group.root)].compactMap { $0 }
             .joined(separator: "\n"))
 
-      HStack(spacing: 1) {
+      HStack(spacing: 3) {
         Button(action: newTerminal) {
-          ShellActionIcon(size: 11.5)
+          ShellActionIcon(size: 12)
             .frame(width: 24, height: 24)
             .contentShape(Rectangle())
         }
@@ -1131,7 +1195,7 @@ private struct ProjectHeaderView<MenuContent: View>: View {
         .foregroundStyle(DesignTokens.Text.secondary.color)
         .opacity(secondaryAlpha)
         .accessibilityLabel("在\(group.name)新建终端")
-        .help(active ? "在\(group.name)新建终端（⌘T）" : "在\(group.name)新建终端")
+        .help(active ? "在\(group.name)打开登录 Shell（⌘T）" : "在\(group.name)打开登录 Shell")
 
         Button(action: newSession) {
           Image(systemName: "plus")
@@ -1147,7 +1211,7 @@ private struct ProjectHeaderView<MenuContent: View>: View {
         )
         .opacity(plusAlpha)
         .accessibilityLabel("在\(group.name)新建会话")
-        .help("新建会话（按住 ⌥ 选择工作目录）")
+        .help("选择 Agent 或终端（按住 ⌥ 选择工作目录）")
 
         Menu {
           menu()

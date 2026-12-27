@@ -23,7 +23,7 @@ struct WorkspaceSidebarSubcalls: View {
           .buttonStyle(
             SidebarRowStyle(
               radius: DesignTokens.Radius.compact, pressScale: 0.995,
-              leadingInset: DesignTokens.SidebarGeometry.pillLeadingInList)
+              leadingInset: SidebarAppearance.sessionIconInset)
           )
           .focusable(interactions: .activate)
           .onKeyPress(.return) {
@@ -189,19 +189,19 @@ struct WorkspaceSidebarSubcalls: View {
             )
             .fixedSize()
         }
-        if depth == 0 || viewed {
-          Image(systemName: viewed ? "eye" : "chevron.right")
-            .font(.system(size: viewed ? 10 : 9, weight: .medium))
-            .frame(width: 12)
-            .foregroundStyle(
-              viewed ? DesignTokens.Text.primary.color : DesignTokens.Text.tertiary.color
-            )
-            .accessibilityHidden(true)
-        }
+        // Keep the status column aligned when a nested detail opens.
+        Image(systemName: viewed ? "eye" : "chevron.right")
+          .font(.system(size: viewed ? 10 : 9, weight: .medium))
+          .frame(width: 12)
+          .foregroundStyle(
+            viewed ? DesignTokens.Text.primary.color : DesignTokens.Text.tertiary.color
+          )
+          .opacity(viewed || depth == 0 ? 1 : 0)
+          .accessibilityHidden(true)
       }
       .lineLimit(1)
       .font(.system(size: 11, weight: .medium))
-      .padding(.horizontal, 5)
+      .padding(.horizontal, DesignTokens.SidebarGeometry.subcallPadding)
       .frame(minHeight: DesignTokens.SidebarGeometry.subcallRowHeight)
       .background {
         if let warning, call.pendingWarning != 0 {

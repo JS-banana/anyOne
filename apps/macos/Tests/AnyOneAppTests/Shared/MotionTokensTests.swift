@@ -22,9 +22,28 @@ struct MotionTokensTests {
     #expect(
       DesignTokens.Radius.card - DesignTokens.SidebarGeometry.sessionInset
         == DesignTokens.Radius.row)
+    typealias Layout = DesignTokens.SidebarGeometry
+    // Selection should span the row while the rail still connects to the mark.
+    #expect(Layout.sessionInset == 6)
+    #expect(SidebarAppearance.sessionIconInset == Layout.trunkInList + Layout.elbowWidth + 1)
+    #expect(Layout.sessionInset + SidebarAppearance.sessionIconInset <= 27)
+    #expect(Layout.trunkInList > Layout.selectionBarWidth + 4)
+    #expect(Layout.subcallTrunkInList == SidebarAppearance.sessionIconInset + Layout.iconSize / 2)
+    #expect(Layout.subcallDepthIndent <= 18)
     #expect(
-      DesignTokens.SidebarGeometry.pillLeadingInList
-        == DesignTokens.SidebarGeometry.trunkInList + DesignTokens.SidebarGeometry.elbowWidth)
+      Layout.subcallDepthIndent == Layout.subcallElbowWidth + Layout.subcallPadding + Layout
+        .subcallIconSize / 2)
+  }
+
+  @Test func projectActionsStayLegibleWithoutHover() {
+    let ink = DesignTokens.Text.secondary
+    for active in [true, false] {
+      let base = active ? DesignTokens.Surface.cardHeaderActive : DesignTokens.Surface.cardHeader
+      let alpha = SidebarAppearance.actionOpacity(active: active)
+      for (fg, bg) in [(ink.dark, base.dark), (ink.light, base.light)] {
+        #expect(contrastRatio(blend(fg, over: bg, alpha: alpha), bg) >= 3)
+      }
+    }
   }
 
   @Test func textTokensMeetWCAGAAContrastAcrossSurfacesAndAppearances() {

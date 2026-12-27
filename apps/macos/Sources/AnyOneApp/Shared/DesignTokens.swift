@@ -174,11 +174,8 @@ enum DesignTokens {
     static let micro: CGFloat = 4
   }
 
-  /// Precision gutter-tree coordinates inside each Project Card.
-  /// The session list sits inset by `sessionInset` (6pt) so the hit area matches
-  /// `[6 .. W-6]`, while the tree spine owns `[0 .. 16]` inside that list
-  /// (`x = 14pt` from the card edge, aligned with header chevron & git icon)
-  /// and the visual selection pill owns `[16 .. W-12]` (`x = 22 .. W-6` from card edge).
+  /// Both hit area and selection span the list. The rail continues inside
+  /// that selection, aligned with the disclosure arrow in the card header.
   enum SidebarGeometry {
     static let cardHeaderHeight: CGFloat = 34
     static let gitRowHeight: CGFloat = 26
@@ -186,18 +183,20 @@ enum DesignTokens {
     static let sessionVerticalPad: CGFloat = 2
     static let sessionPillHeight: CGFloat = 48
     static let sessionSlotHeight: CGFloat = 52
-    static let pillLeadingInList: CGFloat = 16
     static let trunkInList: CGFloat = 8
-    static let elbowWidth: CGFloat = 8
-    static let elbowRadius: CGFloat = 6
+    static let elbowWidth: CGFloat = 11
+    static let elbowRadius: CGFloat = 7
     static let selectionBarWidth: CGFloat = 2.5
     static let selectionBarHeight: CGFloat = 18
     static let iconSize: CGFloat = 24
-    static let iconLeadingInPill: CGFloat = 8
+    static let iconLeading: CGFloat = trunkInList + elbowWidth + 1
+    static let titleLeading: CGFloat = iconLeading + iconSize + 8
     static let subcallIconSize: CGFloat = 16
-    static let subcallTrunkInList: CGFloat = pillLeadingInList + iconLeadingInPill + iconSize / 2
-    static let subcallElbowWidth: CGFloat = 9
+    static let subcallTrunkInList: CGFloat = iconLeading + iconSize / 2
+    static let subcallElbowWidth: CGFloat = 6
+    static let subcallPadding: CGFloat = 4
     static let subcallRowHeight: CGFloat = 28
-    static let subcallDepthIndent: CGFloat = 22
+    static let subcallDepthIndent: CGFloat =
+      subcallElbowWidth + subcallPadding + subcallIconSize / 2
   }
 }
