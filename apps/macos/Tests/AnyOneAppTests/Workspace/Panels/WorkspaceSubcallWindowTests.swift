@@ -7,6 +7,103 @@ import Testing
 
 @MainActor
 struct WorkspaceSubcallWindowTests {
+  @Test func warningReceiptNeedsTheVisibleFocusedDrawerAndFollowsNewEvidence() throws {
+    _ = NSApplication.shared
+    let window = VisibleWorkspaceWindow(
+      contentRect: .init(x: 0, y: 0, width: 1060, height: 600),
+      styleMask: .titled, backing: .buffered, defer: false)
+    let log = WorkspaceSnapshot.Session.make(agentKind: "shell", coreID: 7)
+    var owner = WorkspaceSnapshot.Session.make(
+      projectID: 2, lifecycle: AnyoneRunning.rawValue, coreID: 8)
+    owner.runUS = 81
+    var call = WorkspaceSnapshot.Subcall.make(
+      id: 24, session: owner.id, warning: AnyoneSubcallWarningWaitingStdin.rawValue)
+    var snapshot = WorkspaceSnapshot.make(
+      projects: [.init(id: 1, name: "A", root: "/a"), .init(id: 2, name: "B", root: "/b")],
+      sessions: [log, owner], focused: log.id, appActive: true,
+      subcallsBySession: [owner.id: [call]])
+    var received: [UInt64] = []
+    let main = MainWindow(
+      size: window.frame.size,
+      submitSubcallCommand: { command, _ in
+        if case .readSubcallWarning(let parent, let run, let id, let version) = command {
+          #expect(parent == owner.id && run == 81 && id == 24)
+          received.append(version)
+        }
+      }, nativeWindow: window)
+    defer { window.close() }
+    main.showSnapshot(snapshot, selected: log.id, collapsed: [2], now: Date(), preview: nil)
+    window.contentView?.layoutSubtreeIfNeeded()
+    main.openSubcall(call)
+    let drawer = try #require(main.subcallDrawer)
+    drawer.layer?.removeAnimation(forKey: "subcall.arrival")
+    window.contentView?.layoutSubtreeIfNeeded()
+    #expect(drawer.showsWarning)
+    window.key = false
+    main.readVisibleSubcallWarning()
+    window.key = true
+    drawer.isHidden = true
+    main.readVisibleSubcallWarning()
+    drawer.isHidden = false
+    window.makeFirstResponder(window)
+    main.readVisibleSubcallWarning()
+    #expect(received.isEmpty)
+    drawer.focus()
+    try #require(main.subcallDrawerHasFocus)
+    main.readVisibleSubcallWarning()
+    main.readVisibleSubcallWarning()
+    #expect(received == [1] && main.selection == log.id)
+    call.pendingWarning = 3
+    snapshot.subcallsBySession[owner.id] = [call]
+    main.updateWorkspace(snapshot)
+    main.readVisibleSubcallWarning()
+    #expect(received == [1, 3] && main.selection == log.id)
+    call.pendingWarning = 0
+    snapshot.subcallsBySession[owner.id] = [call]
+    main.updateWorkspace(snapshot)
+    main.readVisibleSubcallWarning()
+    #expect(received == [1, 3] && !drawer.showsWarning)
+    #expect(WorkspacePresentation.subcallWarning(drawer.call) == .waitingStdin)
+  }
+
+  @Test func seeingOneWarningLeavesSiblingEvidenceAndParentActivityIntact() throws {
+    let parent = WorkspaceSnapshot.Session.make(
+      lifecycle: AnyoneReady.rawValue, unread: true, coreID: 41)
+    let request = WorkspaceSnapshot.Session.make(
+      lifecycle: AnyoneWaitingPermission.rawValue, coreID: 42)
+    let other = WorkspaceSnapshot.Session.make(
+      lifecycle: AnyoneReady.rawValue, unread: true, coreID: 43)
+    var first = WorkspaceSnapshot.Subcall.make(
+      id: 51, session: parent.id, warning: AnyoneSubcallWarningLog.rawValue, warningLine: "private")
+    var second = WorkspaceSnapshot.Subcall.make(
+      id: 52, session: parent.id, warning: AnyoneSubcallWarningWaitingStdin.rawValue)
+    func sidebar() -> WorkspaceSidebarContent {
+      let snapshot = WorkspaceSnapshot.make(
+        projects: [.init(id: 1, name: "A", root: "/alpha")],
+        sessions: [parent, request, other], focused: request.id, appActive: true,
+        subcallsBySession: [parent.id: [first, second]])
+      return .init(snapshot: snapshot, collapsed: [1], selected: request.id)
+    }
+    let initial = sidebar()
+    #expect(initial.activity.waiting == [request.id, parent.id])
+    #expect(initial.groups[0].sessions[0].warningCount == 2)
+    first.pendingWarning = 0
+    let row = sidebar().groups[0].sessions[0]
+    #expect(row.warningCount == 1 && row.warning == .waitingStdin)
+    #expect(row.activityTarget().subcall == second.id)
+    #expect(WorkspacePresentation.subcallWarning(first) == .log)
+    #expect(first.warningLine == "private" && !row.alerts.joined().contains("private"))
+    second.pendingWarning = 0
+    let read = sidebar()
+    #expect(read.activity.waiting == [request.id])
+    #expect(read.activity.completed == [parent.id, other.id])
+    #expect(read.activity.working == [parent.id])
+    #expect(read.groups[0].alerts.isEmpty && read.groups[0].warning == nil)
+    #expect(read.groups[0].sessions[0].activityDetail(.completed) == "本轮结束 · 2 个子调用运行中")
+    second.pendingWarning = 3
+    #expect(sidebar().activity.waiting == [request.id, parent.id])
+  }
+
   @Test func escapeThatClosesAPopoverCannotAlsoDismissTheFocusedDrawer() throws {
     _ = NSApplication.shared
     let (snapshot, call) = fixture(activeCore: 1)

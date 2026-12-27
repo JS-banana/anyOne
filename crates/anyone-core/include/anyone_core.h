@@ -793,6 +793,10 @@ typedef struct {
   AnyoneSubcallWarning warning;
   AnyoneText warning_line;
   /**
+   * The version awaiting a visible drawer. Zero for no warning or an acknowledged one.
+   */
+  uint64_t pending_warning;
+  /**
    * An independently verified native event log can be opened after exit.
    */
   bool event_log;
@@ -1710,6 +1714,19 @@ AnyoneStatus anyone_workspace_rename_session(const AnyoneWorkspace *ws,
                                              AnyoneUuid uuid,
                                              AnyoneText title,
                                              uint64_t *request);
+
+/**
+ * Acknowledge the exact warning displayed in a focused subcall drawer.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_read_subcall_warning(const AnyoneWorkspace *ws,
+                                                   AnyoneUuid owner,
+                                                   int64_t run_us,
+                                                   uint64_t id,
+                                                   uint64_t version,
+                                                   uint64_t *request);
 
 /**
  * Opt in to one background notification per subcall and warning category.

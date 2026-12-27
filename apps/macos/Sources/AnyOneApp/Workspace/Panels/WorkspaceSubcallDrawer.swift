@@ -21,6 +21,14 @@ final class WorkspaceSubcallDrawer: ThemePane {
   }
 
   private(set) var call: WorkspaceSnapshot.Subcall
+  var submittedWarning: UInt64?
+  var showsWarning: Bool {
+    guard call.pendingWarning != 0, window != nil, !warning.isHiddenOrHasHiddenAncestor,
+      layer?.animation(forKey: "subcall.arrival") == nil
+    else { return false }
+    layoutSubtreeIfNeeded()
+    return !warning.visibleRect.isEmpty && warning.visibleRect.contains(warning.bounds)
+  }
   private var buffer: WorkspaceSubcallLogBuffer
   private(set) var streams: [WorkspaceSubcallStream] = []
   private var followFailed = false
@@ -267,7 +275,7 @@ final class WorkspaceSubcallDrawer: ThemePane {
         line: call.agentKind == "agy" && timeline != nil ? nil : call.warningLine)
       warning.stringValue = issue == .log ? "⚠ \(message)" : message
       warning.toolTip = message
-      warning.textColor = issue.tone.native
+      warning.textColor = call.pendingWarning == 0 ? Theme.neutral.native : issue.tone.native
       warning.isHidden = false
     } else {
       warning.isHidden = true

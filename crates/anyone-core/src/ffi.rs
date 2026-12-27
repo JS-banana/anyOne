@@ -457,6 +457,8 @@ pub struct AnyoneSubcallSnapshot {
     pub result_path: AnyoneText,
     pub warning: AnyoneSubcallWarning,
     pub warning_line: AnyoneText,
+    /// The version awaiting a visible drawer. Zero for no warning or an acknowledged one.
+    pub pending_warning: u64,
     /// An independently verified native event log can be opened after exit.
     pub event_log: bool,
     /// A live or still-seeking source exists for automatic presentation.
@@ -1380,6 +1382,27 @@ pub unsafe extern "C" fn anyone_workspace_rename_session(
     unsafe {
         workspace::submit(ws, request, |ws| {
             ws.rename_session(uuid.into(), workspace::text(title)?.into())
+        })
+    }
+}
+
+/// Acknowledge the exact warning displayed in a focused subcall drawer.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_read_subcall_warning(
+    ws: *const AnyoneWorkspace,
+    owner: AnyoneUuid,
+    run_us: i64,
+    id: u64,
+    version: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: the caller keeps both pointers live for the submission.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.read_subcall_warning(owner.into(), run_us, id, version)
         })
     }
 }

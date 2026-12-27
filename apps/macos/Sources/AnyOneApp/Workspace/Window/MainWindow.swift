@@ -1070,7 +1070,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if let activityDetail, activityDetail != call.id { closeSubcallDrawer(restoreFocus: false) }
     findBar.dismiss(restoreFocus: false)
     if subcallDrawer?.call.id == call.id && subcallDrawer?.call.session == call.session {
-      if focus { subcallDrawer?.focus() }
+      if focus {
+        subcallDrawer?.focus()
+        updateReading()
+      }
       return
     }
     let drawer = WorkspaceSubcallDrawer(
@@ -1098,7 +1101,17 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     drawers.attach(drawer)
     sidebarState.viewedSubcallID = call.id
+    // The drawer can become first responder while the entry animation is
+    // still hiding its evidence. Recheck the same drawer after presentation.
+    CATransaction.begin()
+    CATransaction.setCompletionBlock { [weak self, weak drawer] in
+      DispatchQueue.main.async {
+        guard let self, let drawer, self.subcallDrawer === drawer else { return }
+        self.updateReading()
+      }
+    }
     terminalPane.showDrawer(drawer, animated: true)
+    CATransaction.commit()
     if focus ? call.hasTimeline : call.timelineCandidate {
       drawers.followTimeline()
     } else {
@@ -1106,6 +1119,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     updateTimeRefresh()
     if focus { drawer.focus() }
+    updateReading()
   }
 
   var subcallDrawerHasFocus: Bool {
@@ -1113,6 +1127,31 @@ final class MainWindow: NSObject, NSWindowDelegate {
       return false
     }
     return responder === drawer || responder.isDescendant(of: drawer)
+  }
+
+  func readVisibleSubcallWarning() {
+    guard let drawer = subcallDrawer, drawer.window === window, subcallDrawerHasFocus,
+      window.isKeyWindow, isWindowVisible, window.attachedSheet == nil, panels.open.isEmpty,
+      let snapshot = snapshotValue, snapshot.appActive, let send = logCommandSender
+    else { return }
+    let call = drawer.call
+    let version = call.pendingWarning
+    guard version != 0, drawer.submittedWarning != version,
+      let parent = snapshot.sessions.first(where: { $0.id == call.session }),
+      parent.runUS > 0, WorkspacePresentation.canVisitActivity(parent),
+      snapshot.subcallsBySession[parent.id]?.contains(where: {
+        $0.id == call.id && $0.pendingWarning == version
+      }) == true, drawer.showsWarning
+    else { return }
+    drawer.displayIfNeeded()
+    drawer.submittedWarning = version
+    send(.readSubcallWarning(parent: parent.id, run: parent.runUS, call: call.id, version: version))
+    {
+      [weak drawer] result in
+      if case .failure = result, drawer?.submittedWarning == version {
+        drawer?.submittedWarning = nil
+      }
+    }
   }
 
   func dismissFocusedSubcallDrawer() -> Bool {
@@ -1361,6 +1400,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
       self.readingScheduled = false
+      if self.mainWindowVisible && NSApp.isActive && self.subcallDrawerHasFocus {
+        self.stopReading()
+        self.readVisibleSubcallWarning()
+        return
+      }
       guard let target = self.readingTarget else {
         self.stopReading()
         return

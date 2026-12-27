@@ -97,6 +97,7 @@ pub(super) enum Action {
     RenameSession(Uuid, String),
     SetAppActive(bool, Instant),
     SetReader(Option<Reading>, Instant),
+    ReadSubcallWarning(Uuid, i64, u64, u64),
     SetSubcallAlerts(bool),
     SetWindowVisible(bool, Instant),
     SetSystemMetrics(bool),
@@ -338,6 +339,16 @@ impl Workspace {
         self.submit(Action::SetWindowVisible(visible, Instant::now()))
     }
 
+    pub(crate) fn read_subcall_warning(
+        &self,
+        owner: Uuid,
+        run_us: i64,
+        id: u64,
+        version: u64,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::ReadSubcallWarning(owner, run_us, id, version))
+    }
+
     pub(crate) fn set_reader_at(
         &self,
         reader: Option<Reading>,
@@ -454,6 +465,11 @@ impl State {
                 self.system.set_visible(visible, Instant::now());
                 self.subcalls.detail_hidden = !visible;
                 self.complete(request, Ok(Outcome::Done));
+                return;
+            }
+            Action::ReadSubcallWarning(owner, run_us, id, version) => {
+                let result = self.read_subcall_warning(owner, run_us, id, version);
+                self.complete(request, result.map(|()| Outcome::Done));
                 return;
             }
             Action::SetReader(reader, at) => {
@@ -635,6 +651,7 @@ impl State {
             | Action::FinishExited(..)
             | Action::SetWindowVisible(..)
             | Action::SetReader(..)
+            | Action::ReadSubcallWarning(..)
             | Action::SetSystemMetrics(..)
             | Action::SetAutoArchive(..)
             | Action::FollowSubcall(..)

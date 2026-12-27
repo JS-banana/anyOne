@@ -1357,6 +1357,80 @@ fn finished_actions_recheck_live_calls_and_keep_pending_reopen_in_its_project() 
 }
 
 #[test]
+fn reading_a_warning_is_scoped_to_the_presented_run_call_and_evidence() {
+    let daemon = Embedded::new();
+    let mut state = ready_workspace(&daemon, 2, Arc::new(|_| {}));
+    let active = state.sessions[0].uuid;
+    let owner = state.sessions[1].uuid;
+    let run = state.sessions[1].run_us();
+    state.focused = Some(active);
+    state.sessions[1].row.unread = true;
+    for id in [17, 18] {
+        let mut call = Call::new(
+            id,
+            owner,
+            Fingerprint {
+                pid: -(id as i32),
+                started_at: 1,
+            },
+            Details {
+                agent: AgentKind::Codex,
+                model: None,
+                effort: None,
+                cwd: None,
+                output: None,
+            },
+            Tracking::new(0, None, Vec::new()),
+            Instant::now(),
+        );
+        assert!(call.update_warning(true, false));
+        state.subcalls.calls.push(call);
+    }
+    let first = state.subcalls.calls[0].pending_warning();
+    assert_ne!(first, 0);
+    assert!(!state.subcalls.calls[0].update_warning(true, false));
+    assert!(state.read_subcall_warning(owner, run, 17, first).is_err());
+    state.app_active = true;
+    assert!(state.read_subcall_warning(owner, run, 17, first).is_err());
+    state.set_reading_window(true, Instant::now());
+    assert!(state.read_subcall_warning(active, run, 17, first).is_err());
+    assert!(
+        state
+            .read_subcall_warning(owner, run + 1, 17, first)
+            .is_err()
+    );
+    assert!(state.read_subcall_warning(owner, run, 17, 0).is_err());
+    state.sessions[1].displaced = true;
+    assert!(state.read_subcall_warning(owner, run, 17, first).is_err());
+    state.sessions[1].displaced = false;
+    assert_eq!(state.subcalls.calls[0].pending_warning(), first);
+    state.command(123, Action::ReadSubcallWarning(owner, run, 17, first));
+    let view = state.subcalls.snapshots(Instant::now());
+    assert_eq!(view[0].pending_warning, 0);
+    assert_eq!(view[0].warning, SubcallWarning::WaitingStdin);
+    assert_ne!(view[1].pending_warning, 0);
+    assert!(state.sessions[1].row.unread);
+    assert_eq!(state.focused, Some(active));
+    let call = &mut state.subcalls.calls[0];
+    assert!(!call.update_warning(true, false));
+    assert_eq!(call.pending_warning(), 0);
+    assert!(call.update_warning(false, false));
+    assert!(call.update_warning(true, false));
+    let again = call.pending_warning();
+    assert_ne!(again, first);
+    assert!(state.read_subcall_warning(owner, run, 17, first).is_err());
+    assert_eq!(state.subcalls.calls[0].pending_warning(), again);
+    let reason = SubcallWarning::Log("usage limit".into());
+    assert!(state.subcalls.calls[0].set_warning(reason.clone()));
+    assert!(state.read_subcall_warning(owner, run, 17, again).is_err());
+    let latest = state.subcalls.calls[0].pending_warning();
+    state.read_subcall_warning(owner, run, 17, latest).unwrap();
+    assert_eq!(state.subcalls.calls[0].warning, reason);
+    state.subcalls.remove_session(owner);
+    assert!(state.read_subcall_warning(owner, run, 17, latest).is_err());
+}
+
+#[test]
 fn companion_stall_uses_the_existing_alert_edge_and_never_replays_it() {
     let daemon = Embedded::new();
     let hints = Arc::new(Mutex::new(Vec::new()));

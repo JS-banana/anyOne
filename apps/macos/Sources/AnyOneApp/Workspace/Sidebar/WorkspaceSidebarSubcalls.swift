@@ -174,11 +174,12 @@ struct WorkspaceSidebarSubcalls: View {
         .frame(minWidth: 32, maxWidth: .infinity, alignment: .leading)
         if let warning {
           ViewThatFits(in: .horizontal) {
-            Text("\(status) · \(warning.shortReason)").fixedSize()
+            Text("\(call.pendingWarning == 0 ? "已查看" : status) · \(warning.shortReason)")
+              .fixedSize()
             Text(warning.shortReason).fixedSize()
             Image(systemName: "exclamationmark.triangle.fill")
           }
-          .foregroundStyle(warning.tone.color)
+          .foregroundStyle(call.pendingWarning == 0 ? Theme.neutral.color : warning.tone.color)
           .layoutPriority(1)
         } else {
           Text(status)
@@ -203,7 +204,7 @@ struct WorkspaceSidebarSubcalls: View {
       .padding(.horizontal, 5)
       .frame(minHeight: DesignTokens.SidebarGeometry.subcallRowHeight)
       .background {
-        if let warning {
+        if let warning, call.pendingWarning != 0 {
           shape.fill(warning.tone.color.opacity(0.09))
         } else if viewed {
           shape.fill(DesignTokens.Fill.rowSelected.color.opacity(0.75))

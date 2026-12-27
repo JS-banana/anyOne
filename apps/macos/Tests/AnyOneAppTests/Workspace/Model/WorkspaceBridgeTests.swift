@@ -155,7 +155,8 @@ import Testing
       endedAt: date(1_700_000_000_055), cpuNS: 56,
       stdinKind: AnyoneSubcallStdinPipeClosed.rawValue, stdoutPath: "stdout-0",
       stderrPath: "stderr-0", resultPath: "result-0",
-      warning: AnyoneSubcallWarningLog.rawValue, warningLine: "warning-0", parentID: 52,
+      warning: AnyoneSubcallWarningLog.rawValue, warningLine: "warning-0", pendingWarning: 57,
+      parentID: 52,
       eventLog: true, timelineCandidate: false, automaticLog: .result),
     .init(
       id: .max, session: uuid(2), pid: .max, agentKind: "agy", model: long("model"),
@@ -163,7 +164,8 @@ import Testing
       cpuNS: .max, stdinKind: AnyoneSubcallStdinDevNull.rawValue, stdoutPath: long("stdout"),
       stderrPath: long("stderr"), resultPath: long("result"),
       warning: AnyoneSubcallWarningNoFinalOutput.rawValue, warningLine: nil,
-      parentID: .max - 1, eventLog: false, timelineCandidate: true, automaticLog: .stderr),
+      pendingWarning: .max, parentID: .max - 1, eventLog: false, timelineCandidate: true,
+      automaticLog: .stderr),
     .init(
       id: 1, session: uuid(3), pid: .min, agentKind: "pi", model: nil, effort: nil, cwd: "",
       startedAt: date(.min), endedAt: nil, cpuNS: 0,

@@ -191,6 +191,7 @@ fn subcall(row: u8) -> SubcallSnapshot {
             1 => SubcallWarning::NoFinalOutput,
             _ => SubcallWarning::None,
         },
+        pending_warning: [57, u64::MAX, 0][row as usize],
         event_log: row == 0,
         timeline_candidate: row == 1,
         automatic_log: [

@@ -40,7 +40,7 @@ struct CompanionNotice: Equatable {
           seconds < 3600 ? "\(seconds / 60) 分钟" : "\(seconds / 3600) 小时 \(seconds / 60 % 60) 分钟"
       case .stalled(_, let callID):
         guard let call = snapshot.subcallsBySession[id]?.first(where: { $0.id == callID }),
-          call.isRunning, call.warning == AnyoneSubcallWarningWaitingStdin.rawValue,
+          call.isRunning, WorkspacePresentation.pendingSubcallWarning(call) == .waitingStdin,
           AgentAppearance.kinds.contains(call.agentKind)
         else { return nil }
         pose = .waiting

@@ -1144,7 +1144,7 @@ struct UISnapshot: Sendable {
         resultPath: "/tmp/focus.md",
         warning: mixed || cards
           ? AnyoneSubcallNoWarning.rawValue : AnyoneSubcallWarningLog.rawValue,
-        warningLine: mixed || cards ? nil : logWarning),
+        warningLine: mixed || cards ? nil : logWarning, pendingWarning: mixed || cards ? 0 : 1),
       .init(
         id: 2, session: parent, pid: 4023, agentKind: "pi", model: "sol", effort: "low",
         cwd: "/projects/one-rust/worktrees/sidebar", startedAt: now.addingTimeInterval(-70),
@@ -1155,7 +1155,7 @@ struct UISnapshot: Sendable {
           ? AnyoneSubcallNoWarning.rawValue
           : mixed
             ? AnyoneSubcallWarningLog.rawValue : AnyoneSubcallWarningWaitingStdin.rawValue,
-        warningLine: mixed ? logWarning : nil),
+        warningLine: mixed ? logWarning : nil, pendingWarning: cards ? 0 : 2),
     ]
     if mixed {
       subcalls.insert(

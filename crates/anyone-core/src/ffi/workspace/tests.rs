@@ -154,6 +154,7 @@ struct CopiedSubcall {
     cpu_ns: u64,
     stdin: AnyoneSubcallStdin,
     warning: AnyoneSubcallWarning,
+    pending_warning: u64,
     strings: [Option<String>; 8],
 }
 
@@ -266,6 +267,7 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                             cpu_ns: c.cpu_ns,
                             stdin: c.stdin_kind,
                             warning: c.warning,
+                            pending_warning: c.pending_warning,
                             strings: [
                                 read(c.agent_kind),
                                 read(c.model),
@@ -1189,6 +1191,7 @@ while [ ! -e finish ]; do /bin/sleep .025; done
     assert_eq!(call.ended_at_ms, 0);
     assert_eq!(call.stdin, AnyoneSubcallStdin::AnyoneSubcallStdinDevNull);
     assert_eq!(call.warning, AnyoneSubcallWarning::AnyoneSubcallWarningLog);
+    assert_ne!(call.pending_warning, 0);
     assert_eq!(
         call.strings,
         [
@@ -1212,6 +1215,27 @@ while [ ! -e finish ]; do /bin/sleep .025; done
             AnyoneStatus::AnyoneInvalidArgument
         );
         assert_eq!(request, 0);
+        client.command(|ws, out| anyone_workspace_set_app_active(ws, true, out));
+        client.command(|ws, out| anyone_workspace_set_window_visible(ws, true, out));
+        client.command(|ws, out| {
+            anyone_workspace_read_subcall_warning(
+                ws,
+                call.session,
+                snapshot.sessions[0].run_us,
+                call.id,
+                call.pending_warning,
+                out,
+            )
+        });
+        let seen = client.snapshot(|s| {
+            s.subcalls
+                .iter()
+                .any(|c| c.id == call.id && c.pending_warning == 0)
+        });
+        let evidence = seen.subcalls.iter().find(|c| c.id == call.id).unwrap();
+        assert_eq!(evidence.warning, call.warning);
+        assert_eq!(evidence.strings[7], call.strings[7]);
+        assert_eq!(seen.focused, snapshot.focused);
         client.command(|ws, out| {
             anyone_workspace_follow_subcall_log(
                 ws,
@@ -1250,6 +1274,7 @@ while [ ! -e finish ]; do /bin/sleep .025; done
     });
     let ended = done.subcalls.iter().find(|c| c.id == call.id).unwrap();
     assert_eq!(ended.warning, AnyoneSubcallWarning::AnyoneSubcallWarningLog);
+    assert_eq!(ended.pending_warning, 0);
 }
 
 #[test]
@@ -1501,6 +1526,12 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
         );
         layout!(AnyoneReading, uuid, core_id, run_us, version);
         layout!(AnyoneFrame, missing_count, at_live_edge);
+        layout!(
+            AnyoneSubcallSnapshot,
+            warning_line,
+            pending_warning,
+            automatic_log
+        );
         layout!(AnyoneWorkspaceSnapshot, quotas, quota_count);
         layout!(
             AnyoneWorkspaceSnapshot,

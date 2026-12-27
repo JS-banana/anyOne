@@ -162,6 +162,7 @@ impl Companion {
                     && s.session == id
                     && s.ended_at_ms == 0
                     && s.warning == SubcallWarning::WaitingStdin
+                    && s.pending_warning != 0
             }))
             .then_some(CompanionEvent::Stalled(id, call))
         });

@@ -366,6 +366,8 @@ final class WorkspaceHandle: @unchecked Sendable {
         }
       case .setSubcallAlerts(let enabled):
         anyone_workspace_set_subcall_alerts(raw, enabled, &request)
+      case .readSubcallWarning(let parent, let run, let call, let version):
+        anyone_workspace_read_subcall_warning(raw, uuid(parent), run, call, version, &request)
       case .setCompanion(let enabled, let threshold, let reminders):
         anyone_workspace_set_companion(
           raw, enabled, threshold, reminders.breaks, reminders.recap, &request)
@@ -424,6 +426,7 @@ final class WorkspaceRuntime {
     case setAppActive(Bool)
     case setReader(WorkspaceSnapshot.Reading?)
     case setSubcallAlerts(Bool)
+    case readSubcallWarning(parent: UUID, run: Int64, call: UInt64, version: UInt64)
     case setWindowVisible(Bool)
     case setCompanion(Bool, UInt8, CompanionReminders)
     case companionRecapShown(UInt32)
@@ -508,7 +511,7 @@ final class WorkspaceRuntime {
       return
     }
     switch command {
-    case .focus, .setAppActive, .setReader, .setWindowVisible, .setVisible:
+    case .focus, .setAppActive, .setReader, .readSubcallWarning, .setWindowVisible, .setVisible:
       // The FFI call only enqueues. Post these events before IO can deliver
       // later activity with a timestamp between the UI event and enqueue.
       let (status, request) = handle.enqueue(command, eventTime: anyone_workspace_event_time())

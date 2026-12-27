@@ -413,13 +413,17 @@ enum WorkspacePresentation {
     }
   }
 
+  static func pendingSubcallWarning(_ call: WorkspaceSnapshot.Subcall) -> SubcallWarning? {
+    call.pendingWarning == 0 ? nil : subcallWarning(call)
+  }
+
   static func subcallSummary(
     _ calls: [WorkspaceSnapshot.Subcall], extraRunning: Int, now: Date
   ) -> SubcallSummary? {
     guard !calls.isEmpty || extraRunning > 0 else { return nil }
     let running = calls.filter(\.isRunning)
     let count = running.count + extraRunning
-    let warning = calls.compactMap(subcallWarning).max()
+    let warning = calls.compactMap(pendingSubcallWarning).max()
     let prefix = warning == .log ? "⚠ ↳ " : "↳ "
     let status = count > 0 ? "\(count) 个子调用运行中" : "子调用已结束"
     let listed = count > 0 ? running : calls
@@ -442,7 +446,9 @@ enum WorkspacePresentation {
     shown: ArraySlice<WorkspaceSnapshot.Subcall>
   ) -> String? {
     let shownIDs = Set(shown.map(\.id))
-    let unlisted = calls.filter { !shownIDs.contains($0.id) && subcallWarning($0) == warning }
+    let unlisted = calls.filter {
+      !shownIDs.contains($0.id) && pendingSubcallWarning($0) == warning
+    }
     guard !unlisted.isEmpty else { return nil }
     let ended = unlisted.filter { !$0.isRunning }
     let running = unlisted.count - ended.count
@@ -606,10 +612,10 @@ struct WorkspaceSidebarContent: Equatable {
     }
     var endedSubcalls: Int { subcalls.count + extraRunningSubcalls - runningSubcalls }
     var warningCount: Int {
-      subcalls.lazy.filter { WorkspacePresentation.subcallWarning($0) != nil }.count
+      subcalls.lazy.filter { WorkspacePresentation.pendingSubcallWarning($0) != nil }.count
     }
     var warning: WorkspacePresentation.SubcallWarning? {
-      subcalls.compactMap(WorkspacePresentation.subcallWarning).max()
+      subcalls.compactMap(WorkspacePresentation.pendingSubcallWarning).max()
     }
 
     func callName(_ call: WorkspaceSnapshot.Subcall) -> String {
@@ -623,13 +629,15 @@ struct WorkspaceSidebarContent: Equatable {
         call.cwd,
         WorkspacePresentation.subcallDuration(call, now: now),
         WorkspacePresentation.subcallCPU(call), WorkspacePresentation.subcallStatus(call),
-        WorkspacePresentation.subcallWarning(call)?.summaryReason,
+        WorkspacePresentation.subcallWarning(call).map {
+          call.pendingWarning == 0 ? "\($0.summaryReason)（已查看）" : $0.summaryReason
+        },
       ].compactMap { $0 }.filter { !$0.isEmpty }
     }
 
     var alerts: [String] {
       subcalls.compactMap { call in
-        guard let warning = WorkspacePresentation.subcallWarning(call) else { return nil }
+        guard let warning = WorkspacePresentation.pendingSubcallWarning(call) else { return nil }
         return
           "\(callName(call)) · \(WorkspacePresentation.subcallStatus(call)) · \(warning.shortReason)"
       }
@@ -790,7 +798,9 @@ struct WorkspaceSidebarContent: Equatable {
               reason = .error(error)
             } else {
               for call in calls {
-                guard let warning = WorkspacePresentation.subcallWarning(call) else { continue }
+                guard let warning = WorkspacePresentation.pendingSubcallWarning(call) else {
+                  continue
+                }
                 warnings.append(session.id)
                 reason = .warning(call.id, warning)
                 break

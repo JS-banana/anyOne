@@ -48,6 +48,8 @@ pub struct SubcallSnapshot {
     pub stderr_path: Option<String>,
     pub result_path: Option<String>,
     pub warning: SubcallWarning,
+    /// Nonzero only while the displayed evidence still needs to be seen.
+    pub pending_warning: u64,
     pub event_log: bool,
     pub timeline_candidate: bool,
     pub automatic_log: Option<SubcallStream>,
@@ -125,6 +127,8 @@ struct Call {
     last_growth: Instant,
     logs: WarningLogs,
     warning: SubcallWarning,
+    warning_version: u64,
+    warning_seen: bool,
     detected: Alerts,
     announced: Alerts,
 }
@@ -178,6 +182,8 @@ impl Call {
             last_growth: now,
             logs: WarningLogs::default(),
             warning: SubcallWarning::None,
+            warning_version: 0,
+            warning_seen: false,
             detected: Alerts::default(),
             announced: Alerts::default(),
         }
@@ -387,9 +393,27 @@ impl Call {
         } else {
             SubcallWarning::None
         };
-        let changed = self.warning != warning;
+        self.set_warning(warning)
+    }
+
+    fn set_warning(&mut self, warning: SubcallWarning) -> bool {
+        if self.warning == warning {
+            return false;
+        }
+        // Waiting can disappear and recur in the same process. The first
+        // drawer's receipt must not consume the second observation.
+        self.warning_version = self.warning_version.wrapping_add(1).max(1);
+        self.warning_seen = false;
         self.warning = warning;
-        changed
+        true
+    }
+
+    fn pending_warning(&self) -> u64 {
+        if self.warning_seen || self.warning == SubcallWarning::None {
+            0
+        } else {
+            self.warning_version
+        }
     }
 
     fn no_final_output(&self) -> bool {
@@ -434,6 +458,7 @@ impl Call {
             stderr_path: path(SubcallStream::Stderr),
             result_path: path(SubcallStream::Result),
             warning: self.warning.clone(),
+            pending_warning: self.pending_warning(),
             event_log: self
                 .agy_log
                 .as_deref()
@@ -634,8 +659,7 @@ impl Observer {
             } else if status == Liveness::Alive {
                 changed |= call.sample(now, wall_ms, self.retention.idle, None);
             } else if call.warning == SubcallWarning::WaitingStdin {
-                call.warning = SubcallWarning::None;
-                changed = true;
+                changed |= call.set_warning(SubcallWarning::None);
             }
         }
         changed
@@ -1030,6 +1054,42 @@ impl State {
                 )
             })
             .collect()
+    }
+
+    pub(super) fn read_subcall_warning(
+        &mut self,
+        owner: Uuid,
+        run_us: i64,
+        id: u64,
+        version: u64,
+    ) -> Result<(), Error> {
+        let parent = &self.sessions[self.index(owner)?];
+        // A drawer may belong to another project. It never needs to take
+        // focus from that project's PTY or change the parent's unread bit.
+        if !self.app_active
+            || !self.reading_window_visible
+            || parent.run_us() != run_us
+            || parent.displaced
+            || parent.row.closing
+            || parent.lifecycle() == Lifecycle::Dormant
+            || version == 0
+        {
+            return Err(Error::Invalid);
+        }
+        let call = self
+            .subcalls
+            .calls
+            .iter_mut()
+            .find(|call| call.id == id && call.session == owner)
+            .ok_or(Error::NotFound)?;
+        if call.warning_version != version || call.warning == SubcallWarning::None {
+            return Err(Error::Invalid);
+        }
+        if !call.warning_seen {
+            call.warning_seen = true;
+            self.push.pending = true;
+        }
+        Ok(())
     }
 
     fn notify_subcall_alerts(&mut self) {
