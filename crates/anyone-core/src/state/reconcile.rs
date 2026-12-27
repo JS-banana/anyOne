@@ -36,6 +36,10 @@ pub(super) struct Inventory {
 }
 
 impl Inventory {
+    pub(super) fn checking_exit(&self, uuid: Uuid) -> bool {
+        self.known && self.list_deadline().is_some() && self.ending.contains(&uuid)
+    }
+
     pub(super) fn can_locate_notification(&self, uuid: Uuid) -> bool {
         self.known
             && !self.listing

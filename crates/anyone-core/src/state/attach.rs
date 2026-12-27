@@ -13,9 +13,16 @@ pub(super) struct Attachments {
     active: Option<Active>,
     exhausted: HashSet<Uuid>,
     focus: Option<(Uuid, CommandId)>,
-    notification: Option<(CommandId, NotificationTarget, Instant)>,
+    notification: Option<PendingVisit>,
     notification_focus: Option<NotificationFocus>,
     ticket: u64,
+}
+
+struct PendingVisit {
+    request: CommandId,
+    target: NotificationTarget,
+    at: Instant,
+    waiting_for_inventory: bool,
 }
 
 struct NotificationFocus {
@@ -26,7 +33,14 @@ struct NotificationFocus {
 impl Attachments {
     fn awaiting_notification(&self, uuid: Uuid) -> bool {
         self.notification
-            .is_some_and(|(_, target, _)| target.uuid == uuid)
+            .as_ref()
+            .is_some_and(|visit| visit.target.uuid == uuid)
+    }
+
+    pub(super) fn pending_visit(&self, id: CommandId) -> bool {
+        self.notification
+            .as_ref()
+            .is_some_and(|visit| visit.request == id)
     }
 
     pub(super) fn has_work(&self) -> bool {
@@ -48,6 +62,10 @@ struct Active {
 }
 
 impl State {
+    fn wait_for_inventory(&self, uuid: Uuid, at: Instant) -> bool {
+        self.listing() || (self.inventory.checking_exit(uuid) && at.elapsed() < ATTACH_TIMEOUT)
+    }
+
     // A database row alone cannot prove that the old process is still here.
     // This command runs behind List, and again at attach completion if needed.
     fn notification_session(&self, target: NotificationTarget) -> Option<usize> {
@@ -79,6 +97,21 @@ impl State {
         target: NotificationTarget,
         at: Instant,
     ) {
+        // Attached can arrive during another session's archive reservation
+        // or before the exit watch's List. Keep the click revocable while
+        // the VT continues to replay, then verify the exact run again.
+        let waiting_for_inventory = self.wait_for_inventory(target.uuid, at);
+        let visit = PendingVisit {
+            request,
+            target,
+            at,
+            waiting_for_inventory,
+        };
+        if waiting_for_inventory {
+            self.cancel_notification_attach();
+            self.attachments.notification = Some(visit);
+            return;
+        }
         let Some(index) = self.notification_session(target) else {
             self.complete(request, Err(Error::NotFound));
             return;
@@ -101,7 +134,7 @@ impl State {
         self.cancel_notification_attach();
         let s = &self.sessions[index];
         if s.core_id.is_none() && s.remote.is_some() {
-            self.attachments.notification = Some((request, target, at));
+            self.attachments.notification = Some(visit);
             self.attachments.exhausted.remove(&target.uuid);
             self.queue_attach(index);
             return;
@@ -116,17 +149,13 @@ impl State {
     }
 
     fn cancel_notification_attach(&mut self) {
-        if let Some((request, ..)) = self.attachments.notification.take() {
-            self.complete(request, Err(Error::Invalid));
+        if let Some(visit) = self.attachments.notification.take() {
+            self.complete(visit.request, Err(Error::Invalid));
         }
     }
 
     pub(super) fn withdraw_notification(&mut self, visit: CommandId) {
-        if self
-            .attachments
-            .notification
-            .is_some_and(|(id, ..)| id == visit)
-        {
+        if self.attachments.pending_visit(visit) {
             self.cancel_notification_attach();
         }
         // Input or another UI action can win after publication but before Swift
@@ -218,6 +247,12 @@ impl State {
     }
 
     pub(super) fn tick_attach(&mut self, allow_start: bool) {
+        if self.attachments.notification.as_ref().is_some_and(|v| {
+            v.waiting_for_inventory && !self.wait_for_inventory(v.target.uuid, v.at)
+        }) {
+            let visit = self.attachments.notification.take().unwrap();
+            self.visit_notification(visit.request, visit.target, visit.at);
+        }
         let now = Instant::now();
         if self
             .attachments
@@ -452,15 +487,15 @@ impl State {
     }
 
     fn complete_attach_focus(&mut self, uuid: Uuid, result: Result<Outcome, Error>) {
-        if let Some((request, target, at)) = self
+        if let Some(visit) = self
             .attachments
             .notification
-            .take_if(|(_, target, _)| target.uuid == uuid)
+            .take_if(|visit| visit.target.uuid == uuid)
         {
             if result.is_ok() {
-                self.visit_notification(request, target, at);
+                self.visit_notification(visit.request, visit.target, visit.at);
             } else {
-                self.complete(request, Err(Error::NotFound));
+                self.complete(visit.request, Err(Error::NotFound));
             }
         }
         if self

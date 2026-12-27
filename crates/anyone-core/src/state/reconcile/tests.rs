@@ -122,6 +122,55 @@ fn successful_connection_advances_a_saturated_list_deadline_without_resetting_ba
 }
 
 #[test]
+fn notification_can_land_on_a_retained_screen_when_the_process_exits_during_attach() {
+    let daemon = Embedded::new();
+    let mut state = model(&daemon);
+    let project = crate::test_support::project(&mut state.store, &state.home, "live", "Live");
+    let uuid = crate::test_support::uuid();
+    let row = insert_session(
+        &mut state.store,
+        uuid,
+        project,
+        &state.home,
+        store::SessionLaunch::Profile(5),
+        Lifecycle::Starting,
+        None,
+    )
+    .unwrap();
+    state.sessions.push(Session::new(uuid, row));
+    let mut remote = RemoteSession {
+        uuid,
+        pid: std::process::id() as i32,
+        size: GRID,
+        head: 0,
+        tail: 0,
+        exit: None,
+        group_alive: true,
+    };
+    state.listed(Ok(vec![remote.clone()]));
+    let target = NotificationTarget {
+        uuid,
+        run_us: state.sessions[0].run_us(),
+        subcall: None,
+    };
+    state.visit_notification(9, target, Instant::now());
+    state.tick_attach(true);
+    // Simulate callbacks in order. The exit watch fires before the daemon
+    // delivers the retained VT. No stale database row may be focused here.
+    state.remote_event(io::RemoteEvent::ProcessEnded(uuid));
+    state.attach_result(1, Ok(7));
+    state.tick_attach(true);
+    assert_eq!(state.sessions[0].core_id, Some(7));
+    assert!(state.focused.is_none());
+    remote.exit = Some(Exit::Code(0));
+    remote.group_alive = false;
+    state.listed(Ok(vec![remote]));
+    state.tick_attach(true);
+    assert_eq!(state.sessions[0].finished_run(), Some(target.run_us));
+    assert_eq!(state.focused, Some(uuid));
+}
+
+#[test]
 fn closing_inventory_backoff_survives_occupied_uuid_errors_and_disconnect() {
     let daemon = Embedded::new();
     let mut state = model(&daemon);

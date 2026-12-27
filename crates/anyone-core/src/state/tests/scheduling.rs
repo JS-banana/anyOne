@@ -243,6 +243,98 @@ fn notification_waits_for_inventory_and_publishes_the_attached_run_before_succes
 }
 
 #[test]
+fn notification_attach_during_archive_waits_for_the_confirmed_inventory() {
+    for withdraw in [false, true] {
+        let home = temp();
+        let f = Fixture::new(home.path());
+        f.warm();
+        let live = insert_missing(&f.home, &f.project, "Starting");
+        let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+        let project = crate::test_support::project(&mut store, &f.project, "Archive", "Archive");
+        let other = super::history::exited(&mut store, project, &f.project, 1);
+        drop(store);
+        let listener = bind(&f.home);
+        let mut client = f.open();
+        let mut peer = accepted_version(
+            listener,
+            protocol::VERSION,
+            1,
+            42,
+            format!("fixture{}", protocol::RELEASE_SUFFIX),
+        );
+        let (initial, ..) = client.snapshot(|s| s.environment_refresh.is_some());
+        let target = NotificationTarget {
+            uuid: live,
+            run_us: session(&initial, live).unwrap().run_us,
+            subcall: None,
+        };
+        let visit = client
+            .workspace
+            .visit_notification_at(target, Instant::now())
+            .unwrap();
+        list(&mut peer, vec![reconciliation::mock_live(live, 0)]);
+        let (ticket, uuid) = reconciliation::attachment(&mut peer);
+        assert_eq!(uuid, live);
+        let archive = client
+            .workspace
+            .finish_exited(vec![(other, 1)], false)
+            .unwrap();
+        let Some(Request::ReserveExited { request_id, .. }) = request(&mut peer) else {
+            panic!("expected reservation")
+        };
+        reconciliation::attached(&mut peer, ticket, live, 0);
+        let (attached, ..) = client.snapshot(|s| session(s, live).unwrap().core_id.is_some());
+        assert_eq!(attached.focused, None);
+        assert!(command_results(&mut client, &[visit]).is_empty());
+        if withdraw {
+            let cancel = client.workspace.withdraw_notification(visit).unwrap();
+            client.result(cancel).unwrap();
+            assert!(matches!(client.result(visit), Err(Error::Invalid)));
+        }
+        reply(
+            &mut peer,
+            Wire::Sessions {
+                request_id,
+                sessions: vec![reconciliation::mock_live(live, 0)],
+            },
+        );
+        loop {
+            match request(&mut peer).unwrap() {
+                Request::Restore { .. } | Request::ResolveExited { commit: true, .. } => (),
+                Request::List { request_id } => {
+                    assert!(command_results(&mut client, &[visit]).is_empty());
+                    reply(
+                        &mut peer,
+                        Wire::Sessions {
+                            request_id,
+                            sessions: vec![reconciliation::mock_live(live, 0)],
+                        },
+                    );
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        client.result(archive).unwrap();
+        if !withdraw {
+            assert_eq!(client.result(visit).unwrap(), Outcome::Done);
+        }
+        let fence = client.workspace.set_app_active(true).unwrap();
+        client.result(fence).unwrap();
+        let (after, ..) = client.snapshot(|s| s.app_active);
+        assert_eq!(after.focused, (!withdraw).then_some(live));
+        if withdraw {
+            assert!(
+                !client
+                    .queued
+                    .iter()
+                    .any(|ev| matches!(ev, Seen::Snapshot(s, ..) if s.focused == Some(live)))
+            );
+        }
+    }
+}
+
+#[test]
 fn commands_wait_for_the_list_barrier_and_replay_in_order() {
     let home = temp();
     let f = Fixture::new(home.path());

@@ -495,15 +495,19 @@ impl State {
             }
             // A click withdrawn behind the barrier must not momentarily
             // publish a stale focus when the list arrives.
-            if let Message::Command(request, Action::WithdrawNotification(id)) = message
-                && let Some(pos) = deferred.iter().position(|m| {
+            if let Message::Command(request, Action::WithdrawNotification(id)) = message {
+                if let Some(pos) = deferred.iter().position(|m| {
                     matches!(m, Message::Command(queued, Action::VisitNotification(..)) if *queued == id)
-                })
-            {
-                deferred.remove(pos);
-                self.complete(id, Err(Error::Invalid));
-                self.complete(request, Ok(Outcome::Done));
-                continue;
+                }) {
+                    deferred.remove(pos);
+                    self.complete(id, Err(Error::Invalid));
+                    self.complete(request, Ok(Outcome::Done));
+                    continue;
+                }
+                if self.attachments.pending_visit(id) {
+                    self.command(request, Action::WithdrawNotification(id));
+                    continue;
+                }
             }
             // Preferences must be able to stop sampling or withdraw an
             // automatic archive while the daemon is preparing its List.
