@@ -173,8 +173,6 @@ extension WorkspaceIntegrationTests {
       try await poll { main.panels.open[.history] == nil }
       #expect(main.perform(.close))
       #expect(main.fileReading == nil && main.panels.open[.changes] != nil)
-      // Without another interaction a removed file should still lead back
-      // to the list, with no accidental retargeting of Return.
       let remaining = try #require(main.panels.open[.changes] as? WorkspaceChangesPopover)
       try await poll(until: { !remaining.state.loading }, timeout: .seconds(12))
       #expect(remaining.state.selected == nil)
@@ -185,7 +183,22 @@ extension WorkspaceIntegrationTests {
       try await onUtility {
         Result { try FileManager.default.removeItem(at: folder.appending(path: "other.md")) }
       }.get()
-      main.fileReading?.view.onRefresh?()
+      // A request to switch or reopen can be waiting for the core without
+      // owning any panel yet. Simulate that exact gap before its completion.
+      let deleting = try #require(main.fileReading)
+      deleting.view.onRefresh?()
+      let pendingRemoval = deleting.attempt
+      let newerSelection = main.advanceSelectionRevision()
+      try await poll(
+        until: { main.fileReading !== deleting || deleting.attempt != pendingRemoval },
+        timeout: .seconds(12))
+      #expect(main.selectionRevision == newerSelection)
+      #expect(main.panels.open[.changes] == nil)
+      try #require(main.fileReading === deleting && deleting.point == nil)
+
+      // A new explicit refresh after the intervening action may return to
+      // the list, with no accidental retargeting of Return.
+      deleting.view.onRefresh?()
       try await poll(
         until: { main.fileReading == nil && main.panels.open[.changes] != nil },
         timeout: .seconds(12))

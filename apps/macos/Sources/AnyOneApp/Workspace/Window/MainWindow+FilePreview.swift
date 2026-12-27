@@ -35,6 +35,7 @@ final class WorkspaceFileReading {
 
   let location: Location
   let view: WorkspaceFilePreviewView
+  var selectionRevision: UInt64
   var revision: UInt64
   var mode: WorkspaceFileDocument.Mode = .diff
   var expanded = false
@@ -51,9 +52,10 @@ final class WorkspaceFileReading {
       position: view.position)
   }
 
-  init(_ location: Location, revision: UInt64) {
+  init(_ location: Location, revision: UInt64, selectionRevision: UInt64) {
     self.location = location
     self.revision = revision
+    self.selectionRevision = selectionRevision
     view = WorkspaceFilePreviewView(
       file: location.file, worktree: location.tree, branch: location.branch, canOpen: false)
   }
@@ -76,6 +78,7 @@ extension MainWindow {
     }
     return window.isKeyWindow && isWindowVisible && window.attachedSheet == nil
       && panels.open.isEmpty && focus.isDescendant(of: reading.view)
+      && reading.selectionRevision == selectionRevision
   }
 
   private func fileWasRemoved(_ reading: WorkspaceFileReading) {
@@ -96,7 +99,12 @@ extension MainWindow {
     // or switch a user who was inspecting source back to diff mode.
     let prior = fileReading
     let focus = prior == nil || readerHasFocus
-    let reading = WorkspaceFileReading(location, revision: revision)
+    // Replacing the view after a list refresh is still the same visit.
+    // In particular, it cannot supersede a pending history or launch action
+    // that has no sheet or popover of its own.
+    let reading = WorkspaceFileReading(
+      location, revision: revision, selectionRevision: prior?.selectionRevision ?? selectionRevision
+    )
     reading.expanded = prior?.expanded ?? point?.expanded ?? false
     reading.mode = point?.mode ?? prior?.mode ?? .diff
     let view = reading.view
@@ -113,10 +121,12 @@ extension MainWindow {
     }
     view.onMode = { [weak self, weak reading] mode in
       guard let self, let reading, self.fileReading === reading, reading.token != 0 else { return }
+      reading.selectionRevision = self.selectionRevision
       self.readFile(reading, mode: mode, previous: reading.point)
     }
     view.onRefresh = { [weak self, weak reading] in
       guard let self, let reading, self.fileReading === reading else { return }
+      reading.selectionRevision = self.selectionRevision
       self.refreshFile(reading, returning: nil)
     }
     view.onOpen = { [weak self, weak reading] in
