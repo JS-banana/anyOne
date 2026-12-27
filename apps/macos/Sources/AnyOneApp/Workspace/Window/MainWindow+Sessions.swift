@@ -68,7 +68,7 @@ extension MainWindow {
     case .confirm(let running):
       let alert = Self.closeAlert(
         for: session, instance: window.instance, running: running, context: closeContext(for: id))
-      alert.beginSheetModal(for: window) { [weak self] response in
+      alert.beginCancelFirstSheet(for: window) { [weak self] response in
         guard response == .alertSecondButtonReturn else { return }
         if let run = session.finishedRun,
           self?.snapshotValue?.sessions.first(where: { $0.id == id })?.finishedRun != run
@@ -161,7 +161,7 @@ extension MainWindow {
     let runs = group.finishedRuns
     guard !runs.isEmpty, workspace != nil, window.attachedSheet == nil else { return }
     let alert = Self.archiveAlert(group.name, count: runs.count, instance: window.instance)
-    alert.beginSheetModal(for: window) { [weak self] response in
+    alert.beginCancelFirstSheet(for: window) { [weak self] response in
       if response == .alertSecondButtonReturn { self?.archive(runs) }
     }
   }
@@ -230,7 +230,7 @@ extension MainWindow {
     alert.accessoryView = name
     alert.window.initialFirstResponder = name
     alert.addButton(withTitle: "保存")
-    alert.addButton(withTitle: "取消")
+    alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
     alert.beginSheetModal(for: window) { [weak self] response in
       guard response == .alertFirstButtonReturn else { return }
       workspace.submit(.renameSession(id, name.stringValue)) { [weak self] result in

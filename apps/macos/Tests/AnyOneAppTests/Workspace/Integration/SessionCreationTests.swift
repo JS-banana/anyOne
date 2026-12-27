@@ -149,6 +149,31 @@ extension WorkspaceIntegrationTests {
     }
   }
 
+  @Test @MainActor func escapeKeepsTheLiveTerminalWhenCancellingClose() async throws {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: .titled, backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { main, workspace, _, _, _ in
+      native.instance = .isolated(97)
+      try #require(main.perform(.newTerminal))
+      try await poll { main.selectedSession?.coreID != nil }
+      let session = try #require(main.selectedSession)
+      try #require(main.perform(.close))
+      try await poll { native.attachedSheet != nil }
+      let sheet = try #require(native.attachedSheet)
+      defer {
+        if native.attachedSheet === sheet {
+          native.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+        }
+      }
+      NSApp.sendEvent(try key(53, "\u{1b}", windowNumber: sheet.windowNumber))
+      try await poll { native.attachedSheet == nil }
+      #expect(main.selection == session.id && main.selectedSession?.coreID == session.coreID)
+      #expect(workspace.snapshot?.sessions.count == 1)
+    }
+  }
+
   @Test @MainActor func escapeCancelsLaunchPasteAndRestartWarnings() async throws {
     _ = NSApplication.shared
     let native = VisibleWorkspaceWindow(

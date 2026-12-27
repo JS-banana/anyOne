@@ -82,7 +82,7 @@ extension MainWindow {
       let project = snapshotValue?.projects.first(where: { $0.id == id })
     else { return }
     let alert = Self.projectRemovalAlert(project.name, instance: window.instance)
-    alert.beginSheetModal(for: window) { [weak self] response in
+    alert.beginCancelFirstSheet(for: window) { [weak self] response in
       guard response == .alertSecondButtonReturn else { return }
       workspace.submit(.removeProject(id)) { [weak self] result in
         if case .failure(let error) = result {
