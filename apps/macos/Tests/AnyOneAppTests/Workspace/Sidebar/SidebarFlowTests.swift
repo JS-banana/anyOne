@@ -20,17 +20,30 @@ struct SidebarFlowTests {
     let main = MainWindow(size: NSSize(width: 1080, height: 720))
     defer { main.window.close() }
     let project = WorkspaceSnapshot.Project(id: 1, name: "alpha", root: "/alpha")
-    let row = WorkspaceSnapshot.Session.make(cwd: "/alpha", agentKind: "codex")
+    let now = Date()
+    let title = "检查工作目录切换后的中文输入焦点和历史记录"
+    let row = WorkspaceSnapshot.Session.make(cwd: project.root, agentKind: "codex", title: title)
+    var low = WorkspaceSnapshot.Session.make(cwd: project.root, agentKind: "codex", title: title)
+    low.usage.quotaAccountID = 7
+    let limit = WorkspaceSnapshot.Quota(
+      agentKind: "codex", accountID: 7, window: "7d", usedPercent: 99.5, resetsAt: nil,
+      observedAt: now)
     main.showSnapshot(
-      .make(projects: [project], sessions: [row]), selected: row.id, collapsed: [], now: Date(),
-      preview: nil)
+      .make(projects: [project], sessions: [row, low], quotas: [limit]),
+      selected: row.id, collapsed: [], now: now, preview: nil)
+    #expect(main.sidebarState.lowBalances[low.id]?.displayText == "<1%")
+    #expect(main.titleContent.positionLabel == "⌘1")
     _ = try #require(main.snapshotSidebarPNG(width: width))
     let card = try #require(
       main.sidebarState.projectAnchors.object(forKey: NSNumber(value: project.id)))
-    let anchor = try #require(main.sidebarState.sessionAnchors.object(forKey: row.id as NSUUID))
-    let frame = anchor.convert(anchor.bounds, to: card)
-    #expect(abs(frame.minX - 6) <= 0.5)
-    #expect(abs(card.bounds.maxX - frame.maxX - 6) <= 0.5)
+    for session in [row, low] {
+      let anchor = try #require(
+        main.sidebarState.sessionAnchors.object(forKey: session.id as NSUUID))
+      let frame = anchor.convert(anchor.bounds, to: card)
+      #expect(abs(frame.minX - 6) <= 0.5)
+      #expect(abs(card.bounds.maxX - frame.maxX - 6) <= 0.5)
+      #expect(frame.height == DesignTokens.SidebarGeometry.sessionPillHeight)
+    }
   }
 
   @Test func onlyAnExplicitSelectionHighlightsItsProjectAndRing() {

@@ -589,8 +589,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let subscriptions = quotaContent(now: now)
     let content = WorkspaceTitleBarContent(
       project: project, session: selectedSession, rootAliases: directoryChecks.rootAliases,
-      subscriptions: subscriptions, launchDirectory: project.flatMap { launchDirectory(for: $0.id) }
-    )
+      subscriptions: subscriptions,
+      launchDirectory: project.flatMap { launchDirectory(for: $0.id) },
+      positionHint: selection.flatMap { sidebarState.content.positionHint(for: $0) })
     if copyNoticeTask != nil, let previous = titleContent.directory,
       content.directory?.hasSameDestination(as: previous) != true
     {
@@ -788,8 +789,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
       titleBarState.showSystemMetrics = preferences.systemMetrics
     }
     sidebarCollapse.restoreWidth()
-    updateTitle()
     updateSidebar()
+    updateTitle()
   }
 
   func setAppearance(_ value: AppearancePreferences, persist: Bool = true) {
@@ -1557,6 +1558,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     if savesSidebar { SidebarPreferences.save(collapsed: sidebarPreferences.collapsed) }
     updateSidebar()
+    updateTitle()
   }
 
   func visitBridge(_ point: BridgePoint) {

@@ -316,19 +316,27 @@ struct WorkspaceTitleBar: View {
   private func path(_ name: String, available: CGFloat) -> some View {
     let content = state.content
     let location = content.directory?.description
-    let help = [content.path, location, content.pools.isEmpty ? content.metricsHelp : nil]
-      .compactMap { $0 }.joined(separator: "\n")
+    let help = [
+      content.path, content.positionHelp, location,
+      content.pools.isEmpty ? content.metricsHelp : nil,
+    ]
+    .compactMap { $0 }.joined(separator: "\n")
     return Button(action: state.openPath) {
       HStack(spacing: 4) {
         ViewThatFits(in: .horizontal) {
-          if content.title != nil {
-            components(name, branch: content.branch, title: content.title)
+          if let title = content.title {
+            components(name, branch: content.branch, title: title)
               .fixedSize(horizontal: true, vertical: false)
             // Keep the distinguishing ends of a long session name while there
             // is still room for the project and its working directory.
             if available >= 208 {
-              components(name, branch: content.branch, title: content.title)
+              components(name, branch: content.branch, title: title)
                 .frame(maxWidth: max(0, available - 26), alignment: .leading)
+            } else if content.positionLabel != nil, available >= 64 {
+              // A repeated name and its position identify the session even
+              // when the project breadcrumb no longer fits.
+              sessionTitle(title)
+                .frame(maxWidth: available - 26, alignment: .leading)
             }
           }
           if content.branch != nil || content.folder != nil {
@@ -360,13 +368,25 @@ struct WorkspaceTitleBar: View {
     .disabled(content.directory == nil)
     .accessibilityLabel(content.path)
     .accessibilityValue(
-      [location, content.pools.isEmpty ? content.metricsValue : nil].compactMap { $0 }
+      [content.positionHelp, location, content.pools.isEmpty ? content.metricsValue : nil]
+        .compactMap { $0 }
         .joined(separator: "，")
     )
     .accessibilityHint("打开目录菜单，可在访达中显示、拷贝路径或在此新建会话")
     .help(help)
     .background(WorkspaceControlAnchor(register: state.registerPath).allowsHitTesting(false))
     .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private func sessionTitle(_ title: String) -> some View {
+    HStack(spacing: 4) {
+      Text(title)
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(DesignTokens.Text.secondary.color)
+        .lineLimit(1).truncationMode(.middle)
+      if let label = state.content.positionLabel { SessionPositionLabel(label: label) }
+    }
+    .frame(maxWidth: 200, alignment: .leading)
   }
 
   private func components(_ name: String, branch: String?, title: String?) -> some View {
@@ -398,9 +418,7 @@ struct WorkspaceTitleBar: View {
         Image(systemName: "chevron.right")
           .font(.system(size: 9.5, weight: .semibold))
           .foregroundStyle(DesignTokens.Text.tertiary.color)
-        Text(title)
-          .foregroundStyle(DesignTokens.Text.secondary.color)
-          .frame(maxWidth: 200, alignment: .leading)
+        sessionTitle(title)
       }
     }
     .font(.system(size: 12, weight: .medium))

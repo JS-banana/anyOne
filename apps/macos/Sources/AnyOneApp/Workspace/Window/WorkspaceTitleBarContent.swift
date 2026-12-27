@@ -112,6 +112,8 @@ struct WorkspaceTitleBarContent: Equatable {
   let branch: String?
   var folder: String? { directory?.label }
   let title: String?
+  let positionLabel: String?
+  let positionHelp: String?
   let directory: WorkspaceDirectory?
   let pools: [Pool]
   let agent: String?
@@ -182,7 +184,8 @@ struct WorkspaceTitleBarContent: Equatable {
 
   init(
     project: WorkspaceSnapshot.Project?, session: WorkspaceSnapshot.Session?,
-    rootAliases: Set<UUID>, subscriptions: WorkspaceQuotaContent, launchDirectory: String? = nil
+    rootAliases: Set<UUID>, subscriptions: WorkspaceQuotaContent, launchDirectory: String? = nil,
+    positionHint: (label: String, help: String)? = nil
   ) {
     display = subscriptions.display
     self.project = project?.name
@@ -198,6 +201,8 @@ struct WorkspaceTitleBarContent: Equatable {
       branch = nil
     }
     title = session.map(WorkspacePresentation.title)
+    positionLabel = positionHint?.label
+    positionHelp = positionHint?.help
 
     // A temporary foreground identity does not give a shell its own account.
     if let session, session.agentKind != "shell" {

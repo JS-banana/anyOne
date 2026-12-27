@@ -698,11 +698,12 @@ struct WorkspaceSidebar: View {
         VStack(spacing: 0) {
           ForEach(group.sessions) { session in
             let track: SidebarTrack.State = session.displaced ? .idle : .init(session.status)
+            let hasSubcalls = !session.subcalls.isEmpty || session.extraRunningSubcalls > 0
             VStack(spacing: 0) {
               sessionRow(session, width: width)
                 .padding(.vertical, DesignTokens.SidebarGeometry.sessionVerticalPad)
                 .flowDestination(running: track == .running, session: session.id)
-              if !session.subcalls.isEmpty || session.extraRunningSubcalls > 0 {
+              if hasSubcalls {
                 WorkspaceSidebarSubcalls(
                   state: state, row: session, openSubcall: openSubcall, contrast: contrast)
               }
@@ -713,15 +714,20 @@ struct WorkspaceSidebar: View {
                 state: state.content.selected == session.id ? track : .idle, contrast: contrast)
             }
             .overlay(alignment: .bottom) {
-              // Keep descendants with their owner. Only separate sibling
-              // groups that do not already share a selection boundary.
-              if session.id != group.sessions.last?.id, session.id != selected,
-                session.id != beforeSelection
+              // Selection only surrounds the parent, not its subcalls. Keep a
+              // boundary under the whole group unless the next row is selected.
+              if session.id != group.sessions.last?.id, session.id != beforeSelection,
+                hasSubcalls || session.id != selected
               {
                 Rectangle()
                   .fill(DesignTokens.Stroke.hairline.color)
                   .frame(height: contrast == .increased ? 1 : 0.5)
-                  .padding(.leading, DesignTokens.SidebarGeometry.titleLeading)
+                  .padding(
+                    .leading,
+                    hasSubcalls
+                      ? SidebarAppearance.sessionIconInset
+                      : DesignTokens.SidebarGeometry.titleLeading
+                  )
                   .padding(.trailing, 8)
                   .allowsHitTesting(false)
                   .accessibilityHidden(true)
@@ -820,7 +826,7 @@ struct WorkspaceSidebar: View {
     let selected = state.content.selected == row.id
     let hint = state.content.positionHint(for: row.id)
     let low = state.lowBalances[row.id]
-    let replaceTime = width < 314 || hint != nil || row.directoryLabel != nil
+    let replaceTime = width < 314 || row.directoryLabel != nil
     let status =
       row.displaced
       ? "已在别处打开" : row.status.unreadResult ? "本轮结束 · 未读" : row.errorDetail ?? row.status.text
@@ -833,14 +839,18 @@ struct WorkspaceSidebar: View {
         SidebarAgentMark(agent: row.agent)
         VStack(alignment: .leading, spacing: 3) {
           HStack(spacing: 5) {
-            Text(row.title)
-              .truncationMode(row.agent == "shell" ? .middle : .tail)
-              .font(.system(size: 13, weight: row.unread || selected ? .semibold : .medium))
-              .foregroundStyle(
-                row.hasExited ? DesignTokens.Text.secondary.color : DesignTokens.Text.primary.color
-              )
-              .lineLimit(1)
-              .frame(minWidth: row.inShell ? 44 : 0, maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 4) {
+              Text(row.title)
+                .truncationMode(row.agent == "shell" ? .middle : .tail)
+                .font(.system(size: 13, weight: row.unread || selected ? .semibold : .medium))
+                .foregroundStyle(
+                  row.hasExited
+                    ? DesignTokens.Text.secondary.color : DesignTokens.Text.primary.color
+                )
+                .lineLimit(1)
+              if let hint { SessionPositionLabel(label: hint.label) }
+            }
+            .frame(minWidth: row.inShell ? 44 : 0, maxWidth: .infinity, alignment: .leading)
             if row.inShell {
               ViewThatFits(in: .horizontal) {
                 Text("终端内").fixedSize()
@@ -896,13 +906,6 @@ struct WorkspaceSidebar: View {
             if !replaceTime, let low {
               Spacer(minLength: 0)
               lowBalance(low)
-            } else if let hint {
-              Spacer(minLength: 0)
-              Text(verbatim: hint.label)
-                .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                .monospacedDigit()
-                .fixedSize()
-                .help(hint.help)
             }
           }
           .font(.system(size: 11))
@@ -953,18 +956,18 @@ struct WorkspaceSidebar: View {
     }
     .help(
       [
-        row.title, row.directory?.description, row.model, low?.accessibilityLabel,
+        row.title, hint?.help, row.directory?.description, row.model, low?.accessibilityLabel,
         low != nil && replaceTime ? timestamp : nil,
       ].compactMap { $0 }.joined(separator: "\n")
     )
     .accessibilityLabel(row.title)
     .accessibilityValue(
       [
-        AgentAppearance.name(row.agent),
+        hint?.help, AgentAppearance.name(row.agent),
         row.displaced ? "已在别处打开" : row.status.unreadResult ? "本轮结束 · 未读" : row.status.text,
         row.unread && !row.status.unreadResult ? "未读" : nil, row.model,
         row.inShell ? "终端内运行" : nil, row.isDefault ? "默认预设" : nil,
-        row.directory?.description, timestamp, hint?.help, low?.accessibilityLabel,
+        row.directory?.description, timestamp, low?.accessibilityLabel,
       ]
       .compactMap { $0 }.joined(separator: "，")
     )
@@ -1050,6 +1053,20 @@ struct WorkspaceSidebar: View {
   }
 }
 
+/// Shared by the sidebar and title bar. The hint stays legible when the
+/// adjacent title truncates, without becoming part of the session name.
+struct SessionPositionLabel: View {
+  let label: String
+
+  var body: some View {
+    Text(verbatim: label)
+      .font(.system(size: 10.5, weight: .medium, design: .rounded).monospacedDigit())
+      .foregroundStyle(DesignTokens.Text.secondary.color)
+      .fixedSize()
+      .accessibilityHidden(true)
+  }
+}
+
 /// The close action is a sibling of the selection button. Keep the timestamp
 /// in layout, so pointer movement never changes title wrapping or hit areas.
 private struct SessionActions<Label: View>: View {
@@ -1116,7 +1133,8 @@ private struct ProjectHeaderView<MenuContent: View>: View {
   var body: some View {
     let revealed = hoveringHeader || hoveringMenu || focusedAction != nil || contrast == .increased
     let secondaryAlpha = revealed ? 1 : SidebarAppearance.actionOpacity(active: active)
-    let plusAlpha: Double = revealed ? 1 : (active ? 0.92 : 0.80)
+    let launchAlpha: Double = revealed ? 1 : (active ? 0.92 : 0.80)
+    let launchTint = active ? DesignTokens.Text.accent.color : DesignTokens.Text.secondary.color
 
     HStack(spacing: 2) {
       Button(action: toggle) {
@@ -1192,8 +1210,8 @@ private struct ProjectHeaderView<MenuContent: View>: View {
         .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.chip, pressScale: 0.98))
         .focusable(interactions: .activate)
         .focused($focusedAction, equals: .terminal)
-        .foregroundStyle(DesignTokens.Text.secondary.color)
-        .opacity(secondaryAlpha)
+        .foregroundStyle(launchTint)
+        .opacity(launchAlpha)
         .accessibilityLabel("在\(group.name)新建终端")
         .help(active ? "在\(group.name)打开登录 Shell（⌘T）" : "在\(group.name)打开登录 Shell")
 
@@ -1206,10 +1224,8 @@ private struct ProjectHeaderView<MenuContent: View>: View {
         .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.chip, pressScale: 0.98))
         .focusable(interactions: .activate)
         .focused($focusedAction, equals: .newSession)
-        .foregroundStyle(
-          active ? DesignTokens.Text.accent.color : DesignTokens.Text.secondary.color
-        )
-        .opacity(plusAlpha)
+        .foregroundStyle(launchTint)
+        .opacity(launchAlpha)
         .accessibilityLabel("在\(group.name)新建会话")
         .help("选择 Agent 或终端（按住 ⌥ 选择工作目录）")
 

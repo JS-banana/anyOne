@@ -89,6 +89,14 @@ struct UISnapshot: Sendable {
     guard let expandedPNG = expanded.snapshotPNG() else { throw Failure.window }
     expanded.showSnapshotLog(for: call, text: Self.stderrText)
 
+    let repeated = Self.example(at: now, telemetry: true, repeatedTitles: true)
+    let repeatedWindow = MainWindow(size: NSSize(width: 720, height: size.height))
+    repeatedWindow.showSnapshot(
+      repeated, selected: repeated.sessions.last?.id, collapsed: [2, 3], now: now,
+      preview: SnapshotTerminal(image: telemetryTerminal))
+    repeatedWindow.setSidebarPreferences(.init(width: 240, collapsed: [2, 3]), persist: false)
+    guard let repeatedPNG = repeatedWindow.snapshotPNG() else { throw Failure.window }
+
     let embedded = Self.example(at: now, mixed: true, shellAgent: true)
     guard let owner = embedded.focused else { throw Failure.window }
     let shellWindow = MainWindow(size: size)
@@ -377,6 +385,7 @@ struct UISnapshot: Sendable {
         try expandedPNG.write(to: output(withSuffix: "subcalls-expanded"), options: .atomic)
         try drawerPNG.write(to: output(withSuffix: "subcall-log"), options: .atomic)
         try stoppedDrawerPNG.write(to: output(withSuffix: "subcall-log-stopped"), options: .atomic)
+        try repeatedPNG.write(to: output(withSuffix: "repeated-title"), options: .atomic)
         try shellPNG.write(to: output(withSuffix: "shell-agent"), options: .atomic)
         try shellNarrowPNG.write(to: output(withSuffix: "shell-agent-narrow"), options: .atomic)
         try mixedPNG.write(to: output(withSuffix: "mixed"), options: .atomic)
@@ -1101,11 +1110,13 @@ struct UISnapshot: Sendable {
         session(projects.count - 1, "codex", "Review \(index+1)", status.rawValue, age: 20))
     }
     if repeatedTitles {
+      // Exercise a duplicate with a low balance in the narrow window.
+      let repeated = telemetry ? sessions[2].title : "检查工作区会话切换"
       for _ in 0..<2 {
         sessions.append(session(0, "shell", "dev@workstation", AnyoneReady.rawValue, age: 120))
         sessions.append(
           session(
-            0, "pi", "检查工作区会话切换", AnyoneReady.rawValue, age: 20,
+            0, "pi", repeated, AnyoneReady.rawValue, age: 20,
             model: "openai-codex/gpt-6.2-sol"))
       }
       sessions.append(session(0, "shell", nil, AnyoneReady.rawValue, age: 3))

@@ -655,6 +655,45 @@ struct WorkspaceTitleBarTests {
     #expect(other.directory?.hasSameDestination(as: destination) == false)
   }
 
+  @Test func repeatedTitleFollowsTheSameVisibleOrderAsTheSidebar() throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: NSSize(width: 720, height: 440), instance: .isolated(824))
+    defer { main.window.close() }
+    let other = WorkspaceSnapshot.Project(id: 2, name: "other", root: "/other")
+    let separate = WorkspaceSnapshot.Session.make(
+      projectID: other.id, cwd: other.root, agentKind: "shell", title: "构建")
+    let repeated = (1...9).map { _ in
+      WorkspaceSnapshot.Session.make(cwd: project.root, agentKind: "shell", title: "构建")
+    }
+    let selected = try #require(repeated.last)
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [other, project], sessions: repeated + [separate], focused: selected.id)
+    main.showSnapshot(snapshot, selected: selected.id, collapsed: [], now: now, preview: nil)
+    func check(_ label: String?) {
+      let hint = main.sidebarState.content.positionHint(for: selected.id)
+      #expect(main.titleContent.positionLabel == label)
+      #expect(main.titleContent.positionLabel == hint?.label)
+      #expect(main.titleContent.positionHelp == hint?.help)
+      #expect(main.titleContent.title == "构建")
+      #expect(main.titleContent.path == "one-rust › main* › 构建")
+    }
+    check("#10")
+    #expect(main.titleContent.positionHelp == "第 10 个可见会话")
+    main.sidebarHost.rootView.toggleProject(other.id)
+    check("⌘9")
+    #expect(main.titleContent.positionHelp?.contains("按 ⌘9 切换") == true)
+    main.sidebarHost.rootView.toggleProject(project.id)
+    check(nil)
+    main.revealProject(project.id)
+    check("⌘9")
+    main.setSidebarPreferences(.init(), persist: false)
+    check("#10")
+    main.updateWorkspace(.make(projects: [other, project], sessions: snapshot.sessions.reversed()))
+    check("⌘2")
+    main.updateWorkspace(.make(projects: [other, project], sessions: [selected, separate]))
+    check(nil)
+  }
+
   @Test func sidebarAndPathMenuUseTheSameDirectoryWithoutRenamingSessions() throws {
     _ = NSApplication.shared
     let main = MainWindow(size: NSSize(width: 900, height: 600))

@@ -89,6 +89,7 @@ struct UISnapshotTests {
       "workspace-sidebar-collapsed.png", "workspace-sidebar-overflow.png",
       "workspace-sidebar-contrast.png", "workspace-sidebar-deep.png",
       "workspace-sidebar-deep-narrow.png", "workspace-sidebar-repeated.png",
+      "workspace-repeated-title.png",
     ] {
       let url = temporary.appending(path: name)
       let data = try Data(contentsOf: url)
@@ -178,7 +179,7 @@ struct UISnapshotTests {
         case "workspace-remaining-compact.png": 940
         case "workspace-quota-codex-narrow.png": 888
         case "workspace-quota-used-bar-narrow.png", "workspace-remaining-narrow.png",
-          "workspace-remaining-accounts.png":
+          "workspace-remaining-accounts.png", "workspace-repeated-title.png":
           720
         case "workspace-telemetry-narrow.png": 900
         case "workspace-telemetry-long.png", "workspace-isolated.png",
