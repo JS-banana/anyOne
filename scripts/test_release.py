@@ -22,12 +22,41 @@ SHA = "a" * 40
 
 class ReleaseTests(unittest.TestCase):
     def test_local_doc_links_and_images_exist(self):
-        for name in ("README.md", "CONTRIBUTING.md", "docs/releasing.md"):
+        for name in ("README.md", "README.zh.md", "CONTRIBUTING.md", "docs/releasing.md", "docs/licensing.md"):
             doc = release.ROOT / name
             for link in re.findall(r"\]\(([^)]+)\)", doc.read_text()):
                 path = link.split("#")[0]
                 if path and "://" not in path:
                     self.assertTrue((doc.parent / path).exists(), f"{name}: {link}")
+
+    def test_rust_notices_match_lockfile(self):
+        notices = release.ROOT / "docs/licenses/rust-dependencies.txt"
+        self.assertEqual(notices.read_text().splitlines()[0],
+                         f"Cargo.lock SHA256: {release.digest(release.ROOT / 'Cargo.lock')}")
+
+    def test_distribution_license_notices_and_source_link(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary) / "anyOne.app"
+            resources = app / "Contents/Resources"
+            (resources / "licenses").mkdir(parents=True)
+            for source, target in ((release.ROOT / "LICENSE", resources / "anyOne-LICENSE"),
+                                   (release.ROOT / "docs/licensing.md", resources / "anyOne-LICENSING.md"),
+                                   *((path, resources / "licenses" / path.name)
+                                     for path in (release.ROOT / "docs/licenses").glob("*.txt"))):
+                target.write_bytes(source.read_bytes())
+            (resources / "Sparkle-LICENSE").write_text("fixture")
+            (resources / "anyOne-SOURCE.txt").write_text(
+                f"Corresponding source: https://github.com/JS-banana/anyOne/tree/{SHA}\n"
+                f"Source archive: https://github.com/JS-banana/anyOne/archive/{SHA}.tar.gz\n"
+                f"Build guide: https://github.com/JS-banana/anyOne/blob/{SHA}/CONTRIBUTING.md\n")
+            release.verify_licenses(app, SHA)
+            for name in ("anyOne-LICENSE", "licenses/ghostty-vt-MIT.txt", "anyOne-SOURCE.txt"):
+                target = resources / name
+                original = target.read_bytes()
+                target.write_text("wrong")
+                with self.assertRaises(ValueError):
+                    release.verify_licenses(app, SHA)
+                target.write_bytes(original)
 
     def test_changelog_and_patch_order(self):
         release.changes((release.ROOT / "CHANGELOG.md").read_text())

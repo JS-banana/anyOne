@@ -104,11 +104,18 @@ cp "$iconset/anyOne.icns" "$app/Contents/Resources/anyOne.icns"
 install -m 755 "$bin/anyOne" "$app/Contents/MacOS/anyOne"
 install -m 755 "$ANYONE_RUST_TARGET/release/anyoned" "$daemon/Contents/MacOS/anyoned"
 install -m 755 "$ANYONE_RUST_TARGET/release/anyone" "$app/Contents/Helpers/anyone"
+# Keep the project and bundled dependency notices with every executable copy.
+cp "$root/LICENSE" "$app/Contents/Resources/anyOne-LICENSE"
+cp "$root/docs/licensing.md" "$app/Contents/Resources/anyOne-LICENSING.md"
+cp -R "$root/docs/licenses" "$app/Contents/Resources/licenses"
 if [ -n "$sdk" ]; then
+  # Distribution is tied to this exact commit; link to the source, not main.
+  commit=$(git rev-parse --verify HEAD)
+  printf 'Corresponding source: https://github.com/JS-banana/anyOne/tree/%s\nSource archive: https://github.com/JS-banana/anyOne/archive/%s.tar.gz\nBuild guide: https://github.com/JS-banana/anyOne/blob/%s/CONTRIBUTING.md\n' \
+    "$commit" "$commit" "$commit" > "$app/Contents/Resources/anyOne-SOURCE.txt"
   mkdir "$app/Contents/Frameworks"
   ditto "$sdk/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
   cp "$sdk/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE"
-  cp "$root/LICENSE" "$app/Contents/Resources/anyOne-LICENSE"
   python3 -B scripts/release.py configure "$app"
 fi
 for field in CFBundleVersion CFBundleShortVersionString; do

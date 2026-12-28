@@ -27,4 +27,4 @@ Project docs are in Simplified Chinese: [Product Direction](docs/01-product-visi
 
 ## License
 
-[MIT](LICENSE)
+Copyright (c) 2026 anyOne contributors. The project as a whole is licensed under [AGPL-3.0-only](LICENSE). Previously MIT-licensed versions retain their MIT terms. Third-party materials retain their respective licenses; see [licensing and source information](docs/licensing.md).

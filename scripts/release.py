@@ -112,6 +112,23 @@ def checksums(directory):
                    if file.name != SUMS)
 
 
+def verify_licenses(app, commit):
+    resources = app / "Contents/Resources"
+    for source, packaged in ((ROOT / "LICENSE", resources / "anyOne-LICENSE"),
+                             (ROOT / "docs/licensing.md", resources / "anyOne-LICENSING.md"),
+                             *((path, resources / "licenses" / path.name)
+                               for path in (ROOT / "docs/licenses").glob("*.txt"))):
+        require(packaged.is_file() and packaged.read_bytes() == source.read_bytes(),
+                f"Missing or altered license notice: {packaged.name}")
+    require((resources / "Sparkle-LICENSE").is_file()
+            and (resources / "Sparkle-LICENSE").stat().st_size > 0, "Missing Sparkle license")
+    require((resources / "anyOne-SOURCE.txt").read_text() ==
+            f"Corresponding source: https://github.com/JS-banana/anyOne/tree/{commit}\n"
+            f"Source archive: https://github.com/JS-banana/anyOne/archive/{commit}.tar.gz\n"
+            f"Build guide: https://github.com/JS-banana/anyOne/blob/{commit}/CONTRIBUTING.md\n",
+            "Incorrect corresponding source reference")
+
+
 def smoke(archive, directory, manifest):
     subprocess.run(["ditto", "-x", "-k", archive, directory], check=True)
     app = directory / "anyOne.app"
@@ -123,6 +140,7 @@ def smoke(archive, directory, manifest):
         "/usr/lib/swift", "@loader_path", "@executable_path/../Frameworks"}
     require(not unexpected, f"Unexpected framework search paths in distribution: {sorted(unexpected)}")
     verify_info(plistlib.loads((app / "Contents/Info.plist").read_bytes()), manifest)
+    verify_licenses(app, manifest["sourceCommit"])
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="au.") as home:
         env = dict(HOME=home, ANYONE_HOME=home, ZDOTDIR=home, SHELL="/bin/zsh",
                    PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="en_US.UTF-8")

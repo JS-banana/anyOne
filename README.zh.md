@@ -27,4 +27,4 @@
 
 ## 许可证
 
-[MIT](LICENSE)
+Copyright (c) 2026 anyOne contributors。项目整体采用 [AGPL-3.0-only](LICENSE)。此前按 MIT 发布的版本仍适用原授权；第三方材料保留各自的许可证，详见[许可证与源码说明](docs/licensing.md)。

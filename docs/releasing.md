@@ -13,6 +13,8 @@
 
 ## 准备候选
 
+正式分发采用 [AGPL-3.0-only](../LICENSE)，应用内包含项目许可证、历史 MIT 声明、第三方许可及精确提交的源码链接。生成候选时核对声明与源码提交一致；发布页面须保留对应源码入口。详见[许可证与源码说明](licensing.md)。
+
 [CI](../.github/workflows/ci.yml) 对 PR 运行[统一检查](../scripts/check.sh)的 `--quick` 部分，对主线运行完整检查（含打包、LaunchServices 和签名分发冒烟）。PR、开发机和测试使用一次性密钥，不需要正式私钥。只有本仓库主线通过检查后才进入草稿任务。也可以在 Actions 手动对当前 `main` 运行 CI。
 
 1. 在 [CHANGELOG.md](../CHANGELOG.md) 顶部添加 `## X.Y.Z`，按版本倒序，不重复。优先写升级前的注意事项，再列用户可见变化和操作。使用短段落和列表。签名清单采用[纯文本说明](https://sparkle-project.org/documentation/publishing/)，安装包和更新窗口都不执行日志中的标记。
