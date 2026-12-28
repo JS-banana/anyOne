@@ -39,12 +39,12 @@ final class WorkspaceFileReading {
   var revision: UInt64
   var mode: WorkspaceFileDocument.Mode = .diff
   var expanded = false
-  var token: UInt64 = 0
-  var attempt = UUID()
+  private(set) var token: UInt64 = 0
+  private(set) var attempt = UUID()
   var opening = false
   // Retain the last attested anchor through another interruption. It can
   // only request revalidation, never authorize a view or an external open.
-  var revalidating: Point?
+  private var revalidating: Point?
   var point: Point? {
     guard token != 0 else { return revalidating }
     return Point(
@@ -60,12 +60,33 @@ final class WorkspaceFileReading {
       file: location.file, worktree: location.tree, branch: location.branch, canOpen: false)
   }
 
-  func fail(_ problem: WorkspaceFileIssue) {
+  private func invalidate() {
     attempt = UUID()
-    revalidating = nil
-    token = 0
-    if problem == .changed || problem == .missing { revision = 0 }
     opening = false
+    token = 0
+    revalidating = nil
+  }
+
+  func beginLoading(returning point: Point?) -> UUID {
+    invalidate()
+    revalidating = point
+    view.setOpenEnabled(false)
+    view.showLoading()
+    return attempt
+  }
+
+  func show(_ document: WorkspaceFileDocument) {
+    let position = revalidating?.mode == document.mode ? revalidating?.position : nil
+    mode = document.mode
+    revalidating = nil
+    token = document.token
+    view.setOpenEnabled(location.file.available)
+    view.show(document, at: position)
+  }
+
+  func fail(_ problem: WorkspaceFileIssue) {
+    invalidate()
+    if problem == .changed || problem == .missing { revision = 0 }
     view.setOpenEnabled(problem.permitsExternalCheck && location.file.available)
     view.showIssue(problem.message, canRefresh: true)
   }
@@ -79,6 +100,10 @@ extension MainWindow {
     return window.isKeyWindow && isWindowVisible && window.attachedSheet == nil
       && panels.open.isEmpty && focus.isDescendant(of: reading.view)
       && reading.selectionRevision == selectionRevision
+  }
+
+  private func isCurrent(_ reading: WorkspaceFileReading, attempt: UUID) -> Bool {
+    fileReading === reading && reading.attempt == attempt && reading.location.matches(window: self)
   }
 
   private func fileWasRemoved(_ reading: WorkspaceFileReading) {
@@ -219,22 +244,14 @@ extension MainWindow {
   ) {
     let loc = reading.location
     guard let workspace, loc.matches(window: self) else { return }
-    let attempt = UUID()
-    reading.attempt = attempt
     reading.mode = mode
-    reading.opening = false
-    reading.revalidating = previous
-    reading.token = 0
-    reading.view.setOpenEnabled(false)
-    reading.view.showLoading()
+    let attempt = reading.beginLoading(returning: previous)
     workspace.submit(
       .previewChange(
         project: loc.project, revision: reading.revision, path: loc.file.path,
         mode: mode, previous: previous?.token ?? 0)
     ) { [weak self, weak reading] result in
-      guard let self, let reading, self.fileReading === reading, reading.attempt == attempt,
-        loc.matches(window: self)
-      else { return }
+      guard let self, let reading, self.isCurrent(reading, attempt: attempt) else { return }
       guard case .success(.filePreview(let response)) = result else {
         reading.fail(.unavailable)
         return
@@ -245,11 +262,7 @@ extension MainWindow {
       case .failure(let problem):
         reading.fail(problem)
       case .success(let document):
-        reading.mode = document.mode
-        reading.revalidating = nil
-        reading.token = document.token
-        reading.view.setOpenEnabled(loc.file.available)
-        reading.view.show(document, at: previous?.mode == document.mode ? previous?.position : nil)
+        reading.show(document)
       }
     }
   }
@@ -259,18 +272,10 @@ extension MainWindow {
   ) {
     let loc = reading.location
     guard let workspace, loc.matches(window: self) else { return }
-    let attempt = UUID()
-    reading.attempt = attempt
-    reading.revalidating = point
-    reading.token = 0
     reading.revision = 0
-    reading.opening = false
-    reading.view.setOpenEnabled(false)
-    reading.view.showLoading()
+    let attempt = reading.beginLoading(returning: point)
     workspace.submit(.listChanges(loc.project)) { [weak self, weak reading] result in
-      guard let self, let reading, self.fileReading === reading, reading.attempt == attempt,
-        loc.matches(window: self)
-      else { return }
+      guard let self, let reading, self.isCurrent(reading, attempt: attempt) else { return }
       guard case .success(.changes(let project, let list?)) = result, project == loc.project,
         list.revision > 0, list.cwd?.utf8.elementsEqual(loc.cwd.utf8) == true,
         list.worktree?.utf8.elementsEqual(loc.tree.utf8) == true
@@ -301,20 +306,18 @@ extension MainWindow {
     reading.opening = true
     workspace.submit(.checkChange(loc.project, reading.revision, loc.file.path)) {
       [weak self, weak reading] result in
-      guard let self, let reading, self.fileReading === reading, reading.attempt == attempt,
-        loc.matches(window: self)
-      else { return }
+      guard let self, let reading, self.isCurrent(reading, attempt: attempt) else { return }
       reading.opening = false
       guard case .success(.done) = result else {
         reading.fail(.changed)
         return
       }
       Task { [weak self, weak reading] in
-        guard let self, let reading, self.fileReading === reading, reading.attempt == attempt else {
-          return
-        }
+        guard let self, let reading, self.isCurrent(reading, attempt: attempt) else { return }
         let opened = await onUtility { NSWorkspace.shared.open(url) }
-        if !opened && self.fileReading === reading { reading.view.showFeedback("无法在外部打开") }
+        if !opened && self.isCurrent(reading, attempt: attempt) {
+          reading.view.showFeedback("无法在外部打开")
+        }
       }
     }
   }
