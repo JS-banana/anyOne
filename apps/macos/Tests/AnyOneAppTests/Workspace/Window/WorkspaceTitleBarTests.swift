@@ -1166,17 +1166,17 @@ struct WorkspaceTitleBarTests {
   }
 
   @Test(arguments: [900.0, 720.0])
-  func quotaExpiresWithoutANewSnapshot(width: Double) async throws {
+  func quotaExpiresWithoutANewSnapshot(width: Double) throws {
     _ = NSApplication.shared
     let frame = NSRect(x: 0, y: 0, width: width, height: 440)
     let native = VisibleWorkspaceWindow(
       contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-    let window = MainWindow(size: frame.size, nativeWindow: native)
+    var clock = Date()
+    let window = MainWindow(size: frame.size, nativeWindow: native, titleClock: { clock })
     defer { window.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
 
     let selected = populatedSession
-    let clock = Date()
-    let reset = clock.addingTimeInterval(2)
+    let reset = clock.addingTimeInterval(3600)
     let limits: [WorkspaceSnapshot.Quota] = [
       .init(
         agentKind: "claude", accountID: 7, window: "5h", usedPercent: 23, resetsAt: reset,
@@ -1196,27 +1196,26 @@ struct WorkspaceTitleBarTests {
     #expect(window.titleDetail == .minimal)
     #expect(fiveHourText(window.titleContent) == "77%")
     #expect(window.titleContent.nextExpiration == reset)
-    // An expiration deadline is enough. No periodic countdown is displayed.
-    let waitUntil = reset.addingTimeInterval(10)
-    while fiveHourText(window.titleContent) == "77%", Date() < waitUntil {
-      try await Task.sleep(for: .milliseconds(25))
-    }
+    let timer = try #require(panel(Timer.self, in: window))
+    #expect(timer.fireDate == reset)
+    clock = reset
+    timer.fire()
     #expect(fiveHourText(window.titleContent) == nil)
     #expect(window.titleContent.pools.first?.limits.map(\.window) == [.sevenDays])
     #expect(window.snapshotValue == snapshot)
   }
 
-  @Test func lastQuotaExpiryKeepsTheToolAndWidensTheMetrics() async throws {
+  @Test func lastQuotaExpiryKeepsTheToolAndWidensTheMetrics() throws {
     _ = NSApplication.shared
     let frame = NSRect(x: 0, y: 0, width: 1080, height: 440)
     let native = VisibleWorkspaceWindow(
       contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-    let window = MainWindow(size: frame.size, nativeWindow: native)
+    var clock = Date()
+    let window = MainWindow(size: frame.size, nativeWindow: native, titleClock: { clock })
     defer { window.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
 
     let selected = populatedSession
-    let clock = Date()
-    let reset = clock.addingTimeInterval(2)
+    let reset = clock.addingTimeInterval(3600)
     let snapshot = WorkspaceSnapshot.make(
       projects: [project], sessions: [selected], focused: selected.id,
       quotas: [
@@ -1231,11 +1230,12 @@ struct WorkspaceTitleBarTests {
     try #require(window.snapshotPNG() != nil)
     try #require(window.titleContent.pools.count == 1)
     #expect(window.titleDetail == .compact)
-    // Keep the current tool and speed after the last reading expires.
-    // The timer publishes the empty pool. SwiftUI reports the new detail
-    // from a later layout pass, even if a busy main actor ran the timer late.
-    try await poll(until: { window.titleContent.pools.isEmpty }, timeout: .seconds(12))
-    try await poll { window.titleDetail == .full }
+    let timer = try #require(panel(Timer.self, in: window))
+    #expect(timer.fireDate == reset)
+    clock = reset
+    timer.fire()
+    // Let the same layout pass used for the initial reading report the wider metrics.
+    try #require(window.snapshotPNG() != nil)
     #expect(window.titleContent.pools.isEmpty)
     #expect(window.titleContent.agent == "claude" && window.titleContent.outputSpeed != nil)
     #expect(window.titleDetail == .full)
