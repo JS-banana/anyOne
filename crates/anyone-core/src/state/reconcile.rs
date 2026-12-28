@@ -36,6 +36,18 @@ pub(super) struct Inventory {
 }
 
 impl Inventory {
+    pub(super) fn checking_exit(&self, uuid: Uuid) -> bool {
+        self.known && self.list_deadline().is_some() && self.ending.contains(&uuid)
+    }
+
+    pub(super) fn can_locate_notification(&self, uuid: Uuid) -> bool {
+        self.known
+            && !self.listing
+            && !self.incompatible
+            && self.replacement.is_none()
+            && !self.ending.contains(&uuid)
+    }
+
     pub(super) fn daemon_outdated(&self) -> bool {
         self.daemon_generation.is_some()
     }
@@ -53,7 +65,8 @@ pub(super) fn live_sessions(sessions: &[RemoteSession]) -> impl Iterator<Item = 
 }
 
 pub(super) enum GitJob {
-    Add(CommandId),
+    Directory(CommandId, Box<commands::DirectoryCheck>),
+    Discarded,
     Adopt {
         remote: RemoteSession,
         started_at: i64,
@@ -227,6 +240,12 @@ impl State {
             io::RemoteEvent::WatchFailed(uuid) => self.warn(Error::ProcessWatchUnavailable(uuid)),
             io::RemoteEvent::AttachResult(ticket, result) => self.attach_result(ticket, result),
             io::RemoteEvent::CloseUnknown(uuid, ticket) => self.close_unknown(uuid, ticket),
+            io::RemoteEvent::ReplayReset(id) => {
+                // Lagged replaces the VT but deliberately keeps its core ID.
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.core_id == Some(id)) {
+                    self.push.pending |= s.replay_truncated.take().is_some();
+                }
+            }
             io::RemoteEvent::ReplayProgress(id, at) => self.replay_progress(id, at),
             io::RemoteEvent::InputSubmitted(id) => self.shell_submitted(id),
             io::RemoteEvent::ActivityDelivered(at) => self.trim_foreground(at),
@@ -361,7 +380,7 @@ impl State {
             self.try_archive_closed(index)?;
         } else if s.row.spawn_uncertain {
             self.fail_launch(index, "连接中断后，守护进程未找到本次启动的会话".into())?;
-        } else if !s.queued_launch && !s.ended() && s.lifecycle() != Lifecycle::Dormant {
+        } else if s.queued_launch.is_none() && !s.ended() && s.lifecycle() != Lifecycle::Dormant {
             let lifecycle = Lifecycle::Dormant.as_str();
             let time = now()?;
             self.store.record_program_status(
@@ -464,24 +483,13 @@ impl State {
                 .filter(|&pid| pid > 1)
                 .ok_or(Error::Invalid)?;
             let project = self.insert_project(result?)?;
-            let empty = store::LaunchOptions {
-                model: None,
-                effort: None,
-                extra_args_json: "[]".into(),
-                extra_env_json: "{}".into(),
-                option_as_alt: "true".into(),
+            let empty = store::LaunchOptions::unverified();
+            // The executable and cwd identify a live terminal, not the
+            // original command's model, permissions or environment.
+            let launch = store::SessionLaunch::WithoutProfile {
+                agent_kind: kind.as_str(),
+                launch: &empty,
             };
-            let launch = self
-                .profiles
-                .iter()
-                .find(|p| p.fields.agent_kind == kind.as_str() && p.fields.is_default)
-                .map_or(
-                    store::SessionLaunch::WithoutProfile {
-                        agent_kind: kind.as_str(),
-                        launch: &empty,
-                    },
-                    store::SessionLaunch::Snapshot,
-                );
             let row = insert_session(
                 &mut self.store,
                 remote.uuid,

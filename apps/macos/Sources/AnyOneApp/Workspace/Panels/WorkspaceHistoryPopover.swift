@@ -18,6 +18,8 @@ final class WorkspaceHistoryState {
   private(set) var loading = true
   private(set) var loadError: String?
   private(set) var reopenError: String?
+  @ObservationIgnored weak var owner: WorkspaceWindow?
+  @ObservationIgnored private var selectFirstResult = true
   @ObservationIgnored var onQuery: (String, @escaping WorkspaceRuntime.Completion) -> Void = {
     _, _ in
   }
@@ -25,6 +27,8 @@ final class WorkspaceHistoryState {
   @ObservationIgnored var onClose: () -> Void = {}
   @ObservationIgnored var onResize: () -> Void = {}
   @ObservationIgnored private var queryRevision: UInt64 = 0
+  // A background refresh of the same filter does not replace a user action.
+  @ObservationIgnored private(set) var filterRevision: UInt64 = 0
   @ObservationIgnored private(set) var searchTask: Task<Void, Never>?
 
   init(now: Date = Date()) { self.now = now }
@@ -49,7 +53,12 @@ final class WorkspaceHistoryState {
 
   func search(_ filter: String, debounce: Bool = false) {
     searchTask?.cancel()
-    if self.filter != filter { rows = [] }
+    if self.filter != filter {
+      filterRevision &+= 1
+      rows = []
+      selected = nil
+      selectFirstResult = true
+    }
     self.filter = filter
     loading = true
     loadError = nil
@@ -83,7 +92,13 @@ final class WorkspaceHistoryState {
   func receive(_ rows: [WorkspaceHistoryRow]) {
     self.rows = rows
     loading = false
-    if !rows.contains(where: { $0.id == selected }) { selected = rows.first?.id }
+    if selectFirstResult {
+      selected = rows.first?.id
+      selectFirstResult = rows.isEmpty
+    } else if !rows.contains(where: { $0.id == selected }) {
+      // Refreshing the same search must not redirect a pending Return.
+      selected = nil
+    }
     onResize()
   }
 
@@ -95,7 +110,7 @@ final class WorkspaceHistoryState {
   func select(_ id: UUID) { selected = id }
 
   func open(_ id: UUID) {
-    if rows.contains(where: { $0.id == id }) { onOpen(id) }
+    if !loading && rows.contains(where: { $0.id == id }) { onOpen(id) }
   }
 
   func handle(_ event: NSEvent) -> Bool {
@@ -103,17 +118,24 @@ final class WorkspaceHistoryState {
       event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
     else { return false }
     switch event.keyCode {
-    case 125: move(1)
-    case 126: move(-1)
-    case 36, 76: if let selected { open(selected) }
-    case 53: onClose()
+    case 125, 126:
+      let step = event.keyCode == 125 ? 1 : -1
+      owner?.holdPopoverKey(event.keyCode) { [weak self] in self?.move(step) }
+      move(step)
+    case 36, 76:
+      owner?.holdPopoverKey(event.keyCode)
+      if !event.isARepeat, let selected { open(selected) }
+    case 53:
+      owner?.holdPopoverKey(event.keyCode)
+      onClose()
     default: return false
     }
     return true
   }
 
   private func move(_ step: Int) {
-    guard let index = rows.firstIndex(where: { $0.id == selected }) else { return }
+    guard !rows.isEmpty else { return }
+    let index = rows.firstIndex(where: { $0.id == selected }) ?? (step > 0 ? -1 : rows.count)
     selected = rows[min(max(index + step, 0), rows.count - 1)].id
   }
 }
@@ -124,21 +146,19 @@ private struct WorkspaceHistoryView: View {
   private static let headerHeight: CGFloat = 24
 
   static func height(for state: WorkspaceHistoryState) -> CGFloat {
-    let rows = state.rows.reduce(CGFloat.zero) { $0 + rowHeight($1) }
+    let rows = CGFloat(state.rows.count) * rowHeight
     let list = state.rows.isEmpty ? 32 : min(316, rows + CGFloat(state.groups.count) * headerHeight)
     return list + (state.reopenError == nil ? 0 : 36)
   }
 
-  private static func rowHeight(_ item: WorkspaceHistoryRow) -> CGFloat {
-    item.reopenHint == nil ? 45 : 61
-  }
+  private static let rowHeight: CGFloat = 65
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       if let error = state.reopenError {
         Text(error)
           .font(.system(size: 11))
-          .foregroundStyle(.orange)
+          .foregroundStyle(DesignTokens.Semantic.waiting.color)
           .lineLimit(2)
           .frame(height: 36)
           .padding(.horizontal, 7)
@@ -147,7 +167,7 @@ private struct WorkspaceHistoryView: View {
       if state.rows.isEmpty {
         Text(state.emptyMessage)
           .font(.system(size: 12))
-          .foregroundStyle(.secondary)
+          .foregroundStyle(DesignTokens.Text.secondary.color)
           .padding(.horizontal, 7)
           .frame(height: 32)
       } else {
@@ -157,7 +177,7 @@ private struct WorkspaceHistoryView: View {
               ForEach(state.groups) { group in
                 Text(group.name)
                   .font(.system(size: 11, weight: .semibold))
-                  .foregroundStyle(.secondary)
+                  .foregroundStyle(DesignTokens.Text.secondary.color)
                   .lineLimit(1)
                   .padding(.horizontal, 7)
                   .frame(height: Self.headerHeight)
@@ -177,46 +197,71 @@ private struct WorkspaceHistoryView: View {
 
   private func row(_ item: WorkspaceHistoryRow) -> some View {
     let selected = item.id == state.selected
+    let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
     return Button {
       state.select(item.id)
     } label: {
       HStack(spacing: Self.columnSpacing) {
-        AgentIcon(agent: item.agent, size: 18)
-          .frame(width: 25, height: 25)
-          .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+        AgentIcon(agent: item.agent, size: 24)
           .accessibilityLabel(AgentAppearance.name(item.agent))
         VStack(alignment: .leading, spacing: 3) {
           HStack(spacing: Self.columnSpacing) {
             Text(item.displayTitle)
-              .font(.system(size: 12, weight: selected ? .semibold : .regular))
+              .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+              .foregroundStyle(DesignTokens.Text.primary.color)
               .lineLimit(1)
               .frame(maxWidth: .infinity, alignment: .leading)
             Text(WorkspacePresentation.relativeTime(since: item.archivedAt, now: state.now))
-              .font(.system(size: 10))
-              .foregroundStyle(.secondary)
+              .font(.system(size: 10.5).monospacedDigit())
+              .foregroundStyle(
+                selected ? DesignTokens.Text.secondary.color : DesignTokens.Text.tertiary.color
+              )
               .fixedSize()
           }
-          if !item.modelAndEffort.isEmpty {
-            Text(item.modelAndEffort)
-              .font(.system(size: 10, design: .monospaced))
-              .foregroundStyle(.secondary)
-              .lineLimit(1)
-          }
-          if let hint = item.reopenHint {
-            Text(hint)
-              .font(.system(size: 11))
-              .foregroundStyle(.secondary)
+          Text(verbatim: WorkspaceDirectory.display(item.cwd))
+            .font(.system(size: 11))
+            .foregroundStyle(DesignTokens.Text.secondary.color)
+            .lineLimit(1).truncationMode(.middle)
+          HStack(spacing: 8) {
+            Text(item.recovery.action)
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(
+                item.recovery.needsReview
+                  ? DesignTokens.Semantic.waiting.color : DesignTokens.Text.accent.color
+              )
+              .fixedSize()
+            if !item.modelAndEffort.isEmpty {
+              Text(verbatim: item.modelAndEffort)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(
+                  selected ? DesignTokens.Text.secondary.color : DesignTokens.Text.tertiary.color
+                )
+                .lineLimit(1).truncationMode(.middle)
+            }
           }
         }
       }
-      .padding(.horizontal, 7)
-      .frame(height: Self.rowHeight(item))
-      .background(selected ? Color.accentColor.opacity(0.22) : .clear, in: .rect(cornerRadius: 6))
+      .padding(.leading, 9)
+      .padding(.trailing, 7)
+      .frame(height: Self.rowHeight)
+      .background {
+        if selected {
+          shape
+            .fill(DesignTokens.Fill.rowSelected.color)
+            .overlay(shape.strokeBorder(DesignTokens.Stroke.selectedRim.color, lineWidth: 0.5))
+            .overlay(alignment: .leading) {
+              Capsule()
+                .fill(DesignTokens.Semantic.accent.color)
+                .frame(width: 2.5, height: 24)
+                .padding(.leading, 1.5)
+            }
+        }
+      }
       .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: 6))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control, pressScale: 0.994))
     .help(
-      "\(item.displayTitle)\n关闭于 \(item.archivedAt.formatted(date: .abbreviated, time: .standard))"
+      "\(item.displayTitle)\n\(item.cwd)\n\(item.recovery.detail)\n关闭于 \(item.archivedAt.formatted(date: .abbreviated, time: .standard))"
     )
     .simultaneousGesture(TapGesture(count: 2).onEnded { state.open(item.id) })
     .accessibilityAddTraits(selected ? .isSelected : [])
@@ -242,7 +287,9 @@ final class WorkspaceHistoryContent: ThemePane, NSSearchFieldDelegate {
 
   init(state: WorkspaceHistoryState) {
     self.state = state
-    super.init(Theme.popover, frame: NSRect(origin: .zero, size: Self.contentSize(for: state)))
+    super.init(
+      DesignTokens.Surface.elevated,
+      frame: NSRect(origin: .zero, size: Self.contentSize(for: state)))
     let placeholder = "搜索项目、标题、Agent 或模型"
     searchField.placeholderString = placeholder
     searchField.setAccessibilityLabel(placeholder)
@@ -278,10 +325,12 @@ final class WorkspaceHistoryContent: ThemePane, NSSearchFieldDelegate {
         + WorkspaceHistoryView.height(for: state))
   }
 
+  var composing: Bool {
+    (searchField.currentEditor() as? NSTextView)?.hasMarkedText() == true
+  }
+
   func controlTextDidChange(_ notification: Notification) {
-    guard (searchField.currentEditor() as? NSTextView)?.hasMarkedText() != true else {
-      return
-    }
+    guard !composing else { return }
     state.search(searchField.stringValue, debounce: true)
   }
 
@@ -291,9 +340,7 @@ final class WorkspaceHistoryContent: ThemePane, NSSearchFieldDelegate {
   }
 
   func handle(_ event: NSEvent) -> Bool {
-    guard (searchField.currentEditor() as? NSTextView)?.hasMarkedText() != true else {
-      return false
-    }
+    guard !composing else { return false }
     return state.handle(event)
   }
 }
@@ -323,8 +370,10 @@ final class WorkspaceHistoryPopover: NSObject, NSPopoverDelegate, WorkspacePanel
   }
 
   var isKeyWindow: Bool { content.window?.isKeyWindow == true }
+  var composing: Bool { content.composing }
 
   func show(from anchor: NSView) {
+    state.owner = anchor.window as? WorkspaceWindow
     popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
   }
 
@@ -332,6 +381,9 @@ final class WorkspaceHistoryPopover: NSObject, NSPopoverDelegate, WorkspacePanel
   func handle(_ event: NSEvent) -> Bool { content.handle(event) }
   func close() { popover.close() }
 
-  func popoverDidShow(_ notification: Notification) { focusSearch() }
+  func popoverDidShow(_ notification: Notification) {
+    focusSearch()
+    MotionTokens.animatePopoverEntry(content, edge: .minY)
+  }
   func popoverDidClose(_ notification: Notification) { onDismiss() }
 }

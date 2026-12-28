@@ -113,7 +113,7 @@ fn real_process_pipes_growth_log_exit_and_expiry() {
                 .any(|c| c.process.pid == closed && c.stdin == StdinKind::PipeClosed)
     });
     assert!(observer.scan(&roots, start + Duration::from_millis(110), wall + 110));
-    let calls = observer.snapshots(start + Duration::from_millis(110));
+    let calls = observer.snapshots(start + Duration::from_millis(110), &[]);
     let waiting = calls.iter().find(|c| c.pid == open).unwrap();
     assert_eq!(waiting.session, session);
     assert_eq!(waiting.model.as_deref(), Some("gpt-open"));
@@ -155,21 +155,18 @@ fn real_process_pipes_growth_log_exit_and_expiry() {
     );
     append(&dir.join("open.stderr"), b"mit.\x1b[0m\r\n");
     observer.scan(&roots, start + Duration::from_millis(240), wall + 240);
+    let warned = observer.calls.iter().find(|c| c.id == waiting.id).unwrap();
+    assert_eq!(warned.warning, SubcallWarning::Log);
     assert_eq!(
-        observer
-            .calls
-            .iter()
-            .find(|c| c.id == waiting.id)
-            .unwrap()
-            .warning,
-        SubcallWarning::Log("ERROR: You've hit your usage limit.".into())
+        warned.log_warning,
+        Some(("usage limit", "ERROR: You've hit your usage limit.".into()))
     );
 
     fs::remove_file(dir.join("closed.keep")).unwrap();
     eventually(|| start_time(closed).unwrap().is_none());
     let ended = start + Duration::from_millis(250);
     assert!(observer.scan(&roots, ended, wall + 250));
-    let calls = observer.snapshots(ended);
+    let calls = observer.snapshots(ended, &[]);
     let exited = calls.iter().find(|c| c.id == quiet.id).unwrap();
     assert_eq!(exited.ended_at_ms, wall + 250);
     assert_eq!(exited.warning, SubcallWarning::NoFinalOutput);
@@ -208,7 +205,7 @@ wait
     let mut observer = Observer::default();
     let roots = HashMap::from([(uuid(), Some(root.root()))]);
     assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
-    let calls = observer.snapshots(Instant::now());
+    let calls = observer.snapshots(Instant::now(), &[]);
     assert_eq!(
         calls.len(),
         2,
@@ -264,7 +261,7 @@ fi
     let leaf = ready(dir, "leaf.pid");
     for _ in 0..3 {
         observer.scan(&roots, Instant::now(), model::now().unwrap());
-        let rows = observer.snapshots(Instant::now());
+        let rows = observer.snapshots(Instant::now(), &[]);
         assert_eq!(rows.len(), 4);
         let find = |pid| rows.iter().find(|r| r.pid == pid).unwrap();
         assert_eq!(find(parent).id, first_id);
@@ -320,7 +317,12 @@ fn pid_reuse_or_a_different_owner_cannot_supply_the_missing_parent() {
         },
         vec![],
     );
-    assert!(observer.snapshots(at).iter().all(|c| c.parent_id.is_none()));
+    assert!(
+        observer
+            .snapshots(at, &[])
+            .iter()
+            .all(|c| c.parent_id.is_none())
+    );
 }
 
 #[test]
@@ -360,7 +362,7 @@ wait
     let child = ready(dir, "child.pid");
     assert!(!image.is_current());
     observer.scan(&roots, Instant::now(), model::now().unwrap());
-    let rows = observer.snapshots(Instant::now());
+    let rows = observer.snapshots(Instant::now(), &[]);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].id, original);
     assert_eq!(rows[1].pid, child);
@@ -436,7 +438,7 @@ wait
     fs::write(dir.join("child"), b"").unwrap();
     let leaf = ready(dir, "leaf.pid");
     observer.scan(&roots, later, wall + 31000);
-    let rows = observer.snapshots(later);
+    let rows = observer.snapshots(later, &[]);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].id, id);
     assert_eq!(rows[0].pid, middle);
@@ -1179,9 +1181,13 @@ while [ -e keep ]; do /bin/sleep .02; done
     fs::remove_file(home.join("keep")).unwrap();
     eventually(|| start_time(pid).unwrap().is_none());
     scan(&mut state);
-    let rows = state.subcalls.snapshots(Instant::now());
+    let rows = state.subcalls.snapshots(Instant::now(), &state.sessions);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].warning, SubcallWarning::Log("usage limit".into()));
+    assert_eq!(rows[0].warning, SubcallWarning::Log);
+    assert_eq!(
+        rows[0].log_warning,
+        Some(("usage limit", "usage limit".into()))
+    );
     state
         .follow_subcall(Some((id, SubcallStream::Stdout)))
         .unwrap();
@@ -1235,6 +1241,46 @@ fn ready_workspace(daemon: &Embedded, count: usize, events: Arc<Events>) -> Stat
         state.sessions.push(model::Session::new(id, row));
     }
     state
+}
+
+#[test]
+fn a_late_reopen_check_cannot_release_a_screen_after_disconnect() {
+    let daemon = Embedded::new();
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let output = replies.clone();
+    let mut state = ready_workspace(
+        &daemon,
+        1,
+        Arc::new(move |event| {
+            if let Event::Command { request, result } = event {
+                output.lock().unwrap().push((request, result));
+            }
+        }),
+    );
+    state.inventory.known = true;
+    state.exited(0, anyoned::protocol::Exit::Code(0)).unwrap();
+    let owner = state.sessions[0].uuid;
+    let run = state.sessions[0].finished_run().unwrap();
+    state.command(8, Action::FinishExited(vec![(owner, run)], true));
+    state.tick_finish();
+    state.listed(Ok(vec![]));
+    assert!(state.closing.finishing(owner) && state.inventory.listing);
+    let Some(Message::Inspected(request, report)) = state
+        .mailbox
+        .receive(Some(Instant::now() + Duration::from_secs(3)))
+        .unwrap()
+    else {
+        panic!("expected final transcript review")
+    };
+    state.remote_event(io::RemoteEvent::Disconnected);
+    state.inspected(request, report);
+    assert_eq!(state.sessions[0].finished_run(), Some(run));
+    assert!(!state.closing.finishing(owner) && !state.inventory.listing);
+    assert_eq!(state.store.load().unwrap().sessions[0].state, "Exited");
+    assert!(matches!(
+        replies.lock().unwrap().as_slice(),
+        [(8, Err(Error::OldProcessUnavailable))]
+    ));
 }
 
 #[test]
@@ -1302,9 +1348,102 @@ fn finished_actions_recheck_live_calls_and_keep_pending_reopen_in_its_project() 
     state.tick_finish();
     assert!(state.inventory.listing);
     state.listed(Ok(vec![]));
+    assert!(state.closing.finishing(owner) && state.inventory.listing);
+    let Some(Message::Inspected(request, report)) = state
+        .mailbox
+        .receive(Some(Instant::now() + Duration::from_secs(3)))
+        .unwrap()
+    else {
+        panic!("expected final transcript review")
+    };
+    state.inspected(request, report);
     assert!(
         matches!(errors.lock().unwrap().last(), Some((3, Ok(Outcome::Session(id)))) if *id == owner)
     );
+}
+
+#[test]
+fn reading_a_warning_is_scoped_to_the_presented_run_call_and_evidence() {
+    let daemon = Embedded::new();
+    let mut state = ready_workspace(&daemon, 2, Arc::new(|_| {}));
+    let active = state.sessions[0].uuid;
+    let owner = state.sessions[1].uuid;
+    let run = state.sessions[1].run_us();
+    state.focused = Some(active);
+    state.sessions[1].row.unread = true;
+    for id in [17, 18] {
+        let mut call = Call::new(
+            id,
+            owner,
+            Fingerprint {
+                pid: -(id as i32),
+                started_at: 1,
+            },
+            Details {
+                agent: AgentKind::Codex,
+                model: None,
+                effort: None,
+                cwd: None,
+                output: None,
+            },
+            Tracking::new(0, None, Vec::new()),
+            Instant::now(),
+        );
+        assert!(call.update_warning(true, false));
+        state.subcalls.calls.push(call);
+    }
+    state.notify_subcall_alerts();
+    let first = state.subcalls.calls[0].pending_warning();
+    assert_ne!(first, 0);
+    assert!(!state.subcalls.calls[0].update_warning(true, false));
+    assert!(state.read_subcall_warning(owner, run, 17, first).is_err());
+    state.app_active = true;
+    assert!(state.read_subcall_warning(owner, run, 17, first).is_err());
+    state.set_reading_window(true, Instant::now());
+    assert!(state.read_subcall_warning(active, run, 17, first).is_err());
+    assert!(
+        state
+            .read_subcall_warning(owner, run + 1, 17, first)
+            .is_err()
+    );
+    assert!(state.read_subcall_warning(owner, run, 17, 0).is_err());
+    state.sessions[1].displaced = true;
+    assert!(state.read_subcall_warning(owner, run, 17, first).is_err());
+    state.sessions[1].displaced = false;
+    assert_eq!(state.subcalls.calls[0].pending_warning(), first);
+    state.command(123, Action::ReadSubcallWarning(owner, run, 17, first));
+    let view = state.subcalls.snapshots(Instant::now(), &state.sessions);
+    assert_eq!(view[0].pending_warning, 0);
+    assert_eq!(view[0].warning, SubcallWarning::WaitingStdin);
+    assert_ne!(view[1].pending_warning, 0);
+    assert!(state.sessions[1].row.unread);
+    assert_eq!(state.focused, Some(active));
+    let call = &mut state.subcalls.calls[0];
+    assert!(!call.update_warning(true, false));
+    assert_eq!(call.pending_warning(), 0);
+    assert!(call.update_warning(false, false));
+    assert!(call.update_warning(true, false));
+    let again = call.pending_warning();
+    assert_ne!(again, first);
+    assert!(state.read_subcall_warning(owner, run, 17, first).is_err());
+    assert_eq!(state.subcalls.calls[0].pending_warning(), again);
+    state.subcalls.calls[0].log_warning = Some(("usage limit", "usage limit".into()));
+    assert!(state.subcalls.calls[0].set_warning(SubcallWarning::None, true));
+    assert!(state.read_subcall_warning(owner, run, 17, again).is_err());
+    let latest = state.subcalls.calls[0].pending_warning();
+    state.read_subcall_warning(owner, run, 17, latest).unwrap();
+    let call = &mut state.subcalls.calls[0];
+    assert_eq!(call.warning, SubcallWarning::Log);
+    assert!(call.update_warning(true, false));
+    assert_ne!(call.pending_warning(), 0);
+    assert!(call.update_warning(false, false));
+    assert_eq!(
+        call.pending_warning(),
+        0,
+        "clearing a wait must not replay a seen log"
+    );
+    state.subcalls.remove_session(owner);
+    assert!(state.read_subcall_warning(owner, run, 17, latest).is_err());
 }
 
 #[test]
@@ -1317,7 +1456,7 @@ fn companion_stall_uses_the_existing_alert_edge_and_never_replays_it() {
         1,
         Arc::new(move |event| match event {
             Event::Snapshot(s) => read.lock().unwrap().extend(s.companion.event),
-            Event::Notification(..) => panic!("unexpected system notification"),
+            Event::Notification { .. } => panic!("unexpected system notification"),
             _ => (),
         }),
     );
@@ -1361,15 +1500,25 @@ fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
         &daemon,
         1,
         Arc::new(move |event| {
-            if let Event::Notification(owner, note, Some(id)) = event {
-                captured
-                    .lock()
-                    .unwrap()
-                    .push((owner, id, note.title.clone(), note.body.clone()));
+            if let Event::Notification {
+                uuid,
+                run_us,
+                note,
+                subcall: Some(id),
+            } = event
+            {
+                captured.lock().unwrap().push((
+                    uuid,
+                    run_us,
+                    id,
+                    note.title.clone(),
+                    note.body.clone(),
+                ));
             }
         }),
     );
     let owner = state.sessions[0].uuid;
+    let run = state.sessions[0].run_us();
     state.sessions[0].core_id = Some(7);
     state.sessions[0].row.title = Some("private title".into());
     state.inventory.known = true;
@@ -1395,9 +1544,9 @@ fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
     let dir = temp();
     let warn = |state: &mut State, warning: SubcallWarning| {
         let c = state.subcalls.calls.last_mut().unwrap();
-        if let SubcallWarning::Log(line) = &warning {
+        if warning == SubcallWarning::Log {
             let path = dir.path().join(format!("{}.log", c.id));
-            fs::write(&path, format!("usage limit {line}\n")).unwrap();
+            fs::write(&path, format!("usage limit secret prompt {}\n", c.id)).unwrap();
             let meta = path.metadata().unwrap();
             c.stderr = Some(OutputFile {
                 path,
@@ -1416,7 +1565,7 @@ fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
         state.notify_subcall_alerts();
     };
     add(&mut state, 1);
-    warn(&mut state, SubcallWarning::Log("secret prompt".into()));
+    warn(&mut state, SubcallWarning::Log);
     state.command(1, Action::SetSubcallAlerts(true));
     state.notify_subcall_alerts();
     state.app_active = true;
@@ -1429,27 +1578,40 @@ fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
     warn(&mut state, SubcallWarning::WaitingStdin);
     warn(&mut state, SubcallWarning::None);
     warn(&mut state, SubcallWarning::WaitingStdin);
-    warn(&mut state, SubcallWarning::Log("secret prompt".into()));
-    warn(&mut state, SubcallWarning::Log("secret result".into()));
+    warn(&mut state, SubcallWarning::Log);
+    warn(&mut state, SubcallWarning::Log);
     add(&mut state, 3);
-    warn(&mut state, SubcallWarning::Log("private notes".into()));
+    warn(&mut state, SubcallWarning::Log);
     assert_eq!(
         &*notices.lock().unwrap(),
         &[
             (
                 owner,
+                run,
                 2,
                 "子调用提醒".into(),
                 "codex · 可能在等待标准输入".into()
             ),
-            (owner, 2, "子调用提醒".into(), "codex · 日志中有告警".into()),
-            (owner, 3, "子调用提醒".into(), "codex · 日志中有告警".into()),
+            (
+                owner,
+                run,
+                2,
+                "子调用提醒".into(),
+                "codex · 日志中有告警".into()
+            ),
+            (
+                owner,
+                run,
+                3,
+                "子调用提醒".into(),
+                "codex · 日志中有告警".into()
+            ),
         ]
     );
     assert!(!state.sessions[0].row.unread);
     state.sessions[0].replaying = true;
     add(&mut state, 4);
-    warn(&mut state, SubcallWarning::Log("secret".into()));
+    warn(&mut state, SubcallWarning::Log);
     state.sessions[0].replaying = false;
     state.notify_subcall_alerts();
     state.inventory.known = false;
@@ -1459,6 +1621,41 @@ fn background_subcall_alerts_are_private_and_once_per_call_and_category() {
     state.command(2, Action::SetSubcallAlerts(false));
     warn(&mut state, SubcallWarning::NoFinalOutput);
     assert_eq!(notices.lock().unwrap().len(), 3);
+
+    // The observer keeps calls across scans. A late warning from the old
+    // invocation must not be attributed to a new dispatch of the same UUID.
+    add(&mut state, 5);
+    state.notify_subcall_alerts();
+    state.sessions[0].row.dispatched_at = Some(run + 1);
+    state.command(3, Action::SetSubcallAlerts(true));
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    assert_eq!(notices.lock().unwrap().len(), 3);
+    add(&mut state, 6);
+    warn(&mut state, SubcallWarning::WaitingStdin);
+    let notices = notices.lock().unwrap();
+    assert_eq!(notices.len(), 4);
+    assert_eq!((notices[3].1, notices[3].2), (run + 1, 6));
+    drop(notices);
+    // The card and drawer follow the same dispatch as system notifications.
+    let current = state.subcalls.snapshots(Instant::now(), &state.sessions);
+    assert_eq!(current.iter().map(|call| call.id).collect::<Vec<_>>(), [6]);
+    state.app_active = true;
+    state.set_reading_window(true, Instant::now());
+    let stale = state
+        .subcalls
+        .calls
+        .iter()
+        .find(|c| c.id == 5)
+        .unwrap()
+        .pending_warning();
+    assert!(
+        state
+            .read_subcall_warning(owner, run + 1, 5, stale)
+            .is_err()
+    );
+    state
+        .read_subcall_warning(owner, run + 1, 6, current[0].pending_warning)
+        .unwrap();
 }
 
 #[test]
@@ -1482,7 +1679,7 @@ fn automatic_details_require_a_sampled_file_not_a_declared_path() {
     let now = Instant::now();
     let wall = model::now().unwrap();
     assert!(observer.scan(&roots, now, wall));
-    let rows = observer.snapshots(now);
+    let rows = observer.snapshots(now, &[]);
     assert_eq!(rows.len(), 2);
     for row in &rows {
         // Keep paths for manual following, including not-yet-created targets.
@@ -1494,7 +1691,7 @@ fn automatic_details_require_a_sampled_file_not_a_declared_path() {
     fs::write(dir.join("output"), b"").unwrap();
     let later = now + SCAN_INTERVAL;
     observer.scan(&roots, later, wall + 1000);
-    let rows = observer.snapshots(later);
+    let rows = observer.snapshots(later, &[]);
     let stream = |pid| rows.iter().find(|c| c.pid == pid).unwrap().automatic_log;
     assert_eq!(stream(null), None);
     assert_eq!(stream(file), Some(SubcallStream::Result));
@@ -1509,7 +1706,12 @@ fn alerts_evaluate_the_real_log_and_final_output_even_after_a_retry() {
         &daemon,
         1,
         Arc::new(move |event| {
-            if let Event::Notification(_, note, Some(id)) = event {
+            if let Event::Notification {
+                note,
+                subcall: Some(id),
+                ..
+            } = event
+            {
                 sink.lock().unwrap().push((id, note.body.clone()));
             }
         }),
@@ -1547,10 +1749,18 @@ fn alerts_evaluate_the_real_log_and_final_output_even_after_a_retry() {
             now,
         );
         call.sample(now, 1000, Duration::from_secs(45), None);
-        assert_eq!(matches!(call.warning, SubcallWarning::Log(_)), log);
+        assert_eq!(call.warning == SubcallWarning::Log, log);
         state.subcalls.calls.push(call);
         state.app_active = true;
         state.notify_subcall_alerts();
+        let original = state.subcalls.calls.last().unwrap().pending_warning();
+        if log {
+            state.set_reading_window(true, now);
+            state
+                .read_subcall_warning(owner, state.sessions[0].run_us(), id, original)
+                .unwrap();
+            assert_eq!(state.subcalls.calls.last().unwrap().pending_warning(), 0);
+        }
         state.app_active = false;
         fs::remove_file(marker).unwrap();
         drop(group);
@@ -1570,12 +1780,18 @@ fn alerts_evaluate_the_real_log_and_final_output_even_after_a_retry() {
             });
         state.notify_subcall_alerts();
         state.notify_subcall_alerts();
+        if log && confirmed {
+            let pending = state.subcalls.calls.last().unwrap().pending_warning();
+            assert!(
+                pending != 0 && pending != original,
+                "missing output needs its own review"
+            );
+        }
+        let final_call = state.subcalls.calls.last().unwrap();
+        assert_eq!(final_call.log_warning.is_some(), log);
         assert_eq!(
-            matches!(
-                state.subcalls.calls.last().unwrap().warning,
-                SubcallWarning::Log(_)
-            ),
-            log
+            final_call.warning == SubcallWarning::NoFinalOutput,
+            confirmed
         );
     }
     assert_eq!(
@@ -1596,7 +1812,12 @@ fn recovered_call_reports_missing_output_only_on_confirmed_exit() {
         &daemon,
         1,
         Arc::new(move |event| {
-            if let Event::Notification(_, note, Some(id)) = event {
+            if let Event::Notification {
+                note,
+                subcall: Some(id),
+                ..
+            } = event
+            {
                 sink.lock().unwrap().push((id, note.body.clone()));
             }
         }),
@@ -1903,9 +2124,10 @@ printf '\n%s\n' "ERROR: You've hit your usage limit." >&2
 
     assert!(observer.scan(&roots, Instant::now(), model::now().unwrap()));
     assert!(observer.calls[0].ended.is_some());
+    assert_eq!(observer.calls[0].warning, SubcallWarning::NoFinalOutput);
     assert_eq!(
-        observer.calls[0].warning,
-        SubcallWarning::Log("ERROR: You've hit your usage limit.".into())
+        observer.calls[0].log_warning,
+        Some(("usage limit", "ERROR: You've hit your usage limit.".into()))
     );
 }
 
@@ -2211,12 +2433,12 @@ until [ -e release-inner ]; do /bin/sleep .025; done
     eventually(|| start_time(outer).unwrap().is_none());
     let ended = Instant::now();
     observer.scan(&roots, ended, model::now().unwrap());
-    let retained = observer.snapshots(ended);
+    let retained = observer.snapshots(ended, &[]);
     assert_eq!(retained.len(), 2);
     assert_eq!(retained[0].parent_id, Some(parent));
     assert_ne!(retained[1].ended_at_ms, 0);
     assert!(observer.prune(ended + observer.retention.ended));
-    let remaining = observer.snapshots(ended);
+    let remaining = observer.snapshots(ended, &[]);
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, child);
     assert!(remaining[0].parent_id.is_none());

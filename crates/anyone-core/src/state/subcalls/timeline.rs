@@ -307,7 +307,7 @@ impl Reader {
             .lines
             .get_or_insert_with(|| Lines::resume(Some(turn.start)));
         let batch = lines.read_file(
-            file,
+            &file,
             round.limit(path),
             LINE_LIMIT,
             Some(round.deadline),

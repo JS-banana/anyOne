@@ -2,6 +2,92 @@
 //! executable or login is required for these tests.
 use super::*;
 
+#[test]
+fn login_shell_keeps_tty_directory_and_variables_across_client_restart() {
+    let daemon = Embedded::new();
+    let mut f = Fixture::new(&daemon.home.path().canonicalize().unwrap());
+    f.shell = "/bin/zsh".into();
+    fs::create_dir(f.project.join("中文 空格")).unwrap();
+    // HOME and the environment passed to zsh are private to the fixture.
+    fs::write(
+        f.home.join(".zshrc"),
+        r#"
+        HISTFILE=/dev/null
+        [[ -o login && -o interactive && -t 0 && -t 1 && -t 2 ]] || exit 8
+        print -r -- "$$ $TTY $TERM $COLORTERM $TERM_PROGRAM $ANYONE_SESSION_ID" >> "$HOME/started"
+        "#,
+    )
+    .unwrap();
+    f.warm();
+    let mut client = f.open();
+    let launch = client
+        .workspace
+        .queue_terminal(0, f.project.clone())
+        .unwrap();
+    let Outcome::Session(uuid) = client.result(launch).unwrap() else {
+        panic!("expected a terminal")
+    };
+    let live = |s: &WorkspaceSnapshot| {
+        session(s, uuid).is_some_and(|s| s.core_id.is_some() && s.lifecycle == Lifecycle::Ready)
+    };
+    let (first, ..) = client.snapshot(live);
+    let original = session(&first, uuid).unwrap();
+    let pid = original.pid.unwrap();
+    assert_eq!(original.agent_kind, "shell");
+    let started = f.home.join("started");
+    eventually(|| fs::read_to_string(&started).is_ok_and(|contents| contents.ends_with('\n')));
+    let greeting = fs::read_to_string(&started).unwrap();
+    assert_eq!(greeting.lines().count(), 1);
+    assert!(greeting.starts_with(&format!("{pid} /dev/tty")));
+    assert!(greeting.ends_with(&format!(
+        " xterm-256color truecolor anyOne {}\n",
+        model::uuid_text(&uuid)
+    )));
+    let shell_line = r#"print -r -- "$$ $TTY $PWD $kept""#;
+    client
+        .workspace
+        .runtime()
+        .write(
+            original.core_id.unwrap(),
+            format!(
+                "cd '中文 空格' && export kept=第一项 && {shell_line} | /usr/bin/tee ~/before\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let expected = format!(
+        "{} {} {} 第一项\n",
+        pid,
+        greeting.split_whitespace().nth(1).unwrap(),
+        f.project.join("中文 空格").display()
+    );
+    let proof =
+        |file: &str| fs::read_to_string(f.home.join(file)).is_ok_and(|line| line == expected);
+    eventually(|| proof("before"));
+    drop(client);
+    let mut reopened = f.open();
+    let (after, ..) = reopened.snapshot(live);
+    let restored = session(&after, uuid).unwrap();
+    assert_eq!(
+        (restored.pid, restored.run_us),
+        (Some(pid), original.run_us)
+    );
+    assert_eq!(after.sessions.len(), 1);
+    reopened
+        .workspace
+        .runtime()
+        .write(
+            restored.core_id.unwrap(),
+            format!("{shell_line} > ~/after\n").as_bytes(),
+        )
+        .unwrap();
+    eventually(|| proof("after"));
+    assert_eq!(fs::read_to_string(started).unwrap(), greeting);
+    let close = reopened.workspace.close_session(uuid).unwrap();
+    reopened.result(close).unwrap();
+    eventually(|| row(&f.home, uuid).archived.is_some() && remote_list(&f.home).is_empty());
+}
+
 fn launch(f: &Fixture) -> (Client, Uuid, u64) {
     let hydrate = fs::read_to_string(&f.shell).unwrap();
     script(

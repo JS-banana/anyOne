@@ -71,6 +71,7 @@ pub enum AnyoneStatus {
     AnyoneDaemonAdoptionPending = 29,
     AnyoneHomeConflict = 30,
     AnyoneMissingTerminalProfile = 31,
+    AnyoneDirectoryUnverified = 32,
 }
 
 impl From<io::Error> for AnyoneStatus {
@@ -224,6 +225,11 @@ pub struct AnyoneProjectSnapshot {
     pub changed_files: usize,
     pub lines_added: u64,
     pub lines_removed: u64,
+    /// Original launch directory; NULL means the project root is the fallback.
+    pub git_cwd: AnyoneText,
+    pub worktree: AnyoneText,
+    pub git_revision: u64,
+    pub git_refreshing: bool,
 }
 
 #[repr(u32)]
@@ -232,6 +238,7 @@ pub enum AnyoneGitState {
     AnyoneGitUnknown = 0,
     AnyoneGitNotRepository = 1,
     AnyoneGitReady = 2,
+    AnyoneGitFailed = 3,
 }
 
 #[repr(u32)]
@@ -264,7 +271,23 @@ pub struct AnyoneGitChangeList {
     pub files: *const AnyoneGitChange,
     pub file_count: usize,
     pub total_count: usize,
+    pub revision: u64,
+    pub cwd: AnyoneText,
+    pub worktree: AnyoneText,
+    pub branch: AnyoneText,
+    pub has_head: bool,
 }
+
+/// Effects of explicit CLI options. These flags do not describe the user's
+/// global CLI settings or grant permission to launch anything.
+pub const ANYONE_LAUNCH_BYPASS: u32 = 1;
+pub const ANYONE_LAUNCH_NO_SANDBOX: u32 = 2;
+pub const ANYONE_LAUNCH_NO_PROMPT: u32 = 4;
+pub const ANYONE_LAUNCH_AUTO_REVIEW: u32 = 8;
+pub const ANYONE_LAUNCH_TRUST_HOOKS: u32 = 16;
+pub const ANYONE_LAUNCH_TRUST_PROJECT: u32 = 32;
+pub const ANYONE_LAUNCH_ACCEPT_EDITS: u32 = 64;
+pub const ANYONE_LAUNCH_ALLOW_TOOLS: u32 = 128;
 
 #[repr(C)]
 pub struct AnyoneProfileSnapshot {
@@ -280,6 +303,7 @@ pub struct AnyoneProfileSnapshot {
     pub extra_env: AnyoneText,
     pub option_as_alt: AnyoneOptionAsAlt,
     pub is_default: bool,
+    pub launch_risks: u32,
     pub sort_order: i64,
 }
 
@@ -288,6 +312,21 @@ pub struct AnyoneFinishedRun {
     pub uuid: AnyoneUuid,
     /// Identity from the last exit snapshot, in Unix microseconds.
     pub started_us: i64,
+}
+
+#[repr(C)]
+pub struct AnyoneReading {
+    pub uuid: AnyoneUuid,
+    pub core_id: u64,
+    pub run_us: i64,
+    pub version: u64,
+}
+
+#[repr(u32)]
+pub enum AnyoneReplay {
+    AnyoneNoReplay = 0,
+    AnyoneReplayComplete = 1,
+    AnyoneReplayTruncated = 2,
 }
 
 #[repr(C)]
@@ -304,12 +343,20 @@ pub struct AnyoneWorkspaceSession {
     pub title: AnyoneText,
     pub lifecycle: AnyoneLifecycle,
     pub unread: bool,
+    /// Stable identity of the current dispatch, in Unix microseconds.
+    pub run_us: i64,
+    /// Zero until this attachment or end page can receive a read receipt.
+    pub read_version: u64,
     /// Zero when not attached to the core runtime.
     pub core_id: u64,
+    /// Result of the completed replay, scoped to core_id. Never persisted.
+    pub replay: AnyoneReplay,
     pub exit_kind: AnyoneExitKind,
     pub exit_value: i32,
     pub last_error: AnyoneText,
     pub recovery_confirmation: bool,
+    /// The process was attached without a verifiable launch snapshot.
+    pub adopted: bool,
     pub visible: bool,
     pub displaced: bool,
     /// Unix epoch milliseconds.
@@ -410,6 +457,10 @@ pub struct AnyoneSubcallSnapshot {
     pub result_path: AnyoneText,
     pub warning: AnyoneSubcallWarning,
     pub warning_line: AnyoneText,
+    /// Literal from the core's fixed keyword list, independent of the log excerpt.
+    pub warning_keyword: AnyoneText,
+    /// The version awaiting a visible drawer. Zero for no warning or an acknowledged one.
+    pub pending_warning: u64,
     /// An independently verified native event log can be opened after exit.
     pub event_log: bool,
     /// A live or still-seeking source exists for automatic presentation.
@@ -498,6 +549,20 @@ pub struct AnyoneWorkspaceSnapshot {
     pub system_network_valid: bool,
 }
 
+/// A read-only assessment. Dispatch always rechecks the actual binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum AnyoneRecoveryPlan {
+    AnyoneRecoveryUnverified = 0,
+    AnyoneRecoveryResume = 1,
+    AnyoneRecoveryFresh = 2,
+    AnyoneRecoveryShell = 3,
+    AnyoneRecoveryChoosePreset = 4,
+    AnyoneRecoveryMissingDirectory = 5,
+    AnyoneRecoveryDataDirectoryChanged = 6,
+    AnyoneRecoveryPermissionDenied = 7,
+}
+
 #[repr(C)]
 pub struct AnyoneArchivedSession {
     pub uuid: AnyoneUuid,
@@ -509,7 +574,8 @@ pub struct AnyoneArchivedSession {
     pub effort: AnyoneText,
     pub created_at: i64,
     pub archived_at: i64,
-    pub starts_new_conversation: bool,
+    pub cwd: AnyoneText,
+    pub recovery: AnyoneRecoveryPlan,
 }
 
 /// Rows and their UTF-8 slices are borrowed until the callback returns.
@@ -624,6 +690,9 @@ pub enum AnyoneWorkspaceOutcome {
     AnyoneWorkspaceSessionId = 3,
     AnyoneWorkspaceChanges = 4,
     AnyoneWorkspaceHistory = 5,
+    AnyoneWorkspaceLaunchReview = 6,
+    AnyoneWorkspaceRecoveryPlan = 7,
+    AnyoneWorkspaceDirectory = 8,
 }
 
 /// All pointers are valid only for the callback. Inactive fields are zero/NULL.
@@ -637,8 +706,16 @@ pub struct AnyoneWorkspaceEvent {
     /// Command only. A result can arrive before the enqueuing call returns.
     pub request: u64,
     pub outcome: AnyoneWorkspaceOutcome,
+    /// LaunchReview only. Reply to this request once with resolve_launch.
+    pub launch_risks: u32,
+    pub launch_agent: AnyoneText,
+    /// RecoveryPlan result only.
+    pub recovery: AnyoneRecoveryPlan,
     /// Project or profile ID, according to outcome. Changes use the project ID.
     pub row_id: i64,
+    /// Directory outcome. Both are absent outside a Git worktree.
+    pub worktree: AnyoneText,
+    pub branch: AnyoneText,
     /// Session outcome, notification, or session-specific warning.
     pub has_uuid: bool,
     pub uuid: AnyoneUuid,
@@ -655,6 +732,8 @@ pub struct AnyoneWorkspaceEvent {
     pub subcall_timeline: *const AnyoneSubcallTimeline,
     /// A workspace-local subcall ID for a notification, zero for session-only delivery.
     pub notification_subcall_id: u64,
+    /// Notification only. Matches the parent session's run_us at emission.
+    pub notification_run_us: i64,
 }
 
 /// True for an explicit, nonempty ANYONE_HOME. No file or process queries.
@@ -700,8 +779,8 @@ pub unsafe extern "C" fn anyone_workspace_open(
     unsafe { workspace::open(home, daemon_path, callback, ctx, out, true, auto_archive) }
 }
 
-/// Synchronously calls back once with fixed workspace snapshot `variant`
-/// (0 to 3), as an AnyoneWorkspaceUpdated event. No I/O or workspace state;
+/// Synchronously calls back once with a fixed snapshot (variants 0 to 3)
+/// or session/subcall notification (4 or 5). No I/O or workspace state;
 /// checks that the Swift side decodes this header's layout. As for a live
 /// update, the event, its arrays and all nested strings are borrowed only
 /// until the callback returns. An unknown variant is an invalid argument.
@@ -873,6 +952,57 @@ pub unsafe extern "C" fn anyone_workspace_cached_changes(
     unsafe { workspace::submit(ws, request, |ws| ws.list_changes(project_id, true)) }
 }
 
+/// Verify the original bytes of a listed file against the same checkout and
+/// revision immediately before opening it. Never reconstruct a displayed path.
+///
+/// # Safety
+/// Pass a live workspace or NULL, a readable path range and writable request.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_check_change(
+    ws: *const AnyoneWorkspace,
+    project_id: i64,
+    revision: u64,
+    path: *const u8,
+    len: usize,
+    request: *mut u64,
+) -> AnyoneStatus {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: the caller lends the range for this call. The command owns its path.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            let bytes = input(path, len).map_err(state::Error::Runtime)?;
+            if bytes.is_empty() || bytes.contains(&0) || revision == 0 {
+                return Err(state::Error::Invalid);
+            }
+            ws.check_change(
+                project_id,
+                revision,
+                std::ffi::OsStr::from_bytes(bytes).into(),
+            )
+        })
+    }
+}
+
+/// Verify a launch folder without creating a project or session. A project
+/// ID of zero discovers the folder for a first launch.
+///
+/// # Safety
+/// Pass a live workspace or NULL, writable output and readable path bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_validate_directory(
+    ws: *const AnyoneWorkspace,
+    project_id: i64,
+    cwd: AnyoneText,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle, path and writable request output.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.validate_directory(project_id, workspace::path(cwd)?)
+        })
+    }
+}
+
 /// Searches archived sessions by project, title, agent or launch model.
 /// A zero preferred project
 /// leaves the groups in most recently closed order.
@@ -893,6 +1023,24 @@ pub unsafe extern "C" fn anyone_workspace_list_history(
                 (preferred_project != 0).then_some(preferred_project),
                 workspace::text(filter)?.to_owned(),
             )
+        })
+    }
+}
+
+/// Check the selected finished run without launching or releasing it.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_inspect_recovery(
+    ws: *const AnyoneWorkspace,
+    run: AnyoneFinishedRun,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.inspect_recovery(run.uuid.into(), run.started_us)
         })
     }
 }
@@ -937,7 +1085,9 @@ pub unsafe extern "C" fn anyone_workspace_create_session(
 }
 
 /// Queues a session using the previewed preset plus one-time model and effort.
-/// Empty values request CLI defaults. This never edits the preset.
+/// Empty values request CLI defaults. A nonzero directory_request must
+/// match the last validated folder. Project zero discovers a new project
+/// only after any required launch review. This never edits the preset.
 ///
 /// # Safety
 /// Pass a live workspace or NULL, writable request output and readable text ranges.
@@ -948,6 +1098,7 @@ pub unsafe extern "C" fn anyone_workspace_create_picked_session(
     cwd: AnyoneText,
     profile_id: i64,
     revision: u64,
+    directory_request: u64,
     model: AnyoneText,
     effort: AnyoneText,
     request: *mut u64,
@@ -960,16 +1111,35 @@ pub unsafe extern "C" fn anyone_workspace_create_picked_session(
                 workspace::path(cwd)?,
                 profile_id,
                 revision,
-                workspace::text(model)?.to_owned(),
-                workspace::text(effort)?.to_owned(),
+                directory_request,
+                (
+                    workspace::text(model)?.to_owned(),
+                    workspace::text(effort)?.to_owned(),
+                ),
             )
         })
     }
 }
 
+/// Resolve a launch review. No launch is dispatched on cancellation.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_resolve_launch(
+    ws: *const AnyoneWorkspace,
+    proposal: u64,
+    accept: bool,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.resolve_launch(proposal, accept)) }
+}
+
 /// Queues a new session with the current default shell profile only.
 /// Empty cwd uses the project's root. Without a default shell, reports
-/// AnyoneMissingTerminalProfile unless the user explicitly requested a rebuild.
+/// AnyoneMissingTerminalProfile. Resolve that request with resolve_launch
+/// to rebuild or cancel without replacing the selected directory.
 ///
 /// # Safety
 /// Pass a live workspace or NULL, writable request output and a readable cwd.
@@ -978,13 +1148,12 @@ pub unsafe extern "C" fn anyone_workspace_create_terminal(
     ws: *const AnyoneWorkspace,
     project_id: i64,
     cwd: AnyoneText,
-    rebuild_if_missing: bool,
     request: *mut u64,
 ) -> AnyoneStatus {
     // SAFETY: caller lends the handle, request output and text for this call.
     unsafe {
         workspace::submit(ws, request, |ws| {
-            ws.queue_terminal(project_id, workspace::path(cwd)?, rebuild_if_missing)
+            ws.queue_terminal(project_id, workspace::path(cwd)?)
         })
     }
 }
@@ -1025,6 +1194,33 @@ pub extern "C" fn anyone_workspace_event_time() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// Acknowledge a presented event or clear reading focus with NULL.
+/// Reading never starts or attaches a session.
+///
+/// # Safety
+/// Pass a live workspace or NULL, an optional readable snapshot identity,
+/// a timestamp from anyone_workspace_event_time and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_set_reader_at(
+    ws: *const AnyoneWorkspace,
+    reading: *const AnyoneReading,
+    event_time: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: the handle, request and optional reading are live for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            let reader = reading.as_ref().map(|r| state::Reading {
+                uuid: r.uuid.into(),
+                core_id: (r.core_id != 0).then_some(r.core_id),
+                run_us: r.run_us,
+                version: r.version,
+            });
+            ws.set_reader_at(reader, workspace_event_time(event_time)?)
+        })
+    }
+}
+
 /// Queues focus with a timestamp from anyone_workspace_event_time.
 ///
 /// # Safety
@@ -1062,6 +1258,52 @@ pub unsafe extern "C" fn anyone_workspace_focus_existing_at(
             ws.focus_existing_at(uuid.into(), workspace_event_time(event_time)?)
         })
     }
+}
+
+/// Checks an exact notification target after inventory reconciliation. Zero
+/// subcall_id focuses that dispatch without recovery; otherwise only validate.
+/// Success follows a current workspace snapshot, including any required attach.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_visit_notification_at(
+    ws: *const AnyoneWorkspace,
+    uuid: AnyoneUuid,
+    run_us: i64,
+    subcall_id: u64,
+    event_time: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            if run_us <= 0 {
+                return Err(state::Error::Invalid);
+            }
+            let target = state::NotificationTarget {
+                uuid: uuid.into(),
+                run_us,
+                subcall: (subcall_id != 0).then_some(subcall_id),
+            };
+            ws.visit_notification_at(target, workspace_event_time(event_time)?)
+        })
+    }
+}
+
+/// Withdraws an unconsumed notification visit by request ID. Never launches a
+/// session or overrides newer focus. Safe if the visit has already failed.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_withdraw_notification(
+    ws: *const AnyoneWorkspace,
+    visit: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: caller lends the handle and request output for this call.
+    unsafe { workspace::submit(ws, request, |ws| ws.withdraw_notification(visit)) }
 }
 
 /// Confirms the displayed recovery prompt for the currently focused session.
@@ -1190,6 +1432,27 @@ pub unsafe extern "C" fn anyone_workspace_rename_session(
     unsafe {
         workspace::submit(ws, request, |ws| {
             ws.rename_session(uuid.into(), workspace::text(title)?.into())
+        })
+    }
+}
+
+/// Acknowledge the exact warning displayed in a focused subcall drawer.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_read_subcall_warning(
+    ws: *const AnyoneWorkspace,
+    owner: AnyoneUuid,
+    run_us: i64,
+    id: u64,
+    version: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: the caller keeps both pointers live for the submission.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            ws.read_subcall_warning(owner.into(), run_us, id, version)
         })
     }
 }

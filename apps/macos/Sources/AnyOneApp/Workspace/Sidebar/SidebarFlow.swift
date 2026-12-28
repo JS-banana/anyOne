@@ -7,28 +7,46 @@ import SwiftUI
 struct SidebarTrack: View {
   enum Kind {
     case session, subcall
-    var inset: CGFloat { self == .session ? 11 : 42 }
-    var width: CGFloat { self == .session ? 18 : 15 }
+    var inset: CGFloat {
+      self == .session
+        ? DesignTokens.SidebarGeometry.trunkInList
+        : DesignTokens.SidebarGeometry.subcallTrunkInList
+    }
+    var width: CGFloat {
+      self == .session
+        ? DesignTokens.SidebarGeometry.elbowWidth
+        : DesignTokens.SidebarGeometry.subcallElbowWidth
+    }
+    var curveRadius: CGFloat {
+      self == .session ? DesignTokens.SidebarGeometry.elbowRadius : 5
+    }
   }
   let kind: Kind
   let last: Bool
   enum State {
-    case idle, waiting, running
+    case idle, waiting, running, completed, error
 
     init(_ status: WorkspaceSessionStatus) {
-      self = status.needsInput ? .waiting : status.running ? .running : .idle
-    }
-
-    static func trunk(_ rows: [WorkspaceSidebarContent.Row]) -> Self {
-      if rows.contains(where: { $0.status.running }) { return .running }
-      return rows.contains(where: { $0.status.needsInput }) ? .waiting : .idle
+      if status.needsInput {
+        self = .waiting
+      } else if status.running {
+        self = .running
+      } else if status.unreadResult {
+        self = .completed
+      } else if status.failed {
+        self = .error
+      } else {
+        self = .idle
+      }
     }
 
     var tint: Color? {
       switch self {
       case .idle: nil
-      case .waiting: SidebarAppearance.amber
-      case .running: SidebarAppearance.highlight
+      case .waiting: DesignTokens.Semantic.waiting.color
+      case .running: DesignTokens.Semantic.running.color
+      case .completed: DesignTokens.Semantic.success.color
+      case .error: DesignTokens.Semantic.error.color
       }
     }
   }
@@ -38,23 +56,13 @@ struct SidebarTrack: View {
 
   var body: some View {
     ZStack(alignment: .topLeading) {
-      SidebarBranch(last: last, elbow: elbow)
+      SidebarBranch(last: last, elbow: elbow, curveRadius: kind.curveRadius)
         .stroke(
-          SidebarAppearance.connector.opacity(contrast == .increased ? 1 : 0.58),
-          lineWidth: contrast == .increased ? 1.5 : 1)
+          DesignTokens.Stroke.tree.color,
+          lineWidth: contrast == .increased ? 1.4 : 1)
       if let tint = state.tint {
-        SidebarBranch(last: true, elbow: elbow)
-          .stroke(tint.opacity(0.9), lineWidth: 1.5)
-          .shadow(color: tint.opacity(state == .running ? 0.38 : 0), radius: 3)
-        if state == .running {
-          GeometryReader { proxy in
-            Circle()
-              .fill(tint)
-              .frame(width: 4, height: 4)
-              .shadow(color: tint.opacity(0.7), radius: 3)
-              .position(x: kind.width - 1, y: elbow ?? proxy.size.height / 2)
-          }
-        }
+        SidebarBranch(last: true, elbow: elbow, curveRadius: kind.curveRadius)
+          .stroke(tint.opacity(contrast == .increased ? 0.95 : 0.72), lineWidth: 1.1)
       }
     }
     .frame(width: kind.width)
@@ -65,87 +73,110 @@ struct SidebarTrack: View {
 }
 
 private struct FlowTargets: PreferenceKey {
-  typealias Target = Anchor<CGRect>
+  struct Target {
+    let middle: Anchor<CGPoint>
+    let session: UUID?
+    var rail: Anchor<CGPoint>?
+    var project: Int64?
+  }
   static let defaultValue: [Target] = []
   static func reduce(value: inout [Target], nextValue: () -> [Target]) {
     value.append(contentsOf: nextValue())
   }
-}
 
-private struct FlowDestination: ViewModifier {
-  let running: Bool
-  @State private var visible = false
-
-  func body(content: Content) -> some View {
-    content
-      .onGeometryChange(for: Bool.self) { proxy in
-        guard let bounds = proxy.bounds(of: .scrollView) else { return false }
-        return proxy.frame(in: .local).intersects(bounds)
-      } action: {
-        visible = $0
-      }
-      .anchorPreference(key: FlowTargets.self, value: .bounds) {
-        visible && running ? [$0] : []
-      }
+  struct Placement {
+    let frame: CGRect
+    let curveRadius: CGFloat
   }
-}
 
-private struct FlowRail: ViewModifier {
-  let kind: SidebarTrack.Kind
-  let visible: Bool
-  let origin: CGPoint
-
-  func body(content: Content) -> some View {
-    content.overlayPreferenceValue(FlowTargets.self) { targets in
-      if visible && !targets.isEmpty {
-        GeometryReader { proxy in
-          FlowOverlay(positions: targets.map { proxy[$0].midY - origin.y })
-            .frame(width: kind.width + 5, height: max(0, proxy.size.height - origin.y))
-            .offset(x: origin.x + kind.inset - 4, y: origin.y)
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-      }
+  // Preference order is tree order. Only the visible part of the winning
+  // connector animates, even when its parent has scrolled out of view.
+  static func placement(
+    _ targets: [Target], in viewport: GeometryProxy, selected: UUID?, project: Int64?
+  ) -> Placement? {
+    var first: Placement?
+    var current: Placement?
+    for target in targets {
+      guard let rail = target.rail else { continue }
+      let end = viewport[target.middle].y
+      let origin = viewport[rail]
+      let top = max(0, origin.y)
+      guard end >= top + 7, end <= viewport.size.height else { continue }
+      let kind: SidebarTrack.Kind = target.session == nil ? .subcall : .session
+      let placement = Placement(
+        frame: CGRect(
+          x: origin.x + kind.inset - 4, y: top, width: kind.width + 5, height: end - top + 4),
+        curveRadius: kind.curveRadius)
+      if let selected, target.session == selected { return placement }
+      if let project, target.project == project, current == nil { current = placement }
+      if first == nil { first = placement }
     }
-    // Child calls use their own indented rail.
-    .transformPreference(FlowTargets.self) { $0.removeAll() }
+    return current ?? first
   }
 }
 
 extension View {
-  func flowDestination(running: Bool) -> some View {
-    modifier(FlowDestination(running: running))
+  func flowDestination(running: Bool, session: UUID? = nil) -> some View {
+    anchorPreference(key: FlowTargets.self, value: .leading) {
+      running ? [.init(middle: $0, session: session)] : []
+    }
   }
 
-  func flowRail(
-    _ kind: SidebarTrack.Kind, visible: Bool, origin: CGPoint = .zero
-  ) -> some View {
-    modifier(FlowRail(kind: kind, visible: visible, origin: origin))
+  // A nested list owns its own origin, but inherits the project from the card.
+  func flowRail(project: Int64? = nil) -> some View {
+    transformAnchorPreference(key: FlowTargets.self, value: .topLeading) { targets, origin in
+      for index in targets.indices {
+        if targets[index].rail == nil { targets[index].rail = origin }
+        if let project { targets[index].project = project }
+      }
+    }
+  }
+
+  func sidebarFlow(enabled: Bool, selected: UUID?, project: Int64?) -> some View {
+    overlayPreferenceValue(FlowTargets.self) { targets in
+      if enabled && !targets.isEmpty {
+        GeometryReader { viewport in
+          if let placement = FlowTargets.placement(
+            targets, in: viewport, selected: selected, project: project)
+          {
+            FlowOverlay(end: placement.frame.height - 4, curveRadius: placement.curveRadius)
+              .frame(width: placement.frame.width, height: placement.frame.height)
+              .offset(x: placement.frame.minX, y: placement.frame.minY)
+          }
+        }
+        .clipped()
+        .transaction { $0.animation = nil }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+      }
+    }
   }
 }
 
 private struct FlowOverlay: NSViewRepresentable {
-  let positions: [CGFloat]
+  let end: CGFloat
+  let curveRadius: CGFloat
 
   func makeNSView(context: Context) -> SidebarFlowView { SidebarFlowView() }
 
   func updateNSView(_ view: SidebarFlowView, context: Context) {
-    view.update(running: positions)
+    view.update(running: end, curveRadius: curveRadius)
   }
 
   static func dismantleNSView(_ view: SidebarFlowView, coordinator: ()) {
-    view.update(running: [])
+    view.update(running: nil)
   }
 }
 
-/// Core Animation advances the light without a display link or a SwiftUI clock.
+/// Core Animation advances the optical filament without a display link or SwiftUI clock.
 @MainActor
 final class SidebarFlowView: NSView {
-  static let period: CFTimeInterval = 1.8
-  static let hintDuration: CFTimeInterval = 1.05
-  static let ambientRate = CAFrameRateRange(minimum: 12, maximum: 30, preferred: 24)
+  static let period: CFTimeInterval = MotionTokens.filamentPeriod
+  static let hintDuration: CFTimeInterval = MotionTokens.guideDuration
+  static let ambientRate = MotionTokens.ambientFrameRate
   private(set) var destination: CGPoint?
-  private var running: [CGFloat] = []
+  private var running: CGFloat?
+  private var curveRadius: CGFloat = DesignTokens.SidebarGeometry.elbowRadius
   private let pulse = CALayer()
   private var lastWidth: CGFloat = 0
 
@@ -166,9 +197,10 @@ final class SidebarFlowView: NSView {
     if destination == nil && lastWidth != bounds.width { redraw() }
   }
 
-  func update(running: [CGFloat]) {
-    guard running != self.running else { return }
+  func update(running: CGFloat?, curveRadius: CGFloat = DesignTokens.SidebarGeometry.elbowRadius) {
+    guard running != self.running || curveRadius != self.curveRadius else { return }
     self.running = running
+    self.curveRadius = curveRadius
     redraw()
   }
 
@@ -187,26 +219,28 @@ final class SidebarFlowView: NSView {
     CATransaction.setDisableActions(true)
     destination = path.currentPoint
     pulse.frame = bounds
+    pulse.removeAllAnimations()
+    let isDark = Theme.isDark(effectiveAppearance)
     let ink = CAShapeLayer()
     ink.path = path
     ink.strokeColor = color.cgColor
     ink.fillColor = nil
     ink.lineCap = .round
-    ink.lineWidth = 2.5
+    ink.lineWidth = 1.6
     let extent = max(1, path.boundingBox.height)
-    ink.strokeStart = max(0, 1 - 24 / extent)
+    ink.strokeStart = max(0, 1 - 28 / extent)
     let head = CAShapeLayer()
-    head.bounds = CGRect(x: 0, y: 0, width: 6, height: 6)
+    head.bounds = CGRect(x: 0, y: 0, width: 4.5, height: 4.5)
     head.path = CGPath(ellipseIn: head.bounds, transform: nil)
     head.position = path.currentPoint
     head.fillColor = color.cgColor
     head.strokeColor = NSColor.textBackgroundColor.cgColor
-    head.lineWidth = 0.8
+    head.lineWidth = 0.75
     for part in [ink, head] {
       part.contentsScale = window?.backingScaleFactor ?? 2
       part.shadowOffset = .zero
-      part.shadowOpacity = 0.8
-      part.shadowRadius = 3
+      part.shadowOpacity = isDark ? 0.35 : 0
+      part.shadowRadius = 1.5
       part.shadowColor = color.cgColor
       pulse.addSublayer(part)
     }
@@ -225,7 +259,7 @@ final class SidebarFlowView: NSView {
     {
       animation.duration = Self.hintDuration * 0.69
       animation.preferredFrameRateRange = Self.ambientRate
-      animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+      animation.timingFunction = MotionTokens.guideCurve
       layer.add(animation, forKey: animation.keyPath)
     }
     let fade = CAKeyframeAnimation(keyPath: "opacity")
@@ -243,41 +277,57 @@ final class SidebarFlowView: NSView {
     defer { CATransaction.commit() }
     CATransaction.setDisableActions(true)
     pulse.sublayers = nil
-    guard let bottom = running.max(), bottom >= 7, bounds.width > 5 else { return }
+    pulse.removeAllAnimations()
+    pulse.opacity = 1
+    guard let bottom = running, bounds.width > 5 else { return }
     let track = CGRect(x: 4, y: 0, width: bounds.width - 5, height: bottom + 4)
-    let path = CGMutablePath()
-    for y in running {
-      path.addPath(SidebarBranch(last: true, elbow: y).path(in: track).cgPath)
-    }
+    let path = SidebarBranch(last: true, elbow: bottom, curveRadius: curveRadius)
+      .path(in: track).cgPath
     pulse.frame = CGRect(x: 0, y: 0, width: bounds.width, height: track.height)
-    let pitch: CGFloat = 88
-    let now = CACurrentMediaTime()
-    let start = now - now.truncatingRemainder(dividingBy: Self.period)
+    let pitch = 2 * (track.height + track.width)
+    let start = CACurrentMediaTime()
+    let isDark = Theme.isDark(effectiveAppearance)
 
-    // Align the tips of the soft trail and its bright leading edge.
-    for (length, width, alpha) in [(18.0, 3.0, 0.24), (9.0, 2.0, 0.72), (1.0, 3.0, 1.0)] {
+    // Four-layer tapered optical filament aligned strictly to the 1pt tree rail.
+    let layers: [(length: Double, width: CGFloat, alpha: CGFloat, tip: Bool)] = [
+      (20.0, 2.0, isDark ? 0.08 : 0.06, false),
+      (11.0, 1.5, isDark ? 0.24 : 0.20, false),
+      (5.0, 1.25, isDark ? 0.52 : 0.44, false),
+      (1.2, 1.5, isDark ? 0.86 : 0.76, true),
+    ]
+    for spec in layers {
       let ink = CAShapeLayer()
       ink.frame = pulse.bounds
       ink.contentsScale = window?.backingScaleFactor ?? 2
       ink.path = path
       ink.fillColor = nil
       ink.strokeColor =
-        (length == 1 ? Theme.tip : Theme.trail).native
-        .withAlphaComponent(alpha).cgColor
-      ink.lineWidth = width
+        (spec.tip ? Theme.tip : Theme.trail).native
+        .withAlphaComponent(spec.alpha).cgColor
+      ink.lineWidth = spec.width
       ink.lineCap = .round
-      ink.lineDashPattern = [NSNumber(value: length), NSNumber(value: pitch - length)]
-      ink.lineDashPhase = length + 3
+      ink.lineDashPattern = [NSNumber(value: spec.length), NSNumber(value: pitch - spec.length)]
+      ink.lineDashPhase = spec.length + 3
       pulse.addSublayer(ink)
       let travel = CABasicAnimation(keyPath: "lineDashPhase")
-      travel.fromValue = length + 3
-      travel.toValue = length + 3 - pitch
+      travel.fromValue = spec.length + 3
+      travel.toValue = spec.length + 3 - pitch
       travel.duration = Self.period
       travel.preferredFrameRateRange = Self.ambientRate
       travel.repeatCount = .infinity
       travel.beginTime = ink.convertTime(start, from: nil)
-      travel.timingFunction = CAMediaTimingFunction(name: .linear)
+      travel.timingFunction = MotionTokens.filamentCurve
       ink.add(travel, forKey: "flow")
     }
+
+    // Soft envelope avoids abrupt clipping at the elbow and rests cleanly on the quiet half-cycle.
+    let envelope = CAKeyframeAnimation(keyPath: "opacity")
+    envelope.values = [0.0, 1.0, 1.0, 0.0, 0.0]
+    envelope.keyTimes = [0.0, 0.06, 0.42, 0.52, 1.0]
+    envelope.duration = Self.period
+    envelope.repeatCount = .infinity
+    envelope.beginTime = pulse.convertTime(start, from: nil)
+    envelope.preferredFrameRateRange = Self.ambientRate
+    pulse.add(envelope, forKey: "envelope")
   }
 }

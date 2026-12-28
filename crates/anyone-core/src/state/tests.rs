@@ -34,6 +34,22 @@ use std::{
 
 const WAIT: Duration = Duration::from_secs(8);
 
+// Tests driving a State directly have no mailbox loop. Process the same
+// launch messages a workspace receives, in order, on the test thread.
+fn finish_test_launch(state: &mut State) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match state.mailbox.receive(Some(deadline)).unwrap() {
+            Some(Message::Launch(request, uuid)) => state.launch(request, uuid).unwrap(),
+            Some(Message::SpawnResult(request, result)) => {
+                state.spawn_result(request, result);
+                return;
+            }
+            _ => panic!("expected launch or its reply"),
+        }
+    }
+}
+
 fn script(path: &Path, body: &str) {
     fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -46,7 +62,30 @@ struct Fixture {
     project: PathBuf,
 }
 
+struct BundledApp(std::process::Child);
+
+impl Drop for BundledApp {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 impl Fixture {
+    fn open_window(&self) -> BundledApp {
+        let app = std::env::var_os("ANYONE_BENCH_APP").expect("absolute bundled executable path");
+        assert!(Path::new(&app).is_absolute());
+        BundledApp(
+            Process::new(app)
+                .env_clear()
+                .envs(self.vars(None))
+                .env("ANYONE_HOME", &self.home)
+                .env("CFFIXED_USER_HOME", &self.home)
+                .spawn()
+                .unwrap(),
+        )
+    }
+
     fn new(home: &Path) -> Self {
         fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
         let bin = home.join("bin");
@@ -199,7 +238,9 @@ impl Client {
                     Event::Warning(error) => Seen::Warning(error),
                     Event::StoreRebuilt => Seen::Rebuilt,
                     Event::DaemonDisconnected => Seen::DaemonDisconnected,
-                    Event::Notification(uuid, note, _) => Seen::Notification(uuid, note.clone()),
+                    Event::Notification { uuid, note, .. } => {
+                        Seen::Notification(uuid, note.clone())
+                    }
                     Event::Io {
                         id,
                         event: IoEvent::Summary(s),
@@ -739,10 +780,18 @@ fn a_released_uuid_archives_once_with_or_without_a_queued_exit() {
         assert_eq!(exit, exit_queued.then_some(17));
         assert!(dispatch.is_some());
         let reopen = client.workspace.reopen_session(Some(uuid)).unwrap();
-        assert_eq!(client.result(reopen).unwrap(), Outcome::Session(uuid));
-        let (reopened, ..) = client
-            .snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
-        assert_eq!(reopened.history_revision, 2);
+        if exit_queued {
+            assert_eq!(client.result(reopen).unwrap(), Outcome::Session(uuid));
+            let (reopened, ..) = client
+                .snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
+            assert_eq!(reopened.history_revision, 2);
+        } else {
+            assert!(matches!(
+                client.result(reopen),
+                Err(Error::OldProcessRunning)
+            ));
+            assert!(row(&f.home, uuid).archived.is_some());
+        }
         let saved = row(&f.home, uuid);
         assert_eq!(saved.pid, (!exit_queued).then_some(std::process::id()));
         assert_eq!(saved.started.is_some(), !exit_queued);
@@ -754,16 +803,11 @@ fn a_released_uuid_archives_once_with_or_without_a_queued_exit() {
             )
             .unwrap();
         assert_eq!(dispatch.is_some(), !exit_queued);
-        let focus = client.workspace.focus(uuid).unwrap();
         if exit_queued {
+            let focus = client.workspace.focus(uuid).unwrap();
             assert!(matches!(
                 client.result(focus),
                 Err(Error::Runtime(RuntimeError::System))
-            ));
-        } else {
-            assert!(matches!(
-                client.result(focus),
-                Err(Error::OldProcessRunning)
             ));
         }
         drop(client);

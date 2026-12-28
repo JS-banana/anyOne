@@ -21,6 +21,40 @@ fn app_active(client: &mut Client, active: bool) {
     assert_eq!(client.result(command).unwrap(), Outcome::Done);
 }
 
+fn receipt(s: &SessionSnapshot) -> Reading {
+    Reading {
+        uuid: s.uuid,
+        core_id: s.core_id,
+        run_us: s.run_us,
+        version: s.read_version,
+    }
+}
+
+fn present(client: &mut Client, target: Reading) -> Result<Outcome, Error> {
+    let request = client
+        .workspace
+        .set_reader_at(Some(target), Instant::now())
+        .unwrap();
+    client.result(request)
+}
+
+fn show_test_frame(state: &mut State, uuid: Uuid, at: Instant) {
+    // These event-clock tests drive the state thread directly.
+    state.system.set_visible(true, at);
+    state.set_reading_window(true, at);
+    let index = state.index(uuid).unwrap();
+    let s = &mut state.sessions[index];
+    s.core_id = Some(1);
+    s.visible = true;
+    let target = Reading {
+        uuid,
+        core_id: s.core_id,
+        run_us: s.run_us(),
+        version: s.read_version,
+    };
+    state.set_reader(Some(target), at).unwrap();
+}
+
 fn status_after(
     client: &mut Client,
     uuid: Uuid,
@@ -264,10 +298,55 @@ fn codex_reports_drive_lifecycle_unread_notifications_and_sleep() {
     assert!(s.last_error.is_none());
 
     select(&mut client, uuid);
+    assert!(
+        stored_unread(),
+        "selection alone does not render the terminal"
+    );
     app_active(&mut client, true);
+    assert!(stored_unread(), "Settings can be the key window");
+    let show = client.workspace.set_visible(uuid, true).unwrap();
+    client.result(show).unwrap();
+    let (snapshot, ..) = client.snapshot(|snap| {
+        snap.app_active
+            && snap.focused == Some(uuid)
+            && session(snap, uuid).is_some_and(|s| s.visible && s.read_version != 0)
+    });
+    let old = receipt(session(&snapshot, uuid).unwrap());
+    assert!(
+        present(&mut client, old).is_err(),
+        "an occluded window has no reader"
+    );
+    let show = client.workspace.set_window_visible(true).unwrap();
+    client.result(show).unwrap();
+    assert_eq!(present(&mut client, old).unwrap(), Outcome::Done);
+    assert!(!stored_unread());
     send(&client, b"idle\n");
     let (_, s) = status_after(&mut client, uuid, s.last_active_at, Lifecycle::Ready);
-    assert!(!s.unread);
+    assert!(s.unread);
+    assert!(present(&mut client, old).is_err());
+    assert!(
+        present(
+            &mut client,
+            Reading {
+                run_us: 0,
+                ..receipt(&s)
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        present(
+            &mut client,
+            Reading {
+                core_id: None,
+                ..receipt(&s)
+            }
+        )
+        .is_err()
+    );
+    assert!(stored_unread());
+    assert_eq!(present(&mut client, receipt(&s)).unwrap(), Outcome::Done);
+    assert!(!stored_unread());
     assert_no_notices(&mut client);
     app_active(&mut client, false);
     send(&client, b"round\n");
@@ -276,6 +355,8 @@ fn codex_reports_drive_lifecycle_unread_notifications_and_sleep() {
     notice(&mut client, uuid, "codex · 已完成");
     let last_active_at = s.last_active_at;
     app_active(&mut client, true);
+    assert!(stored_unread());
+    assert_eq!(present(&mut client, receipt(&s)).unwrap(), Outcome::Done);
     let (snapshot, ..) = client.snapshot(|s| {
         s.app_active
             && s.focused == Some(uuid)
@@ -327,8 +408,11 @@ fn agy_first_auth_report_is_exempt_until_the_first_idle() {
         Arc::default(),
         f.home.clone(),
         Arc::new(move |event| {
-            if let Event::Notification(id, note, _) = event {
-                notify.send((id, note.body.clone())).unwrap();
+            if let Event::Notification {
+                uuid, run_us, note, ..
+            } = event
+            {
+                notify.send((uuid, run_us, note.body.clone())).unwrap();
             }
         }),
     );
@@ -346,7 +430,7 @@ fn agy_first_auth_report_is_exempt_until_the_first_idle() {
         ),
     );
     let before_launch = Instant::now();
-    state.launch(uuid).unwrap();
+    finish_test_launch(&mut state);
     let launch_window = before_launch..=Instant::now();
     let index = state.index(uuid).unwrap();
     let id = state.sessions[index].core_id.unwrap();
@@ -376,7 +460,14 @@ fn agy_first_auth_report_is_exempt_until_the_first_idle() {
     state.runtime.write(id, b"\n").unwrap();
     apply(&mut state, 500);
     assert_eq!(row(&f.home, uuid).state, "WaitingAuth");
-    assert_eq!(notices.try_recv().unwrap(), (uuid, "agy · 等你登录".into()));
+    assert_eq!(
+        notices.try_recv().unwrap(),
+        (
+            uuid,
+            state.sessions[index].run_us(),
+            "agy · 等你登录".into()
+        )
+    );
     assert!(notices.try_recv().is_err());
 }
 
@@ -479,8 +570,17 @@ fn delayed_focus_commands_use_the_event_clock_between_frames() {
         Arc::default(),
         f.home.clone(),
         Arc::new(move |event| {
-            if let Event::Notification(_, note, _) = event {
-                observed.lock().unwrap().push(note.body.clone());
+            if let Event::Notification {
+                uuid,
+                run_us,
+                note,
+                subcall: None,
+            } = event
+            {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((uuid, run_us, note.body.clone()));
             }
         }),
     );
@@ -490,6 +590,7 @@ fn delayed_focus_commands_use_the_event_clock_between_frames() {
     // the combined summary. B became focused between the two report pairs.
     state.command(1, Action::SetAppActive(true, at(0)));
     state.command(2, Action::Focus(uuid, at(1)));
+    show_test_frame(&mut state, uuid, at(2));
     state.command(3, Action::Focus(other, at(20)));
     let report = |state, kind, ms| io::StatusChange {
         status: ProgramStatus {
@@ -516,8 +617,27 @@ fn delayed_focus_commands_use_the_event_clock_between_frames() {
             },
         )
         .unwrap();
-    assert_eq!(&*notifications.lock().unwrap(), &["claude · 等你确认权限"]);
-    assert!(state.sessions[state.index(uuid).unwrap()].row.unread);
+    let index = state.index(uuid).unwrap();
+    assert!(state.sessions[index].row.unread);
+    let first = state.sessions[index].run_us();
+    // The same conversation can be dispatched again before the UI handles either event.
+    state.sessions[index].row.dispatched_at = Some(first + 1);
+    state
+        .apply_statuses(
+            index,
+            &Summary {
+                status_changes: vec![report(1, 0, 35), report(3, 1, 40)],
+                ..Summary::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        &*notifications.lock().unwrap(),
+        &[
+            (uuid, first, "claude · 等你确认权限".into()),
+            (uuid, first + 1, "claude · 等你确认权限".into()),
+        ]
+    );
 }
 
 #[test]
@@ -632,6 +752,54 @@ fn keys_text_and_paste_each_mark_user_input() {
 }
 
 #[test]
+fn hot_attach_reports_only_actual_ring_loss_and_keeps_the_original_pty() {
+    for lost in [0, 1] {
+        let daemon = Embedded::new();
+        let f = Fixture::new(daemon.home.path());
+        let tail = b"\x1b]777;notify;history;ignored\x07attached";
+        fs::write(f.home.join("tail"), tail).unwrap();
+        let total = anyoned::ring::CAPACITY + lost;
+        script(
+            &f.bin.join("codex"),
+            &format!(
+                r#"
+                /bin/stty raw -echo
+                while [ ! -e "$HOME/go" ]; do /bin/sleep .01; done
+                /bin/dd if=/dev/zero bs={} count=1 2>/dev/null
+                /bin/cat "$HOME/tail"
+                exec /bin/cat > "$HOME/input"
+            "#,
+                total - tail.len()
+            ),
+        );
+        f.warm();
+        let mut client = f.open();
+        let project = client.project(&f.project);
+        let uuid = client.launch(&f.project, project, 2);
+        let (fresh, ..) =
+            client.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_some()));
+        assert_eq!(session(&fresh, uuid).unwrap().replay_truncated, None);
+        let pid = row(&f.home, uuid).pid.unwrap();
+        drop(client);
+        fs::write(f.home.join("go"), []).unwrap();
+        eventually(|| remote_list(&f.home)[0].tail == total as u64);
+        assert_eq!(remote_list(&f.home)[0].head, lost as u64);
+
+        let mut client = f.open();
+        let (reopened, ..) =
+            client.snapshot(|s| session(s, uuid).is_some_and(|s| s.replay_truncated.is_some()));
+        let attached = session(&reopened, uuid).unwrap();
+        assert_eq!(attached.pid, Some(pid));
+        assert_eq!(attached.replay_truncated, Some(lost != 0));
+        assert!(!attached.unread);
+        let id = select(&mut client, uuid);
+        client.workspace.runtime().write(id, b"after").unwrap();
+        eventually(|| fs::read(f.home.join("input")).is_ok_and(|v| v == b"after"));
+        assert_no_notices(&mut client);
+    }
+}
+
+#[test]
 fn reopening_observes_unselected_completion_and_releases_prevent_sleep() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
@@ -738,6 +906,10 @@ fn shell_is_ready_and_process_exit_errors_retain_the_cause() {
             (code, signal)
         );
         assert_eq!(error.last_error.as_deref(), Some(reason.as_str()));
+        assert!(
+            error.unread,
+            "a new exit error needs attention until viewed"
+        );
     }
 }
 
@@ -786,8 +958,14 @@ fn activity_watermark_preserves_delayed_auth_and_checks_each_terminal_notificati
         Arc::default(),
         f.home.clone(),
         Arc::new(move |event| {
-            if let Event::Notification(_, note, _) = event {
-                captured.lock().unwrap().push(note.body.clone());
+            if let Event::Notification {
+                run_us,
+                note,
+                subcall: None,
+                ..
+            } = event
+            {
+                captured.lock().unwrap().push((run_us, note.body.clone()));
             }
         }),
     );
@@ -795,9 +973,23 @@ fn activity_watermark_preserves_delayed_auth_and_checks_each_terminal_notificati
     let at = |ms| base + Duration::from_millis(ms);
     state.command(1, Action::Focus(uuid, at(0)));
     state.command(2, Action::SetAppActive(true, at(1)));
+    show_test_frame(&mut state, uuid, at(2));
     state.command(3, Action::SetAppActive(false, at(10)));
     state.command(4, Action::SetAppActive(true, at(20)));
-    state.command(5, Action::SetAppActive(false, at(30)));
+    show_test_frame(&mut state, uuid, at(20));
+    // Rejecting a stale frame doesn't revoke the last real reader. A
+    // subsequent loss of focus still needs to send an explicit revocation.
+    let stale = state.reader.unwrap();
+    state.sessions[0].read_version += 1;
+    assert!(state.set_reader(Some(stale), at(24)).is_err());
+    assert_eq!(state.reader, Some(stale));
+    // During List the sampling preference at t=32 jumps ahead of the
+    // earlier loss of key focus at t=30 and the t=31 terminal notification.
+    state.command(5, Action::SetWindowVisible(false, at(32)));
+    assert!(!state.system.window_visible);
+    assert!(state.reader.is_some());
+    state.command(6, Action::SetReader(None, at(30)));
+    state.set_reading_window(false, at(32));
     state.sessions[0].pending_auth = Some((
         io::StatusChange {
             status: ProgramStatus {
@@ -843,10 +1035,8 @@ fn activity_watermark_preserves_delayed_auth_and_checks_each_terminal_notificati
             },
         )
         .unwrap();
-    assert_eq!(
-        &*notices.lock().unwrap(),
-        &["claude · 有新通知", "claude · 有新通知"]
-    );
+    let expected = (state.sessions[0].run_us(), "claude · 有新通知".into());
+    assert_eq!(&*notices.lock().unwrap(), &[expected.clone(), expected]);
     state.sessions[0].pending_auth = None;
     state.trim_foreground(at(35));
     assert_eq!(state.foreground, [(at(30), None)]);

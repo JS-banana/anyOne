@@ -64,7 +64,9 @@ private struct PaletteSample: View {
 
   var body: some View {
     let colors = palette.colors
-    let tile = RoundedRectangle(cornerRadius: 8, style: .continuous)
+    let tile = RoundedRectangle(cornerRadius: DesignTokens.Radius.row, style: .continuous)
+    let outer = RoundedRectangle(
+      cornerRadius: DesignTokens.Radius.settingsCard, style: .continuous)
     VStack(alignment: .leading, spacing: 6) {
       Capsule().fill(Color(nsColor: Theme.solid(colors.foreground)))
         .frame(width: 28, height: 3)
@@ -78,18 +80,25 @@ private struct PaletteSample: View {
     }
     .frame(width: 66, height: 37)
     .background(Color(nsColor: Theme.solid(colors.background)), in: tile)
-    .overlay(tile.strokeBorder(.primary.opacity(0.13)))
-    .padding(5)
+    .overlay(tile.strokeBorder(DesignTokens.Stroke.hairline.color, lineWidth: 0.5))
+    .padding(4)
     .background(
-      Theme.settingsSelection.color.opacity(selected ? 1 : 0),
-      in: RoundedRectangle(cornerRadius: 11)
+      DesignTokens.Fill.rowSelected.color.opacity(selected ? 1 : 0),
+      in: outer
+    )
+    .overlay(
+      outer.strokeBorder(
+        selected ? DesignTokens.Stroke.selectedRim.color : .clear, lineWidth: 0.5)
     )
     .overlay(alignment: .topTrailing) {
       if selected {
         Image(systemName: "checkmark.circle.fill")
           .symbolRenderingMode(.palette)
-          .foregroundStyle(.white, Color.accentColor)
-          .font(.system(size: 14, weight: .semibold))
+          .foregroundStyle(
+            DesignTokens.Text.onAccent.color, DesignTokens.Semantic.accent.color
+          )
+          .font(.system(size: 13.5, weight: .semibold))
+          .padding(1)
       }
     }
     .contentShape(Rectangle())

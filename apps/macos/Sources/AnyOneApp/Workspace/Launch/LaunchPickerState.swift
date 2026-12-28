@@ -4,16 +4,18 @@ import Observation
 @MainActor @Observable
 final class LaunchPickerState {
   typealias Profile = WorkspaceSnapshot.Profile
+  static let visibleRows = 6
 
   struct Choice {
     let profile: Profile
     let model: String
     let effort: String
+    var directoryRequest: UInt64 = 0
 
     func command(project: Int64, cwd: String?) -> WorkspaceRuntime.Command {
       .createPickedSession(
         projectID: project, cwd: cwd, profileID: profile.id, revision: profile.revision,
-        model: model, effort: effort)
+        model: model, effort: effort, directoryRequest: directoryRequest)
     }
   }
 
@@ -28,41 +30,71 @@ final class LaunchPickerState {
   }
 
   let profiles: [Profile]
-  let directory: String
+  let directory: String?
+  var checkingDirectory = false
+  var verified: WorkspaceLaunchDirectory?
+  var directoryError: String?
   let fromSubcall: Bool
+  var tools: WelcomeState
   private(set) var selected: Profile?
   var model = "" {
     didSet {
       if model != oldValue, family(for: model) != nil { effort = "" }
     }
   }
+  // A filter is never a launch argument. Selecting the explicit custom
+  // result commits the typed ID, just like picking a suggested model.
+  var modelQuery: String? {
+    didSet {
+      guard modelQuery != oldValue else { return }
+      if let text = modelQuery, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        modelIndex = modelResults.firstIndex { $0.matches(model) } ?? 0
+      } else {
+        modelIndex = 0
+      }
+    }
+  }
+  private(set) var modelIndex = 0
   private(set) var effort = ""
   var isCurrent = true
   var presented = false
-  private var submitted = false
+  private var finished = false
   var canUse: (Profile) -> Bool = { _ in true }
   var onLaunch: (Choice) -> Void = { _ in }
   var onEdit: () -> Void = {}
   var onCancel: () -> Void = {}
 
   init(
-    profiles: [Profile], preferred: String?, fallback: Int64?, directory: String,
-    fromSubcall: Bool
+    profiles: [Profile], preferred: String?, fallback: Int64?, directory: String?,
+    fromSubcall: Bool, tools: WelcomeState = WelcomeState()
   ) {
-    self.profiles = Profile.ordered(profiles)
+    let ordered = Profile.ordered(profiles)
+    // A long list of custom presets for one agent must not push the other
+    // tools or the ordinary shell off the first screen. Preserve the order
+    // within each group and use the same order for arrow-key navigation.
+    self.profiles =
+      ordered.count > Self.visibleRows
+      ? ordered.filter(\.isDefault) + ordered.filter { !$0.isDefault } : ordered
     self.directory = directory
     self.fromSubcall = fromSubcall
+    self.tools = tools
     if let profile = WorkspacePresentation.defaultProfile(
-      for: preferred, profiles: self.profiles, fallback: fallback)
-      ?? self.profiles.first
+      for: preferred, profiles: ordered, fallback: fallback)
+      ?? ordered.first
     {
       select(profile.id)
     }
   }
 
+  var launchNote: String {
+    if fromSubcall { return "仅沿用目录，不带入任务" }
+    return selected?.agentKind == "shell" ? "使用登录 Shell" : "仅本次生效，不改预设"
+  }
+
   func select(_ id: Int64) {
     guard selected?.id != id, let profile = profiles.first(where: { $0.id == id }) else { return }
     selected = profile
+    modelQuery = nil
     model = profile.model ?? ""
     effort = profile.effort ?? ""
   }
@@ -102,6 +134,37 @@ final class LaunchPickerState {
     effort.isEmpty ? (family(for: model)?.level(for: model) ?? "") : effort
   }
 
+  var modelResults: [Model] {
+    guard let query = modelQuery?.trimmingCharacters(in: .whitespacesAndNewlines) else { return [] }
+    if query.isEmpty {
+      var all = models
+      if !all.contains(where: { $0.matches(model) }) {
+        all.insert(Model(id: model, name: model, family: nil), at: 1)
+      }
+      return all
+    }
+    // A complete agy variant is already a choice of both model and effort.
+    if family(for: query) != nil { return [Model(id: query, name: query, family: nil)] }
+    var results = models.filter {
+      $0.id.localizedCaseInsensitiveContains(query)
+        || $0.name.localizedCaseInsensitiveContains(query)
+    }
+    if !results.contains(where: { $0.id == query }) {
+      results.append(Model(id: query, name: "使用 ID「\(query)」", family: nil))
+    }
+    return results
+  }
+
+  func moveModel(_ offset: Int) {
+    modelIndex = max(0, min(modelIndex + offset, modelResults.count - 1))
+  }
+
+  func confirmModel() {
+    let results = modelResults
+    guard results.indices.contains(modelIndex) else { return }
+    choose(results[modelIndex])
+  }
+
   var levels: [String] {
     var values = family(for: model)?.levels ?? [""] + suggestions.efforts
     if !values.contains(selectedEffort) { values.append(selectedEffort) }
@@ -109,6 +172,7 @@ final class LaunchPickerState {
   }
 
   func choose(_ row: Model) {
+    modelQuery = nil
     guard !row.matches(model) else { return }
     let previous = selectedEffort
     if let family = row.family {
@@ -132,6 +196,9 @@ final class LaunchPickerState {
   var problem: String? {
     guard let selected else { return "请先创建启动预设" }
     guard isCurrent else { return "预设或目录已变更，请重新打开" }
+    if let reason = tools.unavailableReason(for: selected.agentKind) { return reason }
+    if checkingDirectory { return "正在核对工作目录…" }
+    if let directoryError { return directoryError }
     let saved = LaunchProfileForm(selected)
     // Preserve an existing preset verbatim when the user makes no changes.
     if saved.model == model && saved.effort == effort { return nil }
@@ -142,13 +209,17 @@ final class LaunchPickerState {
       ?? result.errors[.extraArgs]
   }
 
+  func dismiss() { finished = true }
+
   func start() {
-    guard !submitted, let selected, problem == nil else { return }
+    guard !finished, modelQuery == nil, let selected, problem == nil else { return }
     guard canUse(selected) else {
       isCurrent = false
       return
     }
-    submitted = true
-    onLaunch(Choice(profile: selected, model: model, effort: effort))
+    finished = true
+    onLaunch(
+      Choice(
+        profile: selected, model: model, effort: effort, directoryRequest: verified?.request ?? 0))
   }
 }

@@ -34,7 +34,7 @@ pub use crate::{
 pub use anyoned::protocol::{Size, Uuid};
 use commands::Action;
 pub use companion::{CompanionEvent, CompanionSettings, CompanionSnapshot};
-pub use history::ArchivedSession;
+pub use history::{ArchivedSession, RecoveryPlan};
 pub(crate) use instance::has_open_app_lock;
 use model::State;
 pub use snapshot::{
@@ -66,6 +66,7 @@ pub enum Error {
     HomeConflict,
     NotFound,
     MissingTerminalProfile,
+    DirectoryUnverified,
     Invalid,
     InvalidProfile(crate::profile::FieldError),
     ProjectInUse,
@@ -101,6 +102,7 @@ impl std::fmt::Display for Error {
             Self::HomeConflict => "HomeConflict",
             Self::NotFound => "NotFound",
             Self::MissingTerminalProfile => "MissingTerminalProfile",
+            Self::DirectoryUnverified => "DirectoryUnverified",
             Self::Invalid => "Invalid",
             Self::ProjectInUse => "ProjectInUse",
             Self::AdoptionUnavailable(_) => "AdoptionUnavailable",
@@ -144,7 +146,12 @@ pub enum Event<'a> {
     Snapshot(&'a WorkspaceSnapshot),
     SubcallLog(SubcallLog<'a>),
     SubcallTimeline(TimelineSnapshot<'a>),
-    Notification(Uuid, &'a Notification, Option<u64>),
+    Notification {
+        uuid: Uuid,
+        run_us: i64,
+        note: &'a Notification,
+        subcall: Option<u64>,
+    },
     Command {
         request: CommandId,
         result: Result<Outcome, Error>,
@@ -152,6 +159,7 @@ pub enum Event<'a> {
     Changes {
         request: CommandId,
         project: i64,
+        revision: u64,
         summary: Option<&'a git::GitSummary>,
     },
     History {
@@ -162,12 +170,38 @@ pub enum Event<'a> {
 
 pub type CommandId = u64;
 
+#[derive(Clone, Copy)]
+pub(crate) struct NotificationTarget {
+    pub uuid: Uuid,
+    pub run_us: i64,
+    pub subcall: Option<u64>,
+}
+
+/// One presentation of an event on a particular attachment or end page.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Reading {
+    pub uuid: Uuid,
+    pub core_id: Option<u64>,
+    pub run_us: i64,
+    pub version: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Outcome {
     Done,
     Project(i64),
+    Directory {
+        worktree: Option<String>,
+        branch: Option<String>,
+    },
     Profile(i64),
     Session(Uuid),
+    Recovery(RecoveryPlan),
+    LaunchReview {
+        agent: crate::agents::AgentKind,
+        risks: u32,
+        recovery: Option<Uuid>,
+    },
 }
 
 type Events = dyn for<'a> Fn(Event<'a>) + Send + Sync;
@@ -177,9 +211,12 @@ enum Message {
     RuntimeFailed,
     Detached(u64),
     Summary(u64, Box<Summary>),
+    ReadingWindow(bool, Instant),
     Command(CommandId, Action),
     Launch(CommandId, Uuid),
+    SpawnResult(CommandId, Result<io::Spawned, io::SpawnError>),
     Hydrated(Option<Box<env::Hydrated>>, u64),
+    Inspected(CommandId, history::Report),
     ProjectResolved(Result<git::ProjectIdentity, Error>),
     ChangesCollected(i64, std::io::Result<Option<git::GitSummary>>),
     Sessions(Result<Vec<anyoned::protocol::Session>, RuntimeError>),
@@ -190,7 +227,12 @@ impl Message {
     fn is_focus(&self) -> bool {
         matches!(
             self,
-            Self::Command(_, Action::Focus(..) | Action::FocusExisting(..))
+            Self::Command(
+                _,
+                Action::Focus(..)
+                    | Action::FocusExisting(..)
+                    | Action::VisitNotification(NotificationTarget { subcall: None, .. }, _)
+            )
         )
     }
 }

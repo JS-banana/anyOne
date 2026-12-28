@@ -230,7 +230,7 @@ fn resumed_turn_is_pinned_before_late_open_and_does_not_cross_turns() {
         ]
     );
     assert_eq!(tick(&mut observer, now + SCAN_INTERVAL).count, 0);
-    assert!(!format!("{:?}", observer.snapshots(now)).contains("CURRENT"));
+    assert!(!format!("{:?}", observer.snapshots(now, &[])).contains("CURRENT"));
     observer.follow(None, now).unwrap();
     assert!(observer.timeline.is_none());
 }
@@ -750,7 +750,7 @@ fn live_nested_parallel_turns() {
             &HashSet::new(),
             &mut transcripts::ReadRound::new(),
         );
-        let rows = observer.snapshots(now);
+        let rows = observer.snapshots(now, &[]);
         if rows.len() == 3 {
             let middle = rows
                 .iter()

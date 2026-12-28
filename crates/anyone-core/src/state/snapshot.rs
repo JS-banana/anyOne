@@ -49,6 +49,9 @@ pub struct ProjectSnapshot {
     pub id: i64,
     pub fields: store::ProjectFields,
     pub git: ProjectGitSnapshot,
+    pub git_cwd: Option<String>,
+    pub git_refreshing: bool,
+    pub git_revision: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -56,7 +59,9 @@ pub enum ProjectGitSnapshot {
     #[default]
     Unknown,
     NotRepository,
+    Failed,
     Ready {
+        worktree: String,
         branch: String,
         changed_files: usize,
         lines_added: u64,
@@ -68,6 +73,7 @@ pub enum ProjectGitSnapshot {
 pub struct ProfileSnapshot {
     pub id: i64,
     pub revision: u64,
+    pub launch_risks: u32,
     pub agent_kind: String,
     pub name: String,
     pub model: Option<String>,
@@ -107,7 +113,10 @@ pub struct SessionSnapshot {
     pub shell_agent: Option<&'static str>,
     pub shell_status: Option<Lifecycle>,
     pub unread: bool,
+    pub run_us: i64,
+    pub read_version: u64,
     pub core_id: Option<u64>,
+    pub replay_truncated: Option<bool>,
     pub pid: Option<u32>,
     pub pid_started_at: Option<i64>,
     pub finished_run: Option<i64>,
@@ -118,6 +127,7 @@ pub struct SessionSnapshot {
     pub last_exit_signal: Option<i32>,
     pub last_error: Option<String>,
     pub recovery_confirmation: bool,
+    pub adopted: bool,
     pub visible: bool,
     pub displaced: bool,
     pub created_at: i64,
@@ -150,6 +160,10 @@ impl Push {
     }
 
     fn account_id(&mut self, kind: &str, account: &str) -> u32 {
+        // Keep sessions without a known CLI data directory unmapped.
+        if account.is_empty() {
+            return 0;
+        }
         let next = u32::try_from(self.quota_accounts.len() + 1).expect("quota account ID overflow");
         *self
             .quota_accounts
@@ -166,6 +180,9 @@ impl State {
             .map(|p| ProfileSnapshot {
                 id: p.id,
                 revision: self.profiles_revision,
+                launch_risks: crate::agents::AgentKind::parse(&p.fields.agent_kind)
+                    .and_then(|kind| crate::agents::launch_risks(kind, &p.fields.launch).ok())
+                    .unwrap_or_default(),
                 agent_kind: p.fields.agent_kind.clone(),
                 name: p.fields.name.clone(),
                 model: p.fields.launch.model.clone(),
@@ -216,7 +233,10 @@ impl State {
                     title_is_manual: row.title_is_manual,
                     lifecycle,
                     unread: row.unread,
+                    run_us: s.run_us(),
+                    read_version: if s.readable() { s.read_version } else { 0 },
                     core_id: s.core_id,
+                    replay_truncated: s.core_id.and(s.replay_truncated),
                     pid: row.pid,
                     pid_started_at: row.pid_started_at,
                     finished_run: s.finished_run(),
@@ -231,6 +251,7 @@ impl State {
                     last_exit_signal: row.last_exit_signal,
                     last_error: row.last_error.clone(),
                     recovery_confirmation: s.needs_recovery_confirmation(),
+                    adopted: row.adopted,
                     visible: s.visible,
                     displaced: s.displaced,
                     created_at: row.created_at,
@@ -239,14 +260,7 @@ impl State {
                     observed_model: if let Some(f) = shell {
                         f.actor.model.clone()
                     } else {
-                        row.tap_model
-                            .as_ref()
-                            .filter(|_| {
-                                row.observed_model.is_none()
-                                    || row.tap_model_at_ms >= row.observed_model_at_ms
-                            })
-                            .or(row.observed_model.as_ref())
-                            .cloned()
+                        transcripts::observed_model(row).map(str::to_owned)
                     },
                     tokens_input: tokens.input,
                     tokens_cache_read: tokens.cache_read,
@@ -307,12 +321,15 @@ impl State {
                     id: project.id,
                     fields: project.fields.clone(),
                     git: self.git_changes.snapshot(project.id),
+                    git_cwd: self.git_changes.directory(project.id).map(str::to_owned),
+                    git_refreshing: self.git_changes.refreshing(project.id),
+                    git_revision: self.git_changes.revision(project.id),
                 })
                 .collect(),
             profiles,
             fallback_profile,
             sessions,
-            subcalls: self.subcalls.snapshots(Instant::now()),
+            subcalls: self.subcalls.snapshots(Instant::now(), &self.sessions),
             running_count,
             daemon_outdated: self.inventory.daemon_outdated(),
             daemon_updating: self.daemon_restart.is_some(),

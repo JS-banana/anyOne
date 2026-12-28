@@ -43,28 +43,42 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
       ("arrow.down.to.line", "回到底部（⌘↓）", #selector(bottom)),
       ("xmark", "结束查找（Esc）", #selector(close)),
     ] {
-      let button = NSButton(
-        image: NSImage(systemSymbolName: icon, accessibilityDescription: label)!,
+      let button = HoverIconButton(
+        symbol: icon, accessibilityDescription: label, pointSize: 12, weight: .medium,
         target: self, action: action)
-      button.isBordered = false
       button.toolTip = label
       button.setAccessibilityLabel(label)
-      button.contentTintColor = .secondaryLabelColor
       button.widthAnchor.constraint(equalToConstant: 24).isActive = true
       button.heightAnchor.constraint(equalToConstant: 24).isActive = true
       addArrangedSubview(button)
     }
+    wantsLayer = true
     isHidden = true
   }
 
   required init?(coder: NSCoder) { nil }
 
   func show(for terminal: TerminalView) {
+    let wasHidden = isHidden
     self.terminal = terminal
     terminal.findBar = self
     isHidden = false
     window?.makeFirstResponder(field)
     field.selectText(nil)
+    if wasHidden, !MotionTokens.reduceMotion, window?.isVisible == true, let layer {
+      let fade = CABasicAnimation(keyPath: "opacity")
+      fade.fromValue = 0.0
+      fade.toValue = 1.0
+      let slide = CABasicAnimation(keyPath: "transform.translation.x")
+      slide.fromValue = 8
+      slide.toValue = 0
+      let group = CAAnimationGroup()
+      group.animations = [fade, slide]
+      group.duration = MotionTokens.duration(.confirmation)
+      group.timingFunction = MotionTokens.timingFunction(.panel)
+      group.preferredFrameRateRange = MotionTokens.interactiveFrameRate
+      layer.add(group, forKey: "anyone.findbar.show")
+    }
   }
 
   @objc private func close() { dismiss(restoreFocus: true) }

@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     agents::{self, AgentKind, LaunchError, RecoveryMode},
-    observe::{self, OldProcess, SessionProcess},
+    observe::{self, SessionProcess},
 };
 use std::time::Duration;
 
@@ -13,6 +13,16 @@ const PROCESS_WAIT: Duration = Duration::from_secs(3);
 const CONFIRMATION_REASON: &str = "无法确认上次启动的进程已经退出";
 
 impl Session {
+    // A tool can outlive the leader, even in a different process group.
+    // A reused PID no longer identifies our terminal, but the UUID still does.
+    fn has_recovery_workers(&self, terminal: Option<i32>) -> Result<bool, Error> {
+        let targets = std::collections::HashSet::from([self.uuid]);
+        let terminals = terminal.into_iter().map(|pid| (pid, self.uuid)).collect();
+        Ok(!observe::session_workers(&targets, &terminals)
+            .map_err(|_| Error::OldProcessUnavailable)?
+            .is_empty())
+    }
+
     pub(super) fn needs_recovery_confirmation(&self) -> bool {
         self.lifecycle() == Lifecycle::Dormant
             && self.row.last_error.as_deref() == Some(CONFIRMATION_REASON)
@@ -25,10 +35,12 @@ pub(super) struct Recovery {
     deadline: Instant,
     due: Option<Instant>,
     confirmed: bool,
+    approved: bool,
 }
 
 enum RecoveryStep {
     Wait(Option<Instant>),
+    Handled,
     Finished,
 }
 
@@ -53,6 +65,12 @@ impl State {
         recover: bool,
     ) -> Result<(), Error> {
         let index = self.index(uuid)?;
+        if matches!(
+            self.launch_review,
+            Some((_, commands::ReviewedLaunch::Recover { .. }))
+        ) {
+            self.launch_review = None;
+        }
         if let Some(job) = &mut self.recovery {
             if job.uuid == uuid {
                 let previous = std::mem::replace(&mut job.request, request);
@@ -65,21 +83,31 @@ impl State {
         if self.sessions[index].displaced {
             return Err(Error::Detached);
         }
-        self.supersede_attach_focus();
-        self.clear_unread(index, at)?;
-        self.focused = Some(uuid);
-        self.record_foreground(at);
-        self.push_snapshot();
+        self.publish_focus(Some(index), at);
         if !dormant {
             self.attach_focus(index, request)?;
         } else if recover {
-            self.queue_recovery(request, uuid, false);
+            self.queue_recovery(request, uuid, false, false);
         } else {
             // The daemon can disappear after the UI took its snapshot.
             // Keep focus and the recovery prompt, but never start a process here.
             self.complete(request, Ok(Outcome::Done));
         }
         Ok(())
+    }
+
+    // Notifications share the focus publication, never the recovery queue or
+    // permission review above. The window binds only after this snapshot.
+    pub(super) fn publish_focus(&mut self, index: Option<usize>, at: Instant) {
+        self.supersede_attach_focus();
+        self.focused = index.map(|i| self.sessions[i].uuid);
+        if let Some(index) = index {
+            let project = self.sessions[index].row.project_id;
+            let cwd = self.sessions[index].row.cwd.clone();
+            self.select_git_directory(project, &cwd);
+        }
+        self.record_foreground(at);
+        self.push_snapshot();
     }
 
     pub(super) fn confirm_recovery(&mut self, request: CommandId, uuid: Uuid) {
@@ -89,13 +117,19 @@ impl State {
                 .is_ok_and(|index| self.sessions[index].needs_recovery_confirmation())
         {
             self.cancel_recovery();
-            self.queue_recovery(request, uuid, true);
+            self.queue_recovery(request, uuid, true, false);
         } else {
             self.complete(request, Err(Error::Invalid));
         }
     }
 
-    fn queue_recovery(&mut self, request: CommandId, uuid: Uuid, confirmed: bool) {
+    pub(super) fn queue_recovery(
+        &mut self,
+        request: CommandId,
+        uuid: Uuid,
+        confirmed: bool,
+        approved: bool,
+    ) {
         let now = Instant::now();
         self.recovery = Some(Recovery {
             uuid,
@@ -103,6 +137,7 @@ impl State {
             deadline: now + PROCESS_WAIT,
             due: Some(now),
             confirmed,
+            approved,
         });
     }
 
@@ -114,6 +149,9 @@ impl State {
     }
 
     pub(super) fn recovery_deadline(&self) -> Option<Instant> {
+        if self.spawning.is_some() {
+            return None;
+        }
         self.recovery.as_ref()?.due
     }
 
@@ -128,7 +166,7 @@ impl State {
             return;
         };
         let result = self.index(job.uuid).and_then(|index| {
-            let result = self.recover_session(index, job.deadline, job.confirmed);
+            let result = self.recover_session(index, &job);
             if self.sessions[index].lifecycle() == Lifecycle::Dormant
                 && let Err(error) = &result
                 && let Some(reason) = match error {
@@ -152,16 +190,13 @@ impl State {
                 self.recovery = Some(job);
             }
             Ok(RecoveryStep::Finished) => self.complete(job.request, Ok(Outcome::Done)),
+            Ok(RecoveryStep::Handled) => (),
             Err(error) => self.complete(job.request, Err(error)),
         }
     }
 
-    fn recover_session(
-        &mut self,
-        index: usize,
-        deadline: Instant,
-        confirmed: bool,
-    ) -> Result<RecoveryStep, Error> {
+    fn recover_session(&mut self, index: usize, job: &Recovery) -> Result<RecoveryStep, Error> {
+        let deadline = job.deadline;
         let s = &self.sessions[index];
         if s.lifecycle() != Lifecycle::Dormant {
             // A compatible List may rediscover the original daemon while waiting.
@@ -171,8 +206,10 @@ impl State {
         }
         let running = if let (Some(pid), Some(started)) = (s.row.pid, s.row.pid_started_at) {
             let pid = i32::try_from(pid).map_err(|_| Error::OldProcessUnavailable)?;
-            observe::confirm_old_process(pid, started).map_err(|_| Error::OldProcessUnavailable)?
-                == OldProcess::StillRunning
+            match observe::start_time(pid).map_err(|_| Error::OldProcessUnavailable)? {
+                Some(current) => current == started || s.has_recovery_workers(None)?,
+                None => s.has_recovery_workers(Some(pid))?,
+            }
         } else if s.row.dispatched_at.is_some() || s.row.pid.is_some() {
             #[cfg(not(test))]
             let scan = observe::session_process(s.uuid.as_bytes());
@@ -187,18 +224,13 @@ impl State {
             match scan {
                 SessionProcess::Running => true,
                 _ if live_pid => true,
-                SessionProcess::Incomplete if !confirmed => {
+                SessionProcess::Incomplete if !job.confirmed => {
                     return Err(Error::RecoveryConfirmationRequired);
                 }
                 _ => false,
             }
         } else if s.row.last_exit_code.is_some() || s.row.last_exit_signal.is_some() {
-            // A confirmed leader exit alone does not rule out a helper in
-            // another process group. Never signal it or start a duplicate.
-            let targets = std::collections::HashSet::from([s.uuid]);
-            !observe::session_workers(&targets, &Default::default())
-                .map_err(|_| Error::OldProcessUnavailable)?
-                .is_empty()
+            s.has_recovery_workers(None)?
         } else {
             false
         };
@@ -211,6 +243,9 @@ impl State {
         }
         if !Path::new(&s.row.cwd).is_dir() {
             return Err(Error::Launch(LaunchError::CwdUnavailable));
+        }
+        if s.transcript_replaced() {
+            return Err(Error::Launch(LaunchError::TranscriptUnverified));
         }
         let kind =
             AgentKind::parse(&s.row.agent_kind).ok_or(Error::Launch(LaunchError::UnknownAgent))?;
@@ -234,6 +269,26 @@ impl State {
         )
         .map_err(Error::Launch)?;
 
+        let risks = agents::launch_risks(kind, &s.row.launch).map_err(Error::Launch)?;
+        if risks != 0 && !job.approved {
+            self.launch_review = Some((
+                job.request,
+                commands::ReviewedLaunch::Recover {
+                    uuid: job.uuid,
+                    dispatched: s.row.dispatched_at,
+                    confirmed: job.confirmed,
+                },
+            ));
+            self.complete(
+                job.request,
+                Ok(Outcome::LaunchReview {
+                    agent: kind,
+                    risks,
+                    recovery: Some(job.uuid),
+                }),
+            );
+            return Ok(RecoveryStep::Handled);
+        }
         let s = &mut self.sessions[index];
         let reset_vendor = spec.mode != RecoveryMode::Resume;
         let time = now()?;
@@ -252,8 +307,8 @@ impl State {
         self.stop_vendor_lookup(index);
         self.push_snapshot();
         // Spawn automatically attaches the new PTY under the same UUID.
-        self.dispatch_spawn(index, Ok(spec.launch), true)?;
-        Ok(RecoveryStep::Finished)
+        self.dispatch_spawn(job.request, index, Ok(spec.launch), true)?;
+        Ok(RecoveryStep::Handled)
     }
 
     pub(super) fn recovery_failed(&mut self, index: usize, reason: &str) -> Result<(), Error> {

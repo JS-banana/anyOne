@@ -396,13 +396,7 @@ fn seeds_the_documented_defaults_once() {
             Some("high"),
             r#"["--no-daemon"]"#,
         ),
-        (
-            "agy",
-            "agy",
-            Some("gemini-4-neon-high"),
-            None,
-            r#"["--dangerously-skip-permissions"]"#,
-        ),
+        ("agy", "agy", Some("gemini-4-neon-high"), None, "[]"),
         (
             "pi",
             "pi",
@@ -440,6 +434,34 @@ fn seeds_the_documented_defaults_once() {
         .unwrap();
     assert_eq!(marker, "1");
     assert!(store.load().unwrap().profiles.is_empty());
+}
+
+#[test]
+fn opening_an_existing_database_preserves_the_legacy_agy_permission_choice() {
+    let home = temp();
+    let (mut store, _) = Store::open_at(home.path()).unwrap();
+    let mut agy = store
+        .load()
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| p.fields.agent_kind == "agy")
+        .unwrap();
+    agy.fields.launch.extra_args_json = r#"["--dangerously-skip-permissions"]"#.into();
+    store.update_profile(agy.id, &agy.fields).unwrap();
+    drop(store);
+    let (mut store, _) = Store::open_at(home.path()).unwrap();
+    let reopened = store
+        .load()
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| p.id == agy.id)
+        .unwrap();
+    assert_eq!(
+        reopened.fields.launch.extra_args_json,
+        agy.fields.launch.extra_args_json
+    );
 }
 
 #[test]
@@ -521,7 +543,107 @@ fn profile_edits_and_deletion_keep_the_session_snapshot() {
     store.delete_profile(profile_id).unwrap();
     let session = store.load().unwrap().sessions.pop().unwrap();
     assert_eq!(session.profile_id, None);
+    assert!(!session.adopted);
     assert!(session.launch == profile.launch);
+}
+
+#[test]
+fn legacy_adoption_requires_a_fingerprint_without_dispatch_and_survives_exit() {
+    let temp = temp();
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let project = store.insert_project(&sample_project()).unwrap();
+    let profile = store.insert_profile(&sample_profile()).unwrap();
+    let legacy = new_session(project, SessionLaunch::Profile(profile));
+    store
+        .insert_session_with_fingerprint(&legacy, Some((42, 500)))
+        .unwrap();
+    let launched = NewSession {
+        id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee1",
+        ..new_session(project, SessionLaunch::Profile(profile))
+    };
+    store
+        .insert_session_with_fingerprint(&launched, Some((44, 600)))
+        .unwrap();
+    store.record_dispatch(launched.id, 400, None).unwrap();
+    let archived = NewSession {
+        id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee2",
+        ..new_session(project, SessionLaunch::Profile(profile))
+    };
+    store.insert_session(&archived).unwrap();
+    store.record_dispatch(archived.id, 300, None).unwrap();
+    store
+        .record_exit(archived.id, archived.status, Some(0), None, None)
+        .unwrap();
+    store.archive_session(archived.id, 700).unwrap();
+    assert!(
+        store
+            .reopen_session(archived.id)
+            .unwrap()
+            .row
+            .dispatched_at
+            .is_none()
+    );
+    store
+        .conn
+        .execute("DELETE FROM meta WHERE key='adoption_checked'", [])
+        .unwrap();
+    drop(store);
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let rows = store.load().unwrap().sessions;
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        if row.id == legacy.id {
+            assert!(row.adopted);
+            assert!(row.profile_id.is_none() && row.launch.model.is_none());
+            assert_eq!(row.launch.extra_args_json, "[]");
+            assert_eq!(row.launch.extra_env_json, "{}");
+        } else {
+            assert!(!row.adopted);
+            assert_eq!(row.profile_id, Some(profile));
+        }
+    }
+    store
+        .record_exit(legacy.id, legacy.status, Some(0), None, None)
+        .unwrap();
+    store.archive_session(legacy.id, 900).unwrap();
+    drop(store);
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    assert!(store.reopen_session(legacy.id).unwrap().row.adopted);
+    // Preserve the historical row in place rather than rewriting its settings.
+    assert_eq!(
+        store
+            .conn
+            .query_row(
+                "SELECT profile_id FROM sessions WHERE id=?1",
+                [legacy.id],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        profile
+    );
+}
+
+#[test]
+fn adopted_provenance_is_local_to_the_lifetime_of_the_row() {
+    let temp = temp();
+    let (mut store, _) = Store::open_at(temp.path()).unwrap();
+    let project = store.insert_project(&sample_project()).unwrap();
+    let options = sample_profile();
+    let mut session = new_session(
+        project,
+        SessionLaunch::WithoutProfile {
+            agent_kind: "shell",
+            launch: &options.launch,
+        },
+    );
+    store
+        .insert_session_with_fingerprint(&session, Some((42, 100)))
+        .unwrap();
+    assert!(store.load().unwrap().sessions[0].adopted);
+    store.delete_project(project).unwrap();
+    session.project_id = store.insert_project(&sample_project()).unwrap();
+    store.insert_session(&session).unwrap();
+    assert!(!store.load().unwrap().sessions[0].adopted);
 }
 
 #[test]
@@ -858,7 +980,7 @@ fn adds_transcript_schema_to_existing_v6_sessions() {
     write_private(&db, b"");
     let mut conn = Connection::open(&db).unwrap();
     migrate(&mut conn, 0, &MIGRATIONS[..6]).unwrap();
-    seed_defaults(&mut conn).unwrap();
+    initialize_workspace(&mut conn).unwrap();
     let mut legacy = Store { conn };
     let project = legacy.insert_project(&sample_project()).unwrap();
     legacy
@@ -881,7 +1003,7 @@ fn v9_preserves_v8_telemetry_with_unknown_model_observation_times() {
     write_private(&db, b"");
     let mut conn = Connection::open(&db).unwrap();
     migrate(&mut conn, 0, &MIGRATIONS[..8]).unwrap();
-    seed_defaults(&mut conn).unwrap();
+    initialize_workspace(&mut conn).unwrap();
     let mut legacy = Store { conn };
     let project = legacy.insert_project(&sample_project()).unwrap();
     let row = legacy
@@ -910,7 +1032,7 @@ fn v8_preserves_v7_session_and_cursor_state_and_upserts_only_newer_quotas() {
     write_private(&db, b"");
     let mut conn = Connection::open(&db).unwrap();
     migrate(&mut conn, 0, &MIGRATIONS[..7]).unwrap();
-    seed_defaults(&mut conn).unwrap();
+    initialize_workspace(&mut conn).unwrap();
     let mut legacy = Store { conn };
     let project = legacy.insert_project(&sample_project()).unwrap();
     let row = legacy

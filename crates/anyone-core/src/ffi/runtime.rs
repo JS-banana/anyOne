@@ -114,6 +114,8 @@ pub struct AnyoneEvent {
     pub vt_callback_panicked: bool,
     /// The session's transport failed; its last screen remains available.
     pub io_error: bool,
+    /// A user write was rejected since the previous summary. No input bytes are exposed.
+    pub input_rejected: bool,
     /// Only for AnyoneMouseMode: button reporting is active.
     pub mouse_reporting: bool,
     /// Only for AnyoneMouseMode: also track motion without a pressed button.
@@ -180,6 +182,7 @@ pub(super) fn with_io_event(id: u64, event: io::Event<'_>, emit: impl FnOnce(&An
         dropped_clipboard: 0,
         vt_callback_panicked: false,
         io_error: false,
+        input_rejected: false,
         mouse_reporting: false,
         mouse_motion: false,
         sessions_status: AnyoneStatus::AnyoneOk,
@@ -228,12 +231,28 @@ pub(super) fn with_io_event(id: u64, event: io::Event<'_>, emit: impl FnOnce(&An
         payload.dropped_clipboard = summary.dropped_clipboard;
         payload.vt_callback_panicked = summary.callback_panicked;
         payload.io_error = summary.io_error;
+        payload.input_rejected = summary.input_rejected;
     }
     if let io::Event::MouseMode(mode) = event {
         payload.mouse_reporting = mode.reporting;
         payload.mouse_motion = mode.motion;
     }
     emit(&payload);
+}
+
+#[test]
+fn input_rejection_is_an_attachment_local_flag() {
+    let summary = io::Summary {
+        input_rejected: true,
+        ..Default::default()
+    };
+    with_io_event(42, io::Event::Summary(&summary), |event| {
+        assert_eq!(event.kind, AnyoneEventKind::AnyoneSummary);
+        assert_eq!(event.id, 42);
+        assert!(event.input_rejected);
+        assert_eq!(event.message.len, 0);
+        assert!(!event.io_error);
+    });
 }
 
 /// Creates a worker and returns an owned handle, or NULL on failure. A NULL

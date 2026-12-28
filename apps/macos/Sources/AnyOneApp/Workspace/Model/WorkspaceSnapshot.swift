@@ -21,11 +21,19 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     var extraEnv = ""
     var sortOrder: Int64 = 0
     var revision: UInt64 = 0
+    var launchRisks: UInt32 = 0
   }
 
   struct FinishedRun: Hashable, Sendable {
     let id: UUID
     let startedUS: Int64
+  }
+
+  struct Reading: Equatable, Sendable {
+    let id: UUID
+    let coreID: UInt64?
+    let runUS: Int64
+    let version: UInt64
   }
 
   struct Session: Equatable, Sendable, Identifiable {
@@ -41,14 +49,18 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     let lifecycle: UInt32
     let unread: Bool
     let coreID: UInt64?
+    var replay: UInt32 = AnyoneNoReplay.rawValue
     let exitCode: Int32?
     let exitSignal: Int32?
     let lastError: String?
     var recoveryConfirmation: Bool = false
+    var adopted = false
     let visible: Bool
     let displaced: Bool
     let createdAt: Date
     let lastActiveAt: Date
+    var runUS: Int64 = 0
+    var readVersion: UInt64 = 0
     var finishedRunUS: Int64 = 0
     var exitScreenEmpty = false
     var remainingProcesses = false
@@ -60,6 +72,11 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     var finishedRun: FinishedRun? {
       guard finishedRunUS > 0 && !displaced else { return nil }
       return FinishedRun(id: id, startedUS: finishedRunUS)
+    }
+
+    var reading: Reading? {
+      guard runUS > 0, readVersion != 0, !displaced, !verifyingExit else { return nil }
+      return Reading(id: id, coreID: coreID, runUS: runUS, version: readVersion)
     }
 
     var displayedAgent: String { shellAgent?.kind ?? agentKind }
@@ -128,6 +145,8 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     let resultPath: String?
     let warning: UInt32
     let warningLine: String?
+    var warningKeyword: String?
+    var pendingWarning: UInt64 = 0
     var parentID: UInt64? = nil
     var eventLog = false
     var timelineCandidate = false
@@ -194,7 +213,8 @@ extension WorkspaceSnapshot {
         id: $0.id, agentKind: copy($0.agent_kind) ?? "", name: copy($0.name) ?? "",
         model: copy($0.model), effort: copy($0.effort), optionAsAlt: $0.option_as_alt,
         isDefault: $0.is_default, extraArgs: copy($0.extra_args) ?? "",
-        extraEnv: copy($0.extra_env) ?? "", sortOrder: $0.sort_order, revision: $0.revision)
+        extraEnv: copy($0.extra_env) ?? "", sortOrder: $0.sort_order, revision: $0.revision,
+        launchRisks: $0.launch_risks)
     }
     sessions = UnsafeBufferPointer(start: snapshot.sessions, count: snapshot.session_count).map {
       let status = $0.shell_status
@@ -204,12 +224,15 @@ extension WorkspaceSnapshot {
         model: copy($0.model), effort: copy($0.effort), optionAsAlt: $0.option_as_alt,
         title: copy($0.title), lifecycle: $0.lifecycle, unread: $0.unread,
         coreID: $0.core_id == 0 ? nil : $0.core_id,
+        replay: $0.replay,
         exitCode: $0.exit_kind == UInt32(AnyoneExitCode.rawValue) ? $0.exit_value : nil,
         exitSignal: $0.exit_kind == UInt32(AnyoneExitSignal.rawValue) ? $0.exit_value : nil,
         lastError: copy($0.last_error), recoveryConfirmation: $0.recovery_confirmation,
+        adopted: $0.adopted,
         visible: $0.visible, displaced: $0.displaced,
         createdAt: Date(timeIntervalSince1970: Double($0.created_at) / 1000),
         lastActiveAt: Date(timeIntervalSince1970: Double($0.last_active_at) / 1000),
+        runUS: $0.run_us, readVersion: $0.read_version,
         finishedRunUS: $0.finished_run_us, exitScreenEmpty: $0.exit_screen_empty,
         remainingProcesses: $0.remaining_processes, verifyingExit: $0.verifying_exit,
         extraRunningSubcalls: $0.extra_running_subcalls,
@@ -235,6 +258,7 @@ extension WorkspaceSnapshot {
         cpuNS: $0.cpu_ns, stdinKind: $0.stdin_kind, stdoutPath: copy($0.stdout_path),
         stderrPath: copy($0.stderr_path), resultPath: copy($0.result_path),
         warning: $0.warning, warningLine: copy($0.warning_line),
+        warningKeyword: copy($0.warning_keyword), pendingWarning: $0.pending_warning,
         parentID: $0.parent_id == 0 ? nil : $0.parent_id, eventLog: $0.event_log,
         timelineCandidate: $0.timeline_candidate,
         automaticLog: WorkspaceSubcallStream(code: $0.automatic_log))

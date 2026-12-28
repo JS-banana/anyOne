@@ -39,6 +39,7 @@ pub(super) struct Replay {
 
 pub(super) struct Catchup {
     pub end: u64,
+    pub truncated: bool,
     pub size: Size,
     pub inputs: Vec<DeferredInput>,
 }
@@ -202,7 +203,7 @@ impl Session {
         self.effects(effects, Instant::now(), false);
     }
 
-    pub(super) fn publish_replay_end(&mut self, id: u64, callback: &Callback) {
+    pub(super) fn publish_replay_end(&mut self, id: u64, truncated: bool, callback: &Callback) {
         {
             let mut terminal = self.screen.lock().unwrap();
             self.summary.title = terminal.title().unwrap_or_default();
@@ -215,8 +216,10 @@ impl Session {
         self.published_mouse_mode = self.effective_mouse_mode();
         callback(id, Event::MouseMode(self.published_mouse_mode));
         self.summary.replay_baseline = true;
+        self.summary.replay_truncated = (!self.write_closed).then_some(truncated);
         self.publish_summary(id, callback);
         self.summary.replay_baseline = false;
+        self.summary.replay_truncated = None;
     }
 
     pub(super) fn take_submit_hint(&mut self, now: Instant) -> bool {
@@ -232,6 +235,11 @@ impl Session {
 
     pub(super) fn user_input(&mut self) {
         self.summary.has_user_input = true;
+    }
+
+    pub(super) fn reject_input(&mut self) {
+        self.summary.input_rejected = true;
+        self.summary_pending = true;
     }
 
     pub(super) fn advance_user_input_boundary(&mut self) {
@@ -568,6 +576,9 @@ impl Session {
         fresh.visible = self.visible;
         fresh.recovering = true;
         fresh.summary.has_user_input = self.summary.has_user_input;
+        if self.summary.input_rejected {
+            fresh.reject_input();
+        }
         fresh.attach_ticket = self.attach_ticket;
         fresh.first_user_write_ack = self.first_user_write_ack;
         fresh.user_input_offset = self.user_input_offset;
@@ -608,6 +619,7 @@ impl Session {
         callback(id, Event::Summary(&self.summary));
         self.summary_pending = false;
         self.summary.bells = 0;
+        self.summary.input_rejected = false;
         self.summary.status_changes.clear();
         self.summary.live_reports.clear();
         self.summary.title_updated = false;

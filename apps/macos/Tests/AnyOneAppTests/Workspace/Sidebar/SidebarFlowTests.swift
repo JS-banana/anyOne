@@ -7,9 +7,68 @@ import Testing
 @testable import AnyOneApp
 
 @MainActor
+private func tracks(_ view: NSView) -> [SidebarFlowView] {
+  if let flow = view as? SidebarFlowView { return [flow] }
+  return view.subviews.flatMap(tracks)
+}
+
+@MainActor
 struct SidebarFlowTests {
+  @Test(arguments: [240.0, 300, 420])
+  func theSessionHitAreaIncludesTheRailAndStaysInsideTheCard(width: CGFloat) throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: NSSize(width: 1080, height: 720))
+    defer { main.window.close() }
+    let project = WorkspaceSnapshot.Project(id: 1, name: "alpha", root: "/alpha")
+    let now = Date()
+    let title = "检查工作目录切换后的中文输入焦点和历史记录"
+    let row = WorkspaceSnapshot.Session.make(cwd: project.root, agentKind: "codex", title: title)
+    var low = WorkspaceSnapshot.Session.make(cwd: project.root, agentKind: "codex", title: title)
+    low.usage.quotaAccountID = 7
+    let limit = WorkspaceSnapshot.Quota(
+      agentKind: "codex", accountID: 7, window: "7d", usedPercent: 99.5, resetsAt: nil,
+      observedAt: now)
+    main.showSnapshot(
+      .make(projects: [project], sessions: [row, low], quotas: [limit]),
+      selected: row.id, collapsed: [], now: now, preview: nil)
+    #expect(main.sidebarState.lowBalances[low.id]?.displayText == "<1%")
+    #expect(main.titleContent.positionLabel == "⌘1")
+    _ = try #require(main.snapshotSidebarPNG(width: width))
+    let card = try #require(
+      main.sidebarState.projectAnchors.object(forKey: NSNumber(value: project.id)))
+    for session in [row, low] {
+      let anchor = try #require(
+        main.sidebarState.sessionAnchors.object(forKey: session.id as NSUUID))
+      let frame = anchor.convert(anchor.bounds, to: card)
+      #expect(abs(frame.minX - 6) <= 0.5)
+      #expect(abs(card.bounds.maxX - frame.maxX - 6) <= 0.5)
+      #expect(frame.height == DesignTokens.SidebarGeometry.sessionPillHeight)
+    }
+  }
+
+  @Test func onlyAnExplicitSelectionHighlightsItsProjectAndRing() {
+    let a = WorkspaceSnapshot.Project(id: 1, name: "alpha", root: "/alpha")
+    let b = WorkspaceSnapshot.Project(id: 2, name: "beta", root: "/beta")
+    let session = WorkspaceSnapshot.Session.make(projectID: b.id)
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [a, b], sessions: [session],
+      focused: session.id)
+    let main = MainWindow(size: NSSize(width: 900, height: 600))
+    defer { main.window.close() }
+    main.showSnapshot(snapshot, selected: nil, collapsed: [], now: Date(), preview: nil)
+    #expect(main.currentProject?.id == a.id)
+    #expect(main.sidebarState.content.selectedProjectID == nil)
+    main.projectContext = b.id
+    #expect(main.sidebarState.content.selectedProjectID == nil)
+    main.selectSession(session.id)
+    #expect(main.sidebarState.content.selectedProjectID == b.id)
+    main.updateWorkspace(.make(projects: [a, b]))
+    #expect(main.sidebarState.content.selectedProjectID == nil)
+  }
+
   @Test func tracksRunOnlyWhileTheSidebarAndWindowAreVisible() {
     let state = SidebarState()
+    state.animateFlow = true
     state.lowPower = false
     defer { state.stopTimeRefresh() }
     #expect(!state.showsFlow(reduceMotion: false))
@@ -31,13 +90,16 @@ struct SidebarFlowTests {
     let (width, capacity) = dimensions
     let arch = SidebarArch(width: width, height: stage.height)
     #expect(arch.capacity == capacity)
-    #expect(arch.point(at: 0).y - arch.point(at: 0.5).y == 24)
+    #expect(arch.point(at: 0).y - arch.point(at: 0.5).y == 6)
     #expect(arch.point(at: 0).y == arch.point(at: 1).y)
-    for count in 1...capacity {
+    for count in 1...(capacity + 1) {
+      let visible = arch.visibleCount(count)
+      #expect(visible == (count <= capacity ? count : capacity - 3))
       var edge: CGFloat = 0
-      for index in 0..<count {
+      for index in 0..<(visible + (visible < count ? 1 : 0)) {
         let target = arch.target(index: index, count: count)
         #expect(target.width >= 22 && target.height >= 22)
+        if index == visible { #expect(target.width >= 66) }
         #expect(target.minX >= edge - 0.001 && target.maxX <= width)
         #expect(target.minY >= stage.badgeInset + stage.badgeSize + 2)
         #expect(target.maxY <= stage.height)
@@ -46,26 +108,16 @@ struct SidebarFlowTests {
     }
   }
 
-  @Test func bridgeRespectsLowPower() {
+  @Test func trackRespectsLowPowerAndYieldsToOneShotGuides() {
     let state = SidebarState()
+    state.animateFlow = true
     state.updateTimeRefresh(windowVisible: true, sidebarVisible: true, runningDrawer: false)
     state.lowPower = true
     #expect(!state.showsFlow(reduceMotion: false))
     state.lowPower = false
     #expect(state.showsFlow(reduceMotion: false))
-  }
-
-  @Test func activityWaveIsPassiveAndStopsWhenHiddenOrWaiting() throws {
-    _ = NSApplication.shared
-    let view = SidebarSignalView(frame: NSRect(x: 0, y: 0, width: 240, height: 88))
-    let light = try #require(view.layer?.sublayers?.last as? CAShapeLayer)
-    #expect(view.hitTest(.zero) == nil)
-    view.update(working: true, waiting: true, animate: true)
-    #expect(light.animation(forKey: "flow")?.duration == SidebarFlowView.period)
-    view.update(working: true, waiting: false, animate: false)
-    #expect(light.isHidden && light.animationKeys()?.isEmpty != false)
-    view.update(working: false, waiting: true, animate: true)
-    #expect(light.isHidden && light.animationKeys()?.isEmpty != false)
+    state.pointing = true
+    #expect(!state.showsFlow(reduceMotion: false))
   }
 
   @Test func highlightsMoveTowardsTheRowAndStopWithTheLastJob() throws {
@@ -78,7 +130,7 @@ struct SidebarFlowTests {
     #expect(view.hitTest(NSPoint(x: 4, y: 16)) == nil)
     #expect(strokes().isEmpty)
 
-    view.update(running: [28, 184])
+    view.update(running: 184)
     let first = try #require(strokes().first)
     let path = try #require(first.path)
     #expect(path.currentPoint == CGPoint(x: 22, y: 184))
@@ -91,12 +143,14 @@ struct SidebarFlowTests {
       let to = try #require(movement.toValue as? NSNumber)
       let pitch = try #require(stroke.lineDashPattern).reduce(0.0) { $0 + $1.doubleValue }
       #expect(from.doubleValue - to.doubleValue == pitch)
+      #expect(pitch >= 2 * (path.boundingBox.height + path.boundingBox.width))
+      #expect(movement.duration == 3.6)
     }
 
     // Re-rendering an unchanged list must not restart the flow.
-    view.update(running: [28, 184])
+    view.update(running: 184)
     #expect(strokes().first === first)
-    view.update(running: [])
+    view.update(running: nil)
     #expect(first.superlayer == nil)
     #expect(strokes().isEmpty)
   }
@@ -116,7 +170,7 @@ struct SidebarFlowTests {
 
   @Test(arguments: [
     (AnyoneStarting.rawValue, SidebarTrack.State.idle), (AnyoneReady.rawValue, .idle),
-    (AnyoneDormant.rawValue, .idle), (AnyoneError.rawValue, .idle),
+    (AnyoneDormant.rawValue, .idle), (AnyoneError.rawValue, .error),
     (AnyoneExited.rawValue, .idle), (AnyoneClosing.rawValue, .idle),
     (AnyoneWaitingPermission.rawValue, .waiting), (AnyoneWaitingQuestion.rawValue, .waiting),
     (AnyoneWaitingAuth.rawValue, .waiting), (AnyoneRunning.rawValue, .running),
@@ -125,62 +179,76 @@ struct SidebarFlowTests {
     #expect(SidebarTrack.State(.init(value)) == expected)
   }
 
-  @Test func eachListRoutesItsOwnVisibleActivityAndHonorsReducedMotion() async throws {
+  @Test func unreadResultHasAStaticCompletedBranch() {
+    #expect(SidebarTrack.State(.init(AnyoneReady.rawValue, unread: true)) == .completed)
+  }
+
+  @Test func singleFlowFollowsVisibleSelectionThenProjectThenTreeOrder() async throws {
     _ = NSApplication.shared
-    let state = SidebarState()
-    state.lowPower = false
-    func content(reduced: Bool, visible: Bool) -> some View {
-      state.updateTimeRefresh(windowVisible: true, sidebarVisible: visible, runningDrawer: false)
-      let enabled = state.showsFlow(reduceMotion: reduced)
-      return ScrollView {
-        VStack(spacing: 0) {
-          Color.clear.frame(height: 56).flowDestination(running: true)
+    let first = UUID()
+    let owner = UUID()
+    let hidden = UUID()
+    func content(
+      enabled: Bool = true, visibleJobs: Bool = true, selected: UUID? = nil, project: Int64? = nil,
+      revealEnd: Bool = false
+    ) -> some View {
+      ScrollViewReader { scroll in
+        ScrollView {
           VStack(spacing: 0) {
-            Color.clear.frame(height: 40).flowDestination(running: true)
+            Color.clear.frame(height: 48).flowDestination(running: visibleJobs, session: first)
+              .flowRail(project: 1)
+            VStack(spacing: 0) {
+              Color.clear.frame(height: 40).flowDestination(running: false)
+              Color.clear.frame(height: 30).flowDestination(running: visibleJobs).flowRail()
+              Color.clear.frame(height: 54).flowDestination(running: visibleJobs, session: owner)
+            }
+            .flowRail(project: 2)
+            Color.clear.frame(height: 140).flowDestination(running: true, session: hidden)
+              .flowRail(project: 3).id(hidden)
           }
-          .flowRail(.subcall, visible: enabled)
-          Color.clear.frame(height: 40).flowDestination(running: false)
-          Color.clear.frame(height: 160)
-          Color.clear.frame(height: 56).flowDestination(running: true)
         }
-        .flowRail(.session, visible: enabled)
+        .sidebarFlow(enabled: enabled, selected: selected, project: project)
+        .frame(width: 300, height: 188)
+        .onChange(of: revealEnd) { if revealEnd { scroll.scrollTo(hidden, anchor: .bottom) } }
       }
-      .frame(width: 300, height: 168)
-    }
-    func hosts(_ view: NSView) -> [SidebarFlowView] {
-      if let flow = view as? SidebarFlowView { return [flow] }
-      return view.subviews.flatMap(hosts)
     }
     let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 300, height: 168), styleMask: .borderless,
+      contentRect: NSRect(x: 0, y: 0, width: 300, height: 188), styleMask: .borderless,
       backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
     defer { window.close() }
-    let root = NSHostingView(rootView: content(reduced: false, visible: true))
+    let root = NSHostingView(rootView: content(selected: owner, project: 2))
     window.contentView = root
-    func waitForTrackCount(_ expected: Int) async throws {
+    await Task.yield()
+    func expectBranch(top: CGFloat, end: CGFloat, kind: SidebarTrack.Kind = .session) async throws {
       try await poll(
         until: {
           root.layoutSubtreeIfNeeded()
-          return hosts(root).count == expected
-        }, timeout: .seconds(3), interval: .milliseconds(15))
+          let found = tracks(root)
+          guard found.count == 1, let flow = found.first else { return false }
+          let box = flow.convert(flow.bounds, to: root)
+          return abs(box.minX - (kind.inset - 4)) < 0.1 && abs(box.minY - top) < 0.1
+            && abs(box.maxY - 4 - end) < 0.1
+        }, timeout: .seconds(10), interval: .milliseconds(15))
     }
-    try await waitForTrackCount(2)
-    let active = hosts(root)
-    let ends = active.compactMap { host -> CGFloat? in
-      let stroke = host.layer?.sublayers?.first?.sublayers?.first as? CAShapeLayer
-      return stroke?.path?.currentPoint.y
+    try await expectBranch(top: 48, end: 145)
+    root.rootView = content(project: 2)
+    try await expectBranch(top: 88, end: 103, kind: .subcall)
+    // A partially visible row whose elbow lies below the viewport cannot win.
+    root.rootView = content(selected: hidden, project: 3)
+    try await expectBranch(top: 0, end: 24)
+    root.rootView = content(visibleJobs: false, selected: hidden, project: 3)
+    try await poll {
+      root.layoutSubtreeIfNeeded()
+      return tracks(root).isEmpty
     }
-    #expect(ends.sorted() == [20, 28])
-    root.rootView = content(reduced: true, visible: true)
-    try await waitForTrackCount(0)
-    #expect(hosts(root).isEmpty)
-    root.rootView = content(reduced: false, visible: true)
-    try await waitForTrackCount(2)
-    #expect(hosts(root).count == 2)
-    root.rootView = content(reduced: false, visible: false)
-    try await waitForTrackCount(0)
-    #expect(hosts(root).isEmpty)
+    root.rootView = content(visibleJobs: false, selected: hidden, project: 3, revealEnd: true)
+    try await expectBranch(top: 48, end: 118)
+    root.rootView = content(enabled: false)
+    try await poll {
+      root.layoutSubtreeIfNeeded()
+      return tracks(root).isEmpty
+    }
   }
 
   @Test func anExpandedParentKeepsTheSameElbowAndTheSpineReachesTheNextRow() {
@@ -191,5 +259,168 @@ struct SidebarFlowTests {
     #expect(branch.currentPoint == CGPoint(x: 0.5, y: rect.maxY))
     let subcall = SidebarBranch(last: true).path(in: CGRect(x: 0, y: 0, width: 15, height: 40))
     #expect(subcall.cgPath.currentPoint == CGPoint(x: 15, y: 20))
+  }
+}
+
+extension WorkspaceIntegrationTests {
+  @Test @MainActor func oneVisibleBranchPulsesUntilInputEvenWhenItsProjectNeedsAttention()
+    async throws
+  {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 1080, height: 900)
+    let native = VisibleWorkspaceWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let main = MainWindow(size: frame.size, instance: .isolated(43), nativeWindow: native)
+    defer { native.close() }
+    let owner = WorkspaceSnapshot.Session.make(
+      projectID: 2, lifecycle: AnyoneRunning.rawValue, coreID: 5)
+    let source = WorkspaceSnapshot.make(
+      projects: [.init(id: 1, name: "A", root: "/tmp/A"), .init(id: 2, name: "B", root: "/tmp/B")],
+      sessions: [
+        .make(lifecycle: AnyoneRunning.rawValue, coreID: 1),
+        .make(projectID: 2, lifecycle: AnyoneWaitingPermission.rawValue, coreID: 2),
+        owner,
+      ], runningCount: 2, focused: owner.id, appActive: true,
+      subcallsBySession: [owner.id: [.make(session: owner.id)]])
+    main.sidebarState.lowPower = false
+    main.showSnapshot(
+      source, selected: owner.id, collapsed: [], now: Date(), expandedSubcalls: [owner.id],
+      preview: nil)
+    let host = main.sidebarHost.view
+    let root = try #require(native.contentView)
+    root.layoutSubtreeIfNeeded()
+    await Task.yield()
+    if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      #expect(tracks(host).isEmpty)
+      return
+    }
+    try await poll(
+      until: {
+        root.layoutSubtreeIfNeeded()
+        return !tracks(host).isEmpty
+      }, timeout: .seconds(10))
+    #expect(tracks(host).count == 1)
+    #expect(SidebarFlowView.period == 3.6)
+    let route = try #require(tracks(host).first)
+    func loopsOutsideRoute(_ layer: CALayer) -> [String] {
+      if layer === route.layer { return [] }
+      let local = (layer.animationKeys() ?? []).filter {
+        layer.animation(forKey: $0)?.repeatCount == .infinity
+      }
+      return local + (layer.sublayers ?? []).flatMap(loopsOutsideRoute)
+    }
+    let sidebar = try #require(host.layer)
+    #expect(loopsOutsideRoute(sidebar).isEmpty)
+    let anchor = try #require(main.sidebarState.sessionAnchors.object(forKey: owner.id as NSUUID))
+    let point = route.convert(CGPoint(x: 4, y: route.bounds.maxY - 4), to: anchor)
+    #expect(abs(point.y - anchor.bounds.midY) <= 1)
+    let child = try #require(source.subcallsBySession[owner.id]?.first)
+    main.openSubcall(child)
+    try #require(main.subcallDrawer != nil)
+    #expect(!main.sidebarState.showsFlow(reduceMotion: false))
+    main.subcallDrawer?.onClose?()
+    #expect(!main.sidebarState.showsFlow(reduceMotion: false))
+    try await poll(
+      until: { main.sidebarState.showsFlow(reduceMotion: false) }, timeout: .seconds(10))
+    native.noteWorkspaceInteraction()
+    #expect(!main.sidebarState.showsFlow(reduceMotion: false))
+    main.setCompanionMotion(false)
+    #expect(!main.sidebarState.showsFlow(reduceMotion: false))
+  }
+
+  @Test @MainActor func flowWaitsForPreeditAndQueuedInputAndStopsDuringDragAndScrolling()
+    async throws
+  {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 840, height: 580)
+    let native = VisibleWorkspaceWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let fixture = #"""
+      #!/bin/sh
+      printf '\033]7501;state=working:app=claude\007'
+      exec /bin/cat
+      """#
+    try await withWorkspaceWindow(claude: fixture, nativeWindow: native) {
+      main, workspace, project, _, _ in
+      let terminal = try #require(main.terminal)
+      let state = main.sidebarState
+      state.lowPower = false
+      _ = try await submit(.setAppActive(true), to: workspace)
+      let agent = try #require(workspace.snapshot?.profiles.first { $0.agentKind == "claude" })
+      let created = try await submit(
+        .createSession(projectID: project.id, profileID: agent.id), to: workspace)
+      guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
+      main.selectSession(id)
+      native.contentView?.layoutSubtreeIfNeeded()
+      _ = try await waitForBinding(id, view: terminal, workspace: workspace)
+      try await poll { state.content.activity.working == [id] }
+      let snapshot = try #require(main.snapshotValue)
+      guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+        #expect(!state.showsFlow(reduceMotion: false))
+        return
+      }
+      try await poll { state.showsFlow(reduceMotion: false) }
+      terminal.setMarkedText("zhong", selectedRange: .init(), replacementRange: .init())
+      try #require(terminal.hasMarkedText())
+      #expect(!state.showsFlow(reduceMotion: false))
+      try await Task.sleep(for: .milliseconds(1100))
+      #expect(!state.showsFlow(reduceMotion: false))
+      terminal.unmarkText()
+      let gate = DispatchSemaphore(value: 0)
+      defer { gate.signal() }
+      terminal.enqueueInput { _ = gate.wait(timeout: .now() + 20) }
+      try await poll(until: { terminal.onInputDrained != nil }, timeout: .seconds(10))
+      #expect(!state.showsFlow(reduceMotion: false))
+      gate.signal()
+      try await poll { state.showsFlow(reduceMotion: false) }
+      #expect(terminal.onInputDrained == nil && !terminal.hasPendingInput)
+
+      @MainActor func send(_ type: NSEvent.EventType) throws {
+        let event = try #require(
+          NSEvent.mouseEvent(
+            with: type, location: .zero, modifierFlags: [],
+            timestamp: 1, windowNumber: native.windowNumber, context: nil, eventNumber: 0,
+            clickCount: 1, pressure: 1))
+        native.sendEvent(event)
+      }
+      try send(.leftMouseDragged)
+      try #require(native.draggingSelection)
+      #expect(!state.showsFlow(reduceMotion: false))
+      try await Task.sleep(for: .milliseconds(1100))
+      main.updateWorkspace(snapshot)
+      #expect(!state.showsFlow(reduceMotion: false))
+      try send(.leftMouseUp)
+      #expect(!native.draggingSelection && !state.showsFlow(reduceMotion: false))
+      try await poll { state.showsFlow(reduceMotion: false) }
+      let source = try #require(CGEventSource(stateID: .privateState))
+      let wheel = try #require(
+        CGEvent(
+          scrollWheelEvent2Source: source, units: .line, wheelCount: 1, wheel1: 1, wheel2: 0,
+          wheel3: 0))
+      native.sendEvent(try #require(NSEvent(cgEvent: wheel)))
+      #expect(!state.showsFlow(reduceMotion: false))
+      try await poll { state.showsFlow(reduceMotion: false) }
+      main.openFind()
+      try #require(!main.findBar.isHidden)
+      #expect(!state.showsFlow(reduceMotion: false))
+      main.findBar.dismiss(restoreFocus: true)
+      #expect(!state.showsFlow(reduceMotion: false))
+      try await poll { state.showsFlow(reduceMotion: false) }
+      main.sidebarHost.rootView.openActivity(.working)
+      try #require(main.panels.open[.activity] != nil)
+      #expect(!state.showsFlow(reduceMotion: false))
+      main.panels.close(.activity)
+      #expect(!state.showsFlow(reduceMotion: false))
+      try await poll { state.showsFlow(reduceMotion: false) }
+      main.setCompanionMotion(false)
+      #expect(!state.showsFlow(reduceMotion: false))
+      main.setCompanionMotion(true)
+      #expect(state.showsFlow(reduceMotion: false))
+      native.key = false
+      main.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+      #expect(!state.showsFlow(reduceMotion: false))
+      main.updateWorkspace(snapshot)
+      #expect(!state.showsFlow(reduceMotion: false))
+    }
   }
 }

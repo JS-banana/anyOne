@@ -7,7 +7,6 @@ struct WorkspaceError: Error, Equatable, Sendable {
   var detail: String? = nil
   static let alreadyRunning = Self(status: UInt32(AnyoneAlreadyRunning.rawValue))
   static let stopped = Self(status: UInt32(AnyoneStopped.rawValue))
-  static let missingTerminal = Self(status: UInt32(AnyoneMissingTerminalProfile.rawValue))
 
   var message: String {
     switch status {
@@ -16,6 +15,7 @@ struct WorkspaceError: Error, Equatable, Sendable {
     case AnyoneQueueFull.rawValue: "工作区忙，请重试"
     case AnyoneUnknownSession.rawValue, AnyoneWorkspaceNotFound.rawValue: "项目、预设或会话已不存在"
     case AnyoneMissingTerminalProfile.rawValue: "没有终端预设"
+    case AnyoneDirectoryUnverified.rawValue: "无法核实工作目录，请确认目录可访问且属于该项目。"
     case AnyoneProjectInUse.rawValue: "项目还有未关闭的会话"
     case AnyoneOldProcessRunning.rawValue: "原进程正在收尾，稍后再试"
     case AnyoneOldProcessUnavailable.rawValue: "无法确认原进程已退出，稍后再试"
@@ -41,10 +41,40 @@ struct WorkspaceError: Error, Equatable, Sendable {
 enum WorkspaceOutcome: Equatable, Sendable {
   case done
   case project(Int64)
+  case directory(WorkspaceLaunchDirectory)
   case profile(Int64)
   case session(UUID)
+  case launchReview(UInt64, LaunchReview)
+  case rebuildTerminal(UInt64)
+  case recovery(WorkspaceRecoveryPlan)
   case changes(Int64, WorkspaceGitChanges?)
   case history([WorkspaceHistoryRow])
+}
+
+struct WorkspaceLaunchDirectory: Equatable, Sendable {
+  let request: UInt64
+  let worktree: String?
+  let branch: String?
+}
+
+struct LaunchReview: Equatable, Sendable {
+  let agent: String
+  let risks: UInt32
+  let recovery: UUID?
+
+  static func effects(_ risks: UInt32, for agent: String) -> String {
+    [
+      (ANYONE_LAUNCH_BYPASS, "跳过工具权限确认"),
+      (ANYONE_LAUNCH_NO_SANDBOX, "关闭命令沙箱"),
+      (ANYONE_LAUNCH_NO_PROMPT, "不再询问是否执行命令"),
+      (ANYONE_LAUNCH_AUTO_REVIEW, "使用自动审批模式"),
+      (ANYONE_LAUNCH_TRUST_HOOKS, "跳过钩子信任检查"),
+      (ANYONE_LAUNCH_TRUST_PROJECT, agent == "claude" ? "跳过工作区信任确认" : "信任项目本地文件"),
+      (ANYONE_LAUNCH_ACCEPT_EDITS, "自动接受文件编辑"),
+      (ANYONE_LAUNCH_ALLOW_TOOLS, "预先允许指定工具操作"),
+    ].compactMap { flag, text in risks & UInt32(flag) != 0 ? text : nil }
+      .joined(separator: "，")
+  }
 }
 
 enum WorkspaceDiagnostic: Sendable {
@@ -52,9 +82,14 @@ enum WorkspaceDiagnostic: Sendable {
   case storeRebuilt, daemonDisconnected
 }
 
-struct WorkspaceNotification: Sendable {
+struct WorkspaceNotificationTarget: Equatable, Sendable {
   let session: UUID
+  let runUS: Int64
   let subcall: UInt64?
+}
+
+struct WorkspaceNotification: Sendable {
+  let target: WorkspaceNotificationTarget
   let title: String
   let body: String
 }
@@ -122,9 +157,24 @@ final class WorkspaceCallbacks: Sendable {
       if borrowed.status == UInt32(AnyoneOk.rawValue) {
         switch borrowed.outcome {
         case UInt32(AnyoneWorkspaceProject.rawValue): result = .success(.project(borrowed.row_id))
+        case AnyoneWorkspaceDirectory.rawValue:
+          result = .success(
+            .directory(
+              .init(
+                request: borrowed.request, worktree: copy(borrowed.worktree),
+                branch: copy(borrowed.branch))))
         case UInt32(AnyoneWorkspaceProfile.rawValue): result = .success(.profile(borrowed.row_id))
         case UInt32(AnyoneWorkspaceSessionId.rawValue):
           result = .success(.session(UUID(uuid: borrowed.uuid.bytes)))
+        case AnyoneWorkspaceLaunchReview.rawValue:
+          result = .success(
+            .launchReview(
+              borrowed.request,
+              LaunchReview(
+                agent: copy(borrowed.launch_agent) ?? "", risks: borrowed.launch_risks,
+                recovery: borrowed.has_uuid ? UUID(uuid: borrowed.uuid.bytes) : nil)))
+        case AnyoneWorkspaceRecoveryPlan.rawValue:
+          result = .success(.recovery(WorkspaceRecoveryPlan(borrowed.recovery)))
         case UInt32(AnyoneWorkspaceChanges.rawValue):
           result = .success(
             .changes(borrowed.row_id, borrowed.changes.map { WorkspaceGitChanges($0.pointee) }))
@@ -136,6 +186,8 @@ final class WorkspaceCallbacks: Sendable {
                 .map(WorkspaceHistoryRow.init)))
         default: result = .success(.done)
         }
+      } else if borrowed.status == AnyoneMissingTerminalProfile.rawValue {
+        result = .success(.rebuildTerminal(borrowed.request))
       } else {
         result = .failure(
           WorkspaceError(status: borrowed.status, detail: copy(borrowed.error_detail)))
@@ -148,14 +200,13 @@ final class WorkspaceCallbacks: Sendable {
     case UInt32(AnyoneWorkspaceDaemonDisconnected.rawValue):
       copied = .diagnostic(.daemonDisconnected)
     case UInt32(AnyoneWorkspaceNotification.rawValue):
-      guard borrowed.has_uuid, let title = copy(borrowed.notification_title),
-        let body = copy(borrowed.notification_body)
+      guard borrowed.has_uuid, borrowed.notification_run_us > 0,
+        let title = copy(borrowed.notification_title), let body = copy(borrowed.notification_body)
       else { return }
-      copied = .notification(
-        WorkspaceNotification(
-          session: UUID(uuid: borrowed.uuid.bytes),
-          subcall: borrowed.notification_subcall_id == 0 ? nil : borrowed.notification_subcall_id,
-          title: title, body: body))
+      let target = WorkspaceNotificationTarget(
+        session: UUID(uuid: borrowed.uuid.bytes), runUS: borrowed.notification_run_us,
+        subcall: borrowed.notification_subcall_id == 0 ? nil : borrowed.notification_subcall_id)
+      copied = .notification(WorkspaceNotification(target: target, title: title, body: body))
     case UInt32(AnyoneWorkspaceSubcallLog.rawValue):
       guard let log = borrowed.subcall_log.flatMap({ WorkspaceSubcallLog($0.pointee) }) else {
         return
@@ -178,7 +229,7 @@ final class WorkspaceCallbacks: Sendable {
   }
 }
 
-private let onWorkspaceEvent:
+let onWorkspaceEvent:
   @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<AnyoneWorkspaceEvent>?) -> Void = {
     ctx, event in
     guard let ctx, let event else { return }
@@ -231,6 +282,8 @@ final class WorkspaceHandle: @unchecked Sendable {
       switch command {
       case .addProject(let path):
         withTerminalText(path) { anyone_workspace_add_project(raw, $0, &request) }
+      case .validateDirectory(let project, let cwd):
+        withTerminalText(cwd) { anyone_workspace_validate_directory(raw, project, $0, &request) }
       case .removeProject(let id): anyone_workspace_remove_project(raw, id, &request)
       case .refreshGit(let projects):
         projects.withUnsafeBufferPointer {
@@ -238,8 +291,15 @@ final class WorkspaceHandle: @unchecked Sendable {
         }
       case .cachedChanges(let id): anyone_workspace_cached_changes(raw, id, &request)
       case .listChanges(let id): anyone_workspace_list_changes(raw, id, &request)
+      case .checkChange(let id, let revision, let path):
+        path.withUnsafeBufferPointer {
+          anyone_workspace_check_change(raw, id, revision, $0.baseAddress, $0.count, &request)
+        }
       case .listHistory(let project, let filter):
         withTerminalText(filter) { anyone_workspace_list_history(raw, project ?? 0, $0, &request) }
+      case .inspectRecovery(let run):
+        anyone_workspace_inspect_recovery(
+          raw, AnyoneFinishedRun(uuid: uuid(run.id), started_us: run.startedUS), &request)
       case .reopenSession(let id):
         if let id {
           withUnsafePointer(to: uuid(id)) { anyone_workspace_reopen_session(raw, $0, &request) }
@@ -259,18 +319,19 @@ final class WorkspaceHandle: @unchecked Sendable {
           anyone_workspace_create_session(raw, project, $0, profile, &request)
         }
       case .createPickedSession(
-        let project, let cwd, let profile, let revision, let model, let effort):
+        let project, let cwd, let profile, let revision, let model, let effort, let directoryRequest
+      ):
         withTerminalText(cwd ?? "") { cwd in
           withTerminalText(model) { model in
             withTerminalText(effort) { effort in
               anyone_workspace_create_picked_session(
-                raw, project, cwd, profile, revision, model, effort, &request)
+                raw, project, cwd, profile, revision, directoryRequest, model, effort, &request)
             }
           }
         }
-      case .createTerminal(let project, let cwd, let rebuild):
+      case .createTerminal(let project, let cwd):
         withTerminalText(cwd ?? "") {
-          anyone_workspace_create_terminal(raw, project, $0, rebuild, &request)
+          anyone_workspace_create_terminal(raw, project, $0, &request)
         }
       case .focus(let id, let recover):
         if recover {
@@ -279,6 +340,8 @@ final class WorkspaceHandle: @unchecked Sendable {
           anyone_workspace_focus_existing_at(raw, uuid(id), eventTime, &request)
         }
       case .confirmRecovery(let id): anyone_workspace_confirm_recovery(raw, uuid(id), &request)
+      case .resolveLaunch(let proposal, let accept):
+        anyone_workspace_resolve_launch(raw, proposal, accept, &request)
       case .restartDaemon(let generation, let aliveSessions):
         anyone_workspace_restart_daemon(raw, generation, aliveSessions, &request)
       case .setVisible(let id, let visible):
@@ -295,8 +358,20 @@ final class WorkspaceHandle: @unchecked Sendable {
         withTerminalText(title) { anyone_workspace_rename_session(raw, uuid(id), $0, &request) }
       case .setAppActive(let active):
         anyone_workspace_set_app_active_at(raw, active, eventTime, &request)
+      case .setReader(let reading):
+        if let reading {
+          withUnsafePointer(
+            to: AnyoneReading(
+              uuid: uuid(reading.id), core_id: reading.coreID ?? 0, run_us: reading.runUS,
+              version: reading.version)
+          ) { anyone_workspace_set_reader_at(raw, $0, eventTime, &request) }
+        } else {
+          anyone_workspace_set_reader_at(raw, nil, eventTime, &request)
+        }
       case .setSubcallAlerts(let enabled):
         anyone_workspace_set_subcall_alerts(raw, enabled, &request)
+      case .readSubcallWarning(let parent, let run, let call, let version):
+        anyone_workspace_read_subcall_warning(raw, uuid(parent), run, call, version, &request)
       case .setCompanion(let enabled, let threshold, let reminders):
         anyone_workspace_set_companion(
           raw, enabled, threshold, reminders.breaks, reminders.recap, &request)
@@ -325,11 +400,14 @@ final class WorkspaceHandle: @unchecked Sendable {
 final class WorkspaceRuntime {
   enum Command: Sendable {
     case addProject(String)
+    case validateDirectory(projectID: Int64, cwd: String)
     case removeProject(Int64)
     case refreshGit([Int64])
     case cachedChanges(Int64)
     case listChanges(Int64)
+    case checkChange(Int64, UInt64, [UInt8])
     case listHistory(preferredProject: Int64?, filter: String)
+    case inspectRecovery(WorkspaceSnapshot.FinishedRun)
     case reopenSession(UUID?)
     case addProfile(String)
     case updateProfile(Int64, LaunchProfileForm.Field, String)
@@ -338,10 +416,11 @@ final class WorkspaceRuntime {
     case createSession(projectID: Int64, cwd: String? = nil, profileID: Int64)
     case createPickedSession(
       projectID: Int64, cwd: String?, profileID: Int64, revision: UInt64, model: String,
-      effort: String)
-    case createTerminal(projectID: Int64, cwd: String?, rebuildIfMissing: Bool = false)
+      effort: String, directoryRequest: UInt64 = 0)
+    case createTerminal(projectID: Int64, cwd: String?)
     case focus(UUID, recoverIfDormant: Bool)
     case confirmRecovery(UUID)
+    case resolveLaunch(UInt64, Bool)
     case restartDaemon(generation: UInt64, aliveSessions: Int)
     case setVisible(UUID, Bool)
     case setAutoArchive(Bool)
@@ -349,7 +428,9 @@ final class WorkspaceRuntime {
     case closeSession(UUID)
     case renameSession(UUID, String)
     case setAppActive(Bool)
+    case setReader(WorkspaceSnapshot.Reading?)
     case setSubcallAlerts(Bool)
+    case readSubcallWarning(parent: UUID, run: Int64, call: UInt64, version: UInt64)
     case setWindowVisible(Bool)
     case setCompanion(Bool, UInt8, CompanionReminders)
     case companionRecapShown(UInt32)
@@ -371,6 +452,7 @@ final class WorkspaceRuntime {
   var terminalEvent: ((WorkspaceIO.Event) -> Void)?
   private(set) var daemonIncompatible = false
   var onDaemonCompatibilityChanged: (() -> Void)?
+  var onLaunchReview: ((LaunchReview, @escaping @MainActor (Bool) -> Void) -> Void)?
   var onDiagnostic: ((WorkspaceDiagnostic) -> Void)?
   var onNotification: ((WorkspaceNotification) -> Void)?
   var onSubcallLog: ((WorkspaceSubcallLog) -> Void)?
@@ -427,13 +509,38 @@ final class WorkspaceRuntime {
 
   func removeObserver(_ id: UUID) { observers.removeValue(forKey: id) }
 
+  // Unlike a normal selection, a notification can wait for the first List.
+  // Keep its command ID so a newer interaction can withdraw just this visit.
+  func visitNotification(
+    _ target: WorkspaceNotificationTarget,
+    completed: @escaping @MainActor @Sendable (UInt64, Bool) -> Void
+  ) -> UInt64? {
+    guard let handle else { return nil }
+    var request: UInt64 = 0
+    let status = anyone_workspace_visit_notification_at(
+      handle.raw, AnyoneUuid(bytes: target.session.uuid), target.runUS, target.subcall ?? 0,
+      anyone_workspace_event_time(), &request)
+    guard status == AnyoneOk.rawValue else { return nil }
+    let id = request
+    pending[id] = { result in
+      completed(id, (try? result.get()) == .done)
+    }
+    return id
+  }
+
+  func withdrawNotification(_ visit: UInt64) {
+    guard let handle else { return }
+    var request: UInt64 = 0
+    _ = anyone_workspace_withdraw_notification(handle.raw, visit, &request)
+  }
+
   func submit(_ command: Command, completion: Completion? = nil) {
     guard let handle else {
       completion?(.failure(.stopped))
       return
     }
     switch command {
-    case .focus, .setAppActive:
+    case .focus, .setAppActive, .setReader, .readSubcallWarning, .setWindowVisible, .setVisible:
       // The FFI call only enqueues. Post these events before IO can deliver
       // later activity with a timestamp between the UI event and enqueue.
       let (status, request) = handle.enqueue(command, eventTime: anyone_workspace_event_time())
@@ -475,6 +582,7 @@ final class WorkspaceRuntime {
     self.handle = nil
     terminalEvent = nil
     onDaemonCompatibilityChanged = nil
+    onLaunchReview = nil
     observers.removeAll()
     onDiagnostic = nil
     onNotification = nil
@@ -530,7 +638,23 @@ final class WorkspaceRuntime {
     case .systemMetrics(let metrics):
       snapshot?.system = metrics
       onSystemMetrics?(metrics)
-    case .result(let id, let outcome): pending.removeValue(forKey: id)?(outcome)
+    case .result(let id, let outcome):
+      let completion = pending.removeValue(forKey: id)
+      // Creation decisions belong to the originating window selection.
+      // Recovery still follows the selected session's focus request.
+      if case .success(.launchReview(_, let review)) = outcome, review.recovery != nil,
+        let onLaunchReview
+      {
+        onLaunchReview(review) { [weak self] approved in
+          guard let self else {
+            completion?(.failure(.stopped))
+            return
+          }
+          self.submit(.resolveLaunch(id, approved), completion: completion)
+        }
+      } else {
+        completion?(outcome)
+      }
     case .diagnostic(let diagnostic): onDiagnostic?(diagnostic)
     case .notification(let notification): onNotification?(notification)
     case .subcallLog(let log): onSubcallLog?(log)

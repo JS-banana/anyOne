@@ -39,6 +39,53 @@ fn dormant_record(
 }
 
 #[test]
+fn cold_recovery_checks_the_saved_arguments_and_expires_a_superseded_review() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let mut db = store::Store::open_at(&f.home).unwrap().0;
+    let mut agy = db
+        .load()
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| p.id == 3)
+        .unwrap();
+    agy.fields.launch.extra_args_json = r#"["--dangerously-skip-permissions"]"#.into();
+    db.update_profile(3, &agy.fields).unwrap();
+    let original = dormant_record(&f, &f.project, 3, None, None);
+    db.archive_session(model::uuid_text(&original), 10).unwrap();
+    agy.fields.launch.extra_args_json = "[]".into();
+    db.update_profile(3, &agy.fields).unwrap();
+    drop(db);
+    let other = dormant_record(&f, &f.project, 3, None, None);
+    f.warm();
+    let mut client = f.open();
+    let open = client.workspace.reopen_session(Some(original)).unwrap();
+    assert_eq!(client.result(open).unwrap(), Outcome::Session(original));
+    let request = client.workspace.focus(original).unwrap();
+    let warning = Outcome::LaunchReview {
+        agent: crate::agents::AgentKind::Agy,
+        risks: crate::ffi::ANYONE_LAUNCH_BYPASS,
+        recovery: Some(original),
+    };
+    assert_eq!(client.result(request).unwrap(), warning);
+    assert_eq!(row(&f.home, original).state, "Dormant");
+    let select = client
+        .workspace
+        .focus_existing_at(other, Instant::now())
+        .unwrap();
+    client.result(select).unwrap();
+    let stale = client.workspace.resolve_launch(request, true).unwrap();
+    assert!(matches!(client.result(stale), Err(Error::Invalid)));
+    assert!(remote_list(&f.home).is_empty());
+    let request = client.workspace.focus(original).unwrap();
+    assert_eq!(client.result(request).unwrap(), warning);
+    let yes = client.workspace.resolve_launch(request, true).unwrap();
+    assert_eq!(client.result(yes).unwrap(), Outcome::Done);
+    assert_eq!(remote_list(&f.home)[0].uuid, original);
+}
+
+#[test]
 fn activity_focus_after_reconciliation_does_not_start_a_dormant_session() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
@@ -106,6 +153,89 @@ fn focus_waits_without_signalling_the_original_process_and_retries_after_exit() 
 }
 
 #[test]
+fn dead_leader_with_a_live_worker_blocks_recovery_until_the_worker_exits() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut root = Process::new("/bin/sleep")
+        .arg("60")
+        .env_clear()
+        .spawn()
+        .unwrap();
+    let pid = root.id();
+    let started = crate::observe::start_time(pid as i32).unwrap().unwrap();
+    let uuid = dormant_record(&f, &f.project, 1, Some((pid, started)), None);
+    store::Store::open_at(&f.home)
+        .unwrap()
+        .0
+        .record_dispatch(
+            model::uuid_text(&uuid),
+            model::dispatch_time().unwrap(),
+            None,
+        )
+        .unwrap();
+    let mut worker = crate::test_support::session_marker_child(model::uuid_text(&uuid));
+    eventually(|| {
+        crate::observe::session_workers(
+            &std::collections::HashSet::from([uuid]),
+            &Default::default(),
+        )
+        .is_ok_and(|found| found.contains_key(&uuid))
+    });
+    root.kill().unwrap();
+    root.wait().unwrap();
+
+    let mut client = f.open();
+    client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Dormant));
+    let focus = client.workspace.focus(uuid).unwrap();
+    let result = client.result(focus);
+    assert!(worker.try_wait().unwrap().is_none());
+    assert!(
+        remote_list(&f.home).is_empty(),
+        "a surviving task still owns the UUID"
+    );
+    assert!(matches!(result, Err(Error::OldProcessRunning)));
+    let saved = row(&f.home, uuid);
+    assert_eq!((saved.pid, saved.started), (Some(pid), Some(started)));
+
+    drop(worker.stdin.take());
+    assert!(worker.wait().unwrap().success());
+    let retry = client.workspace.focus(uuid).unwrap();
+    assert_eq!(client.result(retry).unwrap(), Outcome::Done);
+    let restored = remote_list(&f.home);
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].uuid, uuid);
+    let again = client.workspace.focus(uuid).unwrap();
+    assert_eq!(client.result(again).unwrap(), Outcome::Done);
+    let after = remote_list(&f.home);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].pid, restored[0].pid);
+}
+
+#[test]
+fn a_recycled_leader_pid_does_not_block_recovery_or_receive_a_signal() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut unrelated = Process::new("/bin/sleep")
+        .arg("60")
+        .env_clear()
+        .spawn()
+        .unwrap();
+    let pid = unrelated.id();
+    let started = crate::observe::start_time(pid as i32).unwrap().unwrap();
+    let uuid = dormant_record(&f, &f.project, 1, Some((pid, started - 1)), None);
+    let mut client = f.open();
+    let focus = client.workspace.focus(uuid).unwrap();
+    let result = client.result(focus);
+    assert!(unrelated.try_wait().unwrap().is_none());
+    unrelated.kill().unwrap();
+    unrelated.wait().unwrap();
+    assert_eq!(result.unwrap(), Outcome::Done);
+    assert_eq!(remote_list(&f.home)[0].uuid, uuid);
+}
+
+#[test]
 fn recovery_without_fingerprint_waits_for_the_session_marker() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
@@ -154,7 +284,104 @@ fn recovery_without_fingerprint_waits_for_the_session_marker() {
 }
 
 #[test]
-fn unreadable_transcript_and_rejected_replacement_keep_the_binding() {
+fn cold_legacy_binding_does_not_read_an_exec_rollout_or_create_a_checkpoint() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let vendor = "01234567-89ab-4cde-8abc-0123456789ab";
+    let path = f
+        .home
+        .join(format!(".codex/sessions/rollout-old-{vendor}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = path.with_extension("saved");
+    let header = |source: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type":"session_meta", "payload":{"id":vendor,"cwd":f.project,"source":source}
+            })
+        )
+    };
+    fs::write(&original, header("cli")).unwrap();
+    fs::write(
+        &path,
+        format!(
+            "{}{}\n",
+            header("exec"),
+            serde_json::json!({
+                "type":"event_msg","payload":{"type":"user_message","message":"unrelated exec"}
+            })
+        ),
+    )
+    .unwrap();
+    let uuid = dormant_record(&f, &f.project, 2, None, Some((vendor, &path)));
+    f.warm();
+    let mut client = f.open();
+    client.snapshot(|s| s.daemon_alive_sessions_valid);
+    let focus = client.workspace.focus(uuid).unwrap();
+    assert!(matches!(client.result(focus), Err(Error::Launch(_))));
+    drop(client);
+    let saved = store::Store::open_at(&f.home).unwrap().0.load().unwrap();
+    assert_eq!(saved.sessions[0].title, None);
+    assert!(!saved.transcripts.contains_key(model::uuid_text(&uuid)));
+    fs::rename(&original, &path).unwrap();
+    let mut client = f.open();
+    let retry = client.workspace.focus(uuid).unwrap();
+    assert_eq!(client.result(retry).unwrap(), Outcome::Done);
+    assert_eq!(remote_list(&f.home)[0].uuid, uuid);
+}
+
+#[test]
+fn doubtful_rollouts_never_replace_the_original_conversation() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let vendor = "01234567-89ab-4cde-8abc-0123456789ab";
+    let path = f
+        .home
+        .join(format!(".codex/sessions/rollout-saved-{vendor}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let header = |id: &str, cwd: &Path, source: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type":"session_meta", "payload":{"id": id,"cwd":cwd,"source": source}
+            })
+        )
+    };
+    let record = header(vendor, &f.project, "cli");
+    fs::write(&path, &record).unwrap();
+    let uuid = dormant_record(&f, &f.project, 2, None, Some((vendor, &path)));
+    let compressed = path.with_extension("jsonl.zst");
+    fs::rename(&path, &compressed).unwrap();
+    f.warm();
+    let mut client = f.open();
+    for content in [
+        None,
+        Some(String::new()),
+        Some(header(vendor, &f.project, "exec")),
+        Some(header(vendor, &f.home, "cli")),
+        Some(header("other", &f.project, "cli")),
+        Some("{partial".into()),
+    ] {
+        if let Some(data) = content {
+            fs::write(&path, data).unwrap();
+        }
+        let focus = client.workspace.focus(uuid).unwrap();
+        assert!(matches!(client.result(focus), Err(Error::Launch(_))));
+        assert!(remote_list(&f.home).is_empty());
+        let db = db(&f.home);
+        assert_eq!(db.query_row(
+            "SELECT count(*) FROM sessions WHERE id=?1 AND state='Dormant' AND vendor_session_id=?2 AND transcript_path=?3 AND reset_vendor_on_spawn=0",
+            (model::uuid_text(&uuid), vendor, path.to_str().unwrap()), |r| r.get::<_, i64>(0)
+        ).unwrap(), 1);
+    }
+    fs::rename(compressed, &path).unwrap();
+    let focus = client.workspace.focus(uuid).unwrap();
+    assert_eq!(client.result(focus).unwrap(), Outcome::Done);
+    assert_eq!(remote_list(&f.home)[0].uuid, uuid);
+}
+
+#[test]
+fn unreadable_and_missing_transcripts_keep_the_binding() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
     let vendor = "01234567-89ab-4cde-8abc-0123456789ab";
@@ -187,12 +414,16 @@ fn unreadable_transcript_and_rejected_replacement_keep_the_binding() {
     assert!(remote_list(&f.home).is_empty());
 
     fs::remove_file(&path).unwrap();
-    let binary = f.bin.join("codex");
-    fs::remove_file(&binary).unwrap();
     let attempt = client.workspace.focus(uuid).unwrap();
-    assert!(matches!(client.result(attempt), Err(Error::Runtime(_))));
+    assert!(matches!(
+        client.result(attempt),
+        Err(Error::Launch(LaunchError::TranscriptAccess(
+            std::io::ErrorKind::NotFound
+        )))
+    ));
     assert_eq!(row(&f.home, uuid).state, "Dormant");
     assert_eq!(stored(), original);
+    assert!(remote_list(&f.home).is_empty());
 }
 
 #[test]
@@ -200,11 +431,18 @@ fn dormant_focus_starts_only_the_selected_uuid_with_saved_or_zero_round_argument
     let daemon = RealDaemon::new();
     let f = Fixture::new(daemon.home());
     let vendor = "01234567-89ab-4cde-8abc-0123456789ab";
-    let transcript = f.home.join(".claude/projects/project/claude-session.jsonl");
+    let transcript = f
+        .home
+        .join(format!(".claude/projects/project/{vendor}.jsonl"));
     fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-    let empty = f.home.join("empty-rollout.jsonl");
-    fs::write(&transcript, b"saved session\n").unwrap();
-    fs::write(&empty, b"").unwrap();
+    fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"user","sessionId":vendor,"cwd":f.project})
+        ),
+    )
+    .unwrap();
     for agent in ["claude", "codex"] {
         script(
             &f.bin.join(agent),
@@ -216,7 +454,7 @@ fn dormant_focus_starts_only_the_selected_uuid_with_saved_or_zero_round_argument
     }
     f.warm();
     let resume = dormant_record(&f, &f.project, 1, None, Some((vendor, &transcript)));
-    let zero = dormant_record(&f, &f.project, 2, None, Some((vendor, &empty)));
+    let zero = dormant_record(&f, &f.project, 2, None, None);
     let missing = dormant_record(&f, &f.project.join("removed"), 1, None, None);
     // Exercise recovery without a tap even when Cargo built one alongside anyoned.
     let daemon_dir = f.home.join("daemon-fixture");
@@ -390,9 +628,11 @@ fn rejected_spawn_after_daemon_replacement_still_reconciles() {
     });
     let (initial, ..) = client.snapshot(|s| session(s, existing).is_some());
     let project = session(&initial, existing).unwrap().project_id;
+    // Directory validation now precedes Spawn. Use a valid directory so
+    // the replacement daemon's explicit rejection above is still exercised.
     let (create, uuid) = client
         .workspace
-        .create_session(project, f.project.join("missing"), 1)
+        .create_session(project, f.project.clone(), 1)
         .unwrap();
     assert!(matches!(
         client.result(create),
@@ -581,12 +821,18 @@ fn submitted_spawn_losing_reply_stays_starting_until_list_proves_the_outcome() {
         let listener = bind(&f.home);
         let reconnect = listener.try_clone().unwrap();
         let (continue_list, after_check) = mpsc::channel();
+        let (submitted, in_flight) = mpsc::channel();
+        let (release, released) = mpsc::channel();
         let peer = thread::spawn(move || {
             let mut conn = accepted(listener, protocol::VERSION, 0);
             empty_list(&mut conn);
             let Request::Spawn { uuid, .. } = request(&mut conn).unwrap() else {
                 panic!("expected Spawn")
             };
+            submitted.send(()).unwrap();
+            // Do not acknowledge or disconnect until a state command has
+            // completed. Bound the wait even on a broken implementation.
+            let _ = released.recv_timeout(Duration::from_secs(3));
             drop(conn);
             let mut conn = accepted(reconnect, protocol::VERSION, u32::from(exists));
             after_check.recv_timeout(WAIT).unwrap();
@@ -628,6 +874,16 @@ fn submitted_spawn_losing_reply_stays_starting_until_list_proves_the_outcome() {
             .workspace
             .create_session(project, f.project.clone(), 1)
             .unwrap();
+        in_flight.recv_timeout(WAIT).unwrap();
+        let start = Instant::now();
+        let visible = client.workspace.set_window_visible(false).unwrap();
+        assert_eq!(client.result(visible).unwrap(), Outcome::Done);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "blocked by Spawn for {elapsed:?}"
+        );
+        release.send(()).unwrap();
         assert!(matches!(client.result(command), Err(Error::SpawnUncertain)));
         let waiting = row(&f.home, uuid);
         assert_eq!(waiting.state, "Starting");
@@ -652,6 +908,72 @@ fn submitted_spawn_losing_reply_stays_starting_until_list_proves_the_outcome() {
         drop(client);
         peer.join().unwrap();
     }
+}
+
+#[test]
+fn silent_spawn_expires_and_a_late_success_can_only_return_via_list() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    f.warm();
+    let listener = bind(&f.home);
+    let mut client = f.open();
+    let mut peer = accepted(listener, protocol::VERSION, 0);
+    empty_list(&mut peer);
+    let project = client.project(&f.project);
+    let (create, uuid) = client
+        .workspace
+        .create_session(project, f.project.clone(), 1)
+        .unwrap();
+    let Some(Request::Spawn { request_id, .. }) = request(&mut peer) else {
+        panic!("expected Spawn")
+    };
+    // Keep this socket open. No reply, failure or other IO wakes the driver.
+    assert!(matches!(client.result(create), Err(Error::SpawnUncertain)));
+    assert_eq!(row(&f.home, uuid).state, "Starting");
+    let Some(Request::List {
+        request_id: checking,
+    }) = request(&mut peer)
+    else {
+        panic!("missing uncertainty check")
+    };
+    reply(
+        &mut peer,
+        Wire::Spawned {
+            request_id,
+            uuid,
+            pid: std::process::id() as i32,
+        },
+    );
+    reply(
+        &mut peer,
+        Wire::Error {
+            request_id: checking,
+            code: ErrorCode::Busy,
+            message: String::new(),
+        },
+    );
+    let focus = client.workspace.focus(uuid).unwrap();
+    assert_eq!(client.result(focus).unwrap(), Outcome::Done);
+    let (waiting, ..) = client.snapshot(|s| s.focused == Some(uuid));
+    assert!(session(&waiting, uuid).unwrap().core_id.is_none());
+    list(&mut peer, vec![live(uuid)]);
+    let (new_id, target) = reconciliation::attachment(&mut peer);
+    assert_eq!(target, uuid);
+    assert_ne!(new_id, request_id);
+    reconciliation::attached(&mut peer, new_id, uuid, 0);
+    let (restored, ..) = client.snapshot(|s| session(s, uuid).is_some_and(|r| r.core_id.is_some()));
+    assert_eq!(
+        session(&restored, uuid).unwrap().core_id,
+        Some(u64::from(new_id))
+    );
+    assert!(
+        client
+            .workspace
+            .runtime()
+            .screen_text(u64::from(request_id))
+            .is_err()
+    );
+    assert_eq!(row(&f.home, uuid).pid, Some(std::process::id()));
 }
 
 #[test]
@@ -742,10 +1064,12 @@ fn incomplete_scan_requires_confirmation_for_a_previously_dispatched_session() {
     assert!(remote_list(&f.home).is_empty());
     state.scan_session = |_| Ok(SessionProcess::Incomplete);
     state.tick_recovery();
+    finish_test_launch(&mut state);
     assert_eq!(remote_list(&f.home)[0].uuid, uuid);
 
     state.command(3, Action::Focus(never_dispatched, Instant::now()));
     state.tick_recovery();
+    finish_test_launch(&mut state);
     assert!(
         remote_list(&f.home)
             .iter()

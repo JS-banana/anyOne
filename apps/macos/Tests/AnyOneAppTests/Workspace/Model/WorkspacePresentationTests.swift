@@ -42,7 +42,9 @@ struct WorkspacePresentationTests {
     _ = NSApplication.shared
     let alert = MainWindow.daemonRestartAlert(aliveSessions: 3)
     #expect(alert.messageText == "更新守护进程？")
-    #expect(alert.informativeText == "将结束 3 个运行中的会话（Agent 进程会退出）。点开会话时会按原对话恢复。")
+    #expect(alert.informativeText.contains("将结束 3 个运行中的会话"))
+    #expect(alert.informativeText.contains("检查能否继续原对话"))
+    #expect(alert.informativeText.contains("重新选择预设"))
     #expect(alert.buttons.map(\.title) == ["取消", "更新"])
     #expect(alert.buttons.first?.keyEquivalent == "\r")
     #expect(alert.buttons.last?.hasDestructiveAction == true)
@@ -64,16 +66,16 @@ struct WorkspacePresentationTests {
   }
 
   @Test(arguments: [
-    (AnyoneStarting.rawValue, "启动中", 0xa3b0c4 as UInt32, false),
-    (AnyoneRunning.rawValue, "运行中", 0x78aaff as UInt32, false),
-    (AnyoneWaitingPermission.rawValue, "等你确认权限", 0xf4ac65 as UInt32, false),
-    (AnyoneWaitingQuestion.rawValue, "等你回答提问", 0xf4ac65 as UInt32, false),
-    (AnyoneWaitingAuth.rawValue, "等你登录", 0xf4ac65 as UInt32, false),
-    (AnyoneReady.rawValue, "就绪", 0x9acb84 as UInt32, false),
-    (AnyoneError.rawValue, "错误", 0xf38b89 as UInt32, false),
-    (AnyoneExited.rawValue, "已退出", 0x858c9c as UInt32, false),
-    (AnyoneDormant.rawValue, "休眠", 0x858c9c as UInt32, true),
-    (AnyoneClosing.rawValue, "关闭中", 0xa3b0c4 as UInt32, false),
+    (AnyoneStarting.rawValue, "启动中", 0xaab4c9 as UInt32, false),
+    (AnyoneRunning.rawValue, "运行中", 0x6ca6ff as UInt32, false),
+    (AnyoneWaitingPermission.rawValue, "等你确认权限", 0xf2b05e as UInt32, false),
+    (AnyoneWaitingQuestion.rawValue, "等你回答提问", 0xf2b05e as UInt32, false),
+    (AnyoneWaitingAuth.rawValue, "等你登录", 0xf2b05e as UInt32, false),
+    (AnyoneReady.rawValue, "就绪", 0x6bd69e as UInt32, false),
+    (AnyoneError.rawValue, "错误", 0xff858d as UInt32, false),
+    (AnyoneExited.rawValue, "已退出", 0x95a0b6 as UInt32, false),
+    (AnyoneDormant.rawValue, "休眠", 0x95a0b6 as UInt32, true),
+    (AnyoneClosing.rawValue, "关闭中", 0xaab4c9 as UInt32, false),
   ])
   func lifecyclePresentation(lifecycle: UInt32, text: String, rgb: UInt32, hollow: Bool) {
     let status = WorkspaceSessionStatus(lifecycle)
@@ -273,7 +275,9 @@ struct WorkspacePresentationTests {
     var ended = Session.make(title: "重构 IO 线程", lifecycle: AnyoneError.rawValue, exitSignal: 15)
     ended.finishedRunUS = 99
     ended.usage.observedModel = "opus"
-    let retained = try #require(AgentEnd(ended, calls: []))
+    let pending = try #require(AgentEnd(ended, calls: []))
+    #expect(!pending.canResume && pending.recovery.action == "正在检查…")
+    let retained = try #require(AgentEnd(ended, calls: [], recovery: .resume))
     #expect(!retained.showsPage && retained.canResume)
     #expect(retained.reason == "信号 15" && retained.model == "opus")
     ended.exitScreenEmpty = true
@@ -316,6 +320,30 @@ struct WorkspacePresentationTests {
     #expect(!WorkspacePresentation.isLive(Session.make(lifecycle: AnyoneDormant.rawValue)))
   }
 
+  @Test func adoptedSessionsDistinguishAttachmentFromChoosingANewPreset() {
+    var original = Session.make(coreID: 22)
+    original.replay = AnyoneReplayComplete.rawValue
+    original.adopted = true
+    let attached = WorkspacePresentation.banner(for: original)
+    #expect(attached?.text.contains("已接回原进程") == true)
+    #expect(attached?.recovery == nil)
+    var dormant = Session.make(lifecycle: AnyoneDormant.rawValue)
+    dormant.adopted = true
+    let cold = WorkspacePresentation.banner(for: dormant)
+    #expect(cold?.recovery == .choosePreset)
+    #expect(cold?.text.contains("原启动参数无法核实") == true)
+  }
+
+  @Test func liveErrorsStillShowTransientDeliveryFailures() {
+    let agent = Session.make(lifecycle: AnyoneError.rawValue, coreID: 41, lastError: "请求失败")
+    let ended = Session.make(lifecycle: AnyoneExited.rawValue, lastError: "已退出")
+    for notice in [TerminalNotice.inputFull, .inputRejected, .pasteUnavailable] {
+      #expect(WorkspacePresentation.banner(for: agent, notice: notice)?.text == notice.rawValue)
+      #expect(WorkspacePresentation.banner(for: ended, notice: notice)?.text == "已退出")
+    }
+    #expect(WorkspacePresentation.banner(for: agent)?.text == "请求失败")
+  }
+
   @Test func bannersRetainExitDetailsAndReportUnavailableSessions() {
     let exited = Session.make(lifecycle: AnyoneExited.rawValue, exitCode: 7)
     let signalled = Session.make(lifecycle: AnyoneExited.rawValue, exitSignal: 15)
@@ -332,11 +360,28 @@ struct WorkspacePresentationTests {
     let recoveryFailure = WorkspaceError(status: AnyoneOldProcessRunning.rawValue)
     #expect(
       WorkspacePresentation.banner(for: dormant, failure: recoveryFailure)
-        == .init(text: "原进程正在收尾，稍后再试", canRecover: true))
+        == .init(text: "原进程正在收尾，稍后再试", recovery: .retry))
+    let unverified = WorkspaceError(status: AnyoneLaunchError.rawValue)
+    #expect(WorkspacePresentation.banner(for: dormant, failure: unverified)?.recovery == .inspect)
     #expect(WorkspacePresentation.banner(for: displaced)?.text == "此会话已在其他窗口打开")
     #expect(
       WorkspacePresentation.banner(for: Session.make(), failure: error)?.text == error.message)
-    #expect(WorkspacePresentation.banner(for: Session.make()) == nil)
+    #expect(WorkspacePresentation.banner(for: Session.make())?.text == "正在连接，暂时无法输入")
+    #expect(WorkspacePresentation.banner(for: Session.make(coreID: 42)) == nil)
+  }
+
+  @Test func replayNoticeBelongsToTheCompletedAttachmentAndYieldsToFailures() {
+    var attached = Session.make(coreID: 31)
+    #expect(WorkspacePresentation.banner(for: attached) == nil)
+    attached.replay = AnyoneReplayComplete.rawValue
+    #expect(WorkspacePresentation.banner(for: attached) == .init(text: "已接回原进程", replayCoreID: 31))
+    attached.replay = AnyoneReplayTruncated.rawValue
+    #expect(
+      WorkspacePresentation.banner(for: attached) == .init(text: "已接回原进程，仅保留最近输出", replayCoreID: 31)
+    )
+    #expect(
+      WorkspacePresentation.banner(for: attached, notice: .disconnected)?.text
+        == TerminalNotice.disconnected.rawValue)
   }
 
   @Test func exitedSessionKeepsExitAndCloseWhenReadbackFails() {
@@ -357,7 +402,7 @@ struct WorkspacePresentationTests {
         == .init(text: "已退出 · 退出码 7", closeAction: .archive))
     #expect(
       WorkspacePresentation.banner(for: dormant, notice: .detached)
-        == .init(text: "守护进程重启过，这个会话需要恢复", canRecover: true))
+        == .init(text: "守护进程重启过，这个会话需要恢复", recovery: .resume))
   }
 
   @Test func dormantBannerOffersExplicitRecoveryWhenTheOldProcessCannotBeConfirmed() {
@@ -366,7 +411,7 @@ struct WorkspacePresentationTests {
       lifecycle: AnyoneDormant.rawValue, lastError: reason, recoveryConfirmation: true)
     #expect(
       WorkspacePresentation.banner(for: dormant)
-        == .init(text: reason, canRecover: true, recoveryConfirmation: true))
+        == .init(text: reason, recovery: .confirm))
   }
 
   @Test(arguments: ["=", "+"])
@@ -451,26 +496,6 @@ struct WorkspacePresentationTests {
     #expect(alert.buttons.last?.keyEquivalent != "\r")
   }
 
-  @Test func alternateDirectoryMustResolveInsideTheProject() throws {
-    let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    let root = base.appending(path: "project")
-    let child = root.appending(path: "worktree")
-    let sibling = base.appending(path: "project-other")
-    let escape = root.appending(path: "outside")
-    let file = root.appending(path: "file")
-    let fm = FileManager.default
-    defer { try? fm.removeItem(at: base) }
-    try fm.createDirectory(at: child, withIntermediateDirectories: true)
-    try fm.createDirectory(at: sibling, withIntermediateDirectories: true)
-    try fm.createSymbolicLink(at: escape, withDestinationURL: sibling)
-    try Data().write(to: file)
-    #expect(MainWindow.subdirectory(child, of: root) == child.resolvingSymlinksInPath().path)
-    #expect(MainWindow.subdirectory(root, of: root) == nil)
-    #expect(MainWindow.subdirectory(sibling, of: root) == nil)
-    #expect(MainWindow.subdirectory(escape, of: root) == nil)
-    #expect(MainWindow.subdirectory(file, of: root) == nil)
-  }
-
   @MainActor @Test func activityPrioritizesWaitingSessionsWithoutWakingOtherWindows() {
     _ = NSApplication.shared
     let working = Session.make(projectID: 1, lifecycle: AnyoneRunning.rawValue)
@@ -485,9 +510,8 @@ struct WorkspacePresentationTests {
       sessions: [working, displaced, first, sleeping, second], runningCount: 1, focused: working.id,
       appActive: true)
     let sidebar = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [2], selected: first.id)
-    #expect(SidebarTrack.State.trunk(sidebar.groups[0].sessions) == .running)
-    #expect(SidebarTrack.State.trunk(sidebar.groups[1].sessions) == .waiting)
-    #expect(SidebarTrack.State.trunk([]) == .idle)
+    #expect(sidebar.bridge.map(\.status) == [.waiting, .waiting])
+    #expect(sidebar.bridge.map(\.detail) == ["1 项等你确认权限", "1 项等你回答提问"])
     #expect(sidebar.activity.working == [working.id])
     #expect(sidebar.activity.waiting == [first.id, second.id])
     #expect(sidebar.activity.badges.map(\.label) == ["2 待处理", "1 运行中"])
@@ -499,6 +523,8 @@ struct WorkspacePresentationTests {
     main.jumpToActivity()
     #expect(main.selection == second.id)
     #expect(main.visibleSessionIDs == [working.id, displaced.id, first.id, sleeping.id, second.id])
+    main.jumpToActivity()
+    #expect(main.selection == working.id)
     main.jumpToActivity()
     #expect(main.selection == first.id)
   }
@@ -615,7 +641,7 @@ struct WorkspacePresentationTests {
       projects: [.init(id: 1, name: "Project", root: "/tmp")], sessions: [row], appActive: true)
     let sidebar = WorkspaceSidebarContent(snapshot: snapshot, collapsed: [1])
     #expect(sidebar.activity.badges.map { $0.kind.rawValue } == expected)
-    #expect(sidebar.activityItems.map { $0.kind.rawValue } == Array(expected.prefix(1)))
+    #expect(sidebar.activityItems().map { $0.kind.rawValue } == Array(expected.prefix(1)))
   }
 
   @Test func foregroundAgentAndRunningChildrenContributeSeparateActivity() {
@@ -634,7 +660,7 @@ struct WorkspacePresentationTests {
     #expect(sidebar.activity.waiting == [row.id])
     #expect(sidebar.activity.completed == [unread.id])
     #expect(sidebar.activity.next == row.id)
-    #expect(sidebar.activityItems.map(\.id) == [row.id, unread.id, running.id])
+    #expect(sidebar.activityItems().map(\.id) == [row.id, unread.id, running.id])
   }
 
 }

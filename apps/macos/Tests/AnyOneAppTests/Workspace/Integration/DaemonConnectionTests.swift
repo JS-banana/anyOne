@@ -57,6 +57,22 @@ extension WorkspaceIntegrationTests {
       #expect(newID != oldID)
       #expect(view.hasUsableWorkspaceBinding && view.sessionNotice == nil)
       #expect(!visibleLabels(in: content).contains(TerminalNotice.disconnected.rawValue))
+      try await poll { self.visibleLabels(in: content).contains("已接回原进程") }
+      @MainActor func acknowledgement(_ view: NSView) -> NSButton? {
+        if let button = view as? NSButton, button.title == "知道了",
+          !button.isHiddenOrHasHiddenAncestor
+        {
+          return button
+        }
+        for child in view.subviews {
+          if let button = acknowledgement(child) { return button }
+        }
+        return nil
+      }
+      try #require(acknowledgement(content)).performClick(nil)
+      window.updateWorkspace(try #require(workspace.snapshot))
+      #expect(!visibleLabels(in: content).contains("已接回原进程"))
+      #expect(view.inputSession?.id == newID && view.acceptsWrites)
     }
   }
 

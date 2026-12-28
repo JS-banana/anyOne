@@ -134,16 +134,16 @@ struct SubcallTimelineView: View {
           }
         }
         .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(DesignTokens.Text.secondary.color)
         .padding(.bottom, 12)
 
         if timeline.items.isEmpty, timeline.status != .waiting {
           Text(hasLog ? "可切到「日志」查看调用输出。" : "这次调用也没有可查看的日志文件。")
-            .foregroundStyle(.secondary)
+            .foregroundStyle(DesignTokens.Text.secondary.color)
         }
         if timeline.omitted > 0 {
           Text("已省略 \(timeline.omitted) 条记录")
-            .foregroundStyle(.secondary)
+            .foregroundStyle(DesignTokens.Text.tertiary.color)
             .padding(.bottom, 10)
         }
         ForEach(timeline.items) { item in
@@ -161,36 +161,51 @@ struct SubcallTimelineView: View {
 private struct TimelineRow: View {
   let item: WorkspaceSubcallTimeline.Entry
   @State private var expanded = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     let reply = item.kind == .reply
     let preview = item.kind == .task || item.kind == .message
     VStack(alignment: .leading, spacing: 6) {
       Button {
-        expanded.toggle()
+        withAnimation(MotionTokens.animation(.disclosure, reduceMotion: reduceMotion)) {
+          expanded.toggle()
+        }
       } label: {
         HStack(spacing: 8) {
           Image(systemName: item.kind.symbol)
+            .font(.system(size: 11.5, weight: .medium))
             .frame(width: 16)
-            .foregroundStyle(reply ? Theme.success.color : Color.secondary)
+            .foregroundStyle(
+              reply ? DesignTokens.Semantic.success.color : DesignTokens.Text.secondary.color
+            )
             .accessibilityHidden(true)
           Text(item.kind.label)
             .fontWeight(.semibold)
-            .foregroundStyle(reply ? Theme.success.color : Color.primary)
+            .foregroundStyle(
+              reply ? DesignTokens.Semantic.success.color : DesignTokens.Text.primary.color)
           Spacer()
           if let result = item.result {
             Text(result)
-              .font(.system(size: 11))
-              .foregroundStyle(item.succeeded == false ? Theme.amber.color : Color.secondary)
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(
+                item.succeeded == false
+                  ? DesignTokens.Semantic.waiting.color : DesignTokens.Text.secondary.color)
           }
-          Image(systemName: expanded ? "chevron.up" : "chevron.down")
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(.secondary)
+          Image(systemName: "chevron.right")
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(DesignTokens.Text.tertiary.color)
+            .rotationEffect(.degrees(expanded ? 90 : 0))
+            .animation(
+              MotionTokens.animation(.disclosure, reduceMotion: reduceMotion), value: expanded
+            )
             .accessibilityHidden(true)
         }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
         .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
+      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.992))
       .accessibilityValue(expanded ? "已展开" : "已收起")
       .help(expanded ? "收起" : "展开查看完整记录")
       if preview || expanded {
@@ -199,11 +214,21 @@ private struct TimelineRow: View {
           .lineLimit(expanded ? nil : 2)
           .fixedSize(horizontal: false, vertical: true)
           .textSelection(.enabled)
-          .foregroundStyle(expanded ? Color.primary : Color.secondary)
-          .padding(.leading, 24)
+          .foregroundStyle(
+            expanded ? DesignTokens.Text.primary.color : DesignTokens.Text.secondary.color
+          )
+          .padding(.leading, 30)
+          .padding(.trailing, 6)
+          .clipped()
+          .transition(.opacity)
       }
     }
-    .padding(.vertical, 10)
-    .overlay(alignment: .top) { Divider() }
+    .padding(.vertical, 8)
+    .overlay(alignment: .top) {
+      Rectangle()
+        .fill(DesignTokens.Stroke.subtle.color)
+        .frame(height: 0.5)
+        .accessibilityHidden(true)
+    }
   }
 }

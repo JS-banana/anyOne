@@ -1,6 +1,6 @@
 use super::{
     AgentKind, MAX_TRANSCRIPT_LINE,
-    lines::{Batch, LineEvent, Lines},
+    lines::{Batch, LineEvent, Lines, Position},
 };
 use serde_json::Value;
 use std::ffi::c_void;
@@ -22,6 +22,10 @@ pub struct TitleScan {
 }
 
 impl TitleScan {
+    pub(crate) fn read_offset(&self, end: Position) -> u64 {
+        self.lines.read_offset(end)
+    }
+
     pub fn is_finished(&self) -> bool {
         self.finished
     }
@@ -29,21 +33,27 @@ impl TitleScan {
     /// Return a title once, when there is a complete qualifying line.
     /// Missing, unreadable and malformed transcripts are silently skipped.
     pub fn read(&mut self, kind: AgentKind, path: &Path) -> Option<String> {
-        self.read_bounded(kind, path, SCAN_LIMIT, None).result
+        self.read_bounded(
+            kind,
+            &super::checked_transcript(path).ok()?,
+            SCAN_LIMIT,
+            None,
+        )
+        .result
     }
 
     pub(crate) fn read_bounded(
         &mut self,
         kind: AgentKind,
-        path: &Path,
+        file: &std::fs::File,
         budget: u64,
         deadline: Option<Instant>,
     ) -> Batch<String> {
         if self.finished || kind == AgentKind::Shell {
             return Batch::default();
         }
-        let mut batch = self.lines.read(
-            path,
+        let mut batch = self.lines.read_file(
+            file,
             budget.min(SCAN_LIMIT - self.scanned),
             MAX_TRANSCRIPT_LINE,
             deadline,

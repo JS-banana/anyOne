@@ -32,10 +32,24 @@ enum AgentAppearance {
     return String(model.dropLast(suffix.count))
   }
 
-  static func sidebarSize(_ kind: String, compact: Bool) -> CGFloat {
-    // Solid marks fill more of the same square than the thin ribbon and spokes.
+  static func tint(_ kind: String) -> Theme.Tone {
+    switch kind {
+    case "claude": Theme.claude
+    case "codex": Theme.codex
+    case "agy": Theme.agy
+    case "pi": Theme.pi
+    default: Theme.shell
+    }
+  }
+
+  // Balance solid glyphs (Codex cloud, Pi) against open strokes while ensuring
+  // parent session marks (24pt tiled) clearly outweigh subcall marks (16pt untiled).
+  static func glyphSize(_ kind: String, in box: CGFloat) -> CGFloat {
     let solid = kind == "codex" || kind == "pi"
-    return compact ? (solid ? 13 : 14) : (solid ? 18 : 20)
+    if box >= 22 {
+      return (box * (solid ? 0.625 : 0.67)).rounded()
+    }
+    return (box * (solid ? 0.75 : 0.82)).rounded()
   }
 
   static func asset(_ kind: String) -> String {
@@ -55,8 +69,8 @@ enum AgentAppearance {
       return nil
     }
     icon.size = NSSize(width: 16, height: 16)
-    guard kind == "pi" || kind == "shell" else { return icon }
-    let ink = kind == "pi" ? Theme.pi.native : Theme.shell.native
+    guard kind != "codex" && kind != "agy" else { return icon }
+    let ink = tint(kind).native
     let colored = NSImage(size: icon.size, flipped: false) { rect in
       icon.draw(in: rect)
       ink.setFill()
@@ -71,14 +85,59 @@ enum AgentAppearance {
 struct AgentIcon: View {
   let agent: String
   let size: CGFloat
+  @Environment(\.colorSchemeContrast) private var contrast
 
   var body: some View {
-    Image(AgentAppearance.asset(agent), bundle: .module)
-      .renderingMode(agent == "shell" || agent == "pi" ? .template : .original)
+    let ink = AgentAppearance.tint(agent).color
+    let glyph = AgentAppearance.glyphSize(agent, in: size)
+    let increased = Theme.contrast(contrast) == .increased
+    return ZStack {
+      if size >= 22 {
+        let tile = RoundedRectangle(cornerRadius: (size * 0.25).rounded(), style: .continuous)
+        tile.fill(DesignTokens.Surface.iconTile.color)
+          .overlay {
+            if increased {
+              tile.strokeBorder(DesignTokens.Stroke.control.color, lineWidth: 0.75)
+            }
+          }
+      }
+      Image(AgentAppearance.asset(agent), bundle: .module)
+        .renderingMode(agent == "codex" || agent == "agy" ? .original : .template)
+        .resizable()
+        .scaledToFit()
+        .foregroundStyle(ink)
+        .frame(width: glyph, height: glyph)
+    }
+    .frame(width: size, height: size)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(AgentAppearance.name(agent))
+  }
+}
+
+/// Crisp vector git-branch mark matching One's refined 1.35pt node-and-arc geometry.
+struct GitBranchIcon: View {
+  var size: CGFloat = 11
+
+  var body: some View {
+    Image("GitBranchMark", bundle: .module)
+      .renderingMode(.template)
       .resizable()
       .scaledToFit()
-      .foregroundStyle(SidebarAppearance.tint(agent))
       .frame(width: size, height: size)
-      .accessibilityLabel(AgentAppearance.name(agent))
+      .accessibilityHidden(true)
+  }
+}
+
+/// Open `>_` terminal mark matching the optical stroke weight of `plus` and `ellipsis`.
+struct ShellActionIcon: View {
+  var size: CGFloat = 11.5
+
+  var body: some View {
+    Image("AgentShell", bundle: .module)
+      .renderingMode(.template)
+      .resizable()
+      .scaledToFit()
+      .frame(width: size, height: size)
+      .accessibilityHidden(true)
   }
 }

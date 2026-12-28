@@ -105,6 +105,11 @@ impl std::fmt::Debug for CopiedProfile {
 
 #[derive(Debug, PartialEq, Eq)]
 struct CopiedChanges {
+    revision: u64,
+    cwd: String,
+    worktree: String,
+    branch: String,
+    has_head: bool,
     total: usize,
     entries: Vec<(Vec<u8>, AnyoneGitChangeKind, u64, u64, bool, bool)>,
 }
@@ -120,13 +125,16 @@ struct CopiedHistoryRow {
     effort: Option<String>,
     created_at: i64,
     archived_at: i64,
-    starts_new: bool,
+    cwd: String,
+    recovery: AnyoneRecoveryPlan,
 }
 
 #[derive(Debug)]
 struct Session {
     id: AnyoneUuid,
     core: u64,
+    run_us: i64,
+    read_version: u64,
     profile: i64,
     visible: bool,
     strings: [Option<String>; 6],
@@ -146,6 +154,8 @@ struct CopiedSubcall {
     cpu_ns: u64,
     stdin: AnyoneSubcallStdin,
     warning: AnyoneSubcallWarning,
+    warning_keyword: Option<String>,
+    pending_warning: u64,
     strings: [Option<String>; 8],
 }
 
@@ -160,6 +170,7 @@ enum Seen {
         Option<AnyoneUuid>,
     ),
     Dirty(u64, bool),
+    Notification(Option<AnyoneUuid>, i64, u64, String, String),
     Changes(u64, i64, Option<CopiedChanges>),
     History(u64, Vec<CopiedHistoryRow>),
     SubcallLog(u64, AnyoneSubcallStream, bool, String, u32),
@@ -228,6 +239,8 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                         .map(|s| Session {
                             id: s.uuid,
                             core: s.core_id,
+                            run_us: s.run_us,
+                            read_version: s.read_version,
                             profile: s.profile_id,
                             visible: s.visible,
                             strings: [
@@ -256,6 +269,8 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                             cpu_ns: c.cpu_ns,
                             stdin: c.stdin_kind,
                             warning: c.warning,
+                            warning_keyword: read(c.warning_keyword),
+                            pending_warning: c.pending_warning,
                             strings: [
                                 read(c.agent_kind),
                                 read(c.model),
@@ -281,6 +296,11 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                     event.request,
                     event.row_id,
                     event.changes.as_ref().map(|list| CopiedChanges {
+                        revision: list.revision,
+                        cwd: read(list.cwd).unwrap(),
+                        worktree: read(list.worktree).unwrap(),
+                        branch: read(list.branch).unwrap(),
+                        has_head: list.has_head,
                         total: list.total_count,
                         entries: input(list.files, list.file_count)
                             .unwrap()
@@ -317,7 +337,8 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                         effort: read(row.effort),
                         created_at: row.created_at,
                         archived_at: row.archived_at,
-                        starts_new: row.starts_new_conversation,
+                        cwd: read(row.cwd).unwrap(),
+                        recovery: row.recovery,
                     })
                     .collect();
                 Seen::History(event.request, rows)
@@ -328,6 +349,13 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                 event.outcome,
                 event.row_id,
                 event.has_uuid.then_some(event.uuid),
+            ),
+            AnyoneWorkspaceEventKind::AnyoneWorkspaceNotification => Seen::Notification(
+                event.has_uuid.then_some(event.uuid),
+                event.notification_run_us,
+                event.notification_subcall_id,
+                read(event.notification_title).unwrap(),
+                read(event.notification_body).unwrap(),
             ),
             AnyoneWorkspaceEventKind::AnyoneWorkspaceSubcallTimeline => {
                 let view = &*event.subcall_timeline;
@@ -773,16 +801,29 @@ fn workspace_git_snapshot_and_one_shot_cached_and_fresh_lists() {
             assert_eq!(p, id);
             list
         };
+        let earlier = list(&mut client, cached);
+        let current = list(&mut client, fresh);
+        assert!(earlier.revision > 0 && current.revision > earlier.revision);
         assert_eq!(
-            list(&mut client, cached),
+            earlier,
             CopiedChanges {
+                revision: earlier.revision,
+                cwd: repo.to_str().unwrap().into(),
+                worktree: repo.canonicalize().unwrap().to_str().unwrap().into(),
+                branch: "topic".into(),
+                has_head: false,
                 total: 1,
                 entries: vec![expected.clone()]
             }
         );
         assert_eq!(
-            list(&mut client, fresh),
+            current,
             CopiedChanges {
+                revision: current.revision,
+                cwd: earlier.cwd.clone(),
+                worktree: earlier.worktree.clone(),
+                branch: earlier.branch.clone(),
+                has_head: false,
                 total: 2,
                 entries: vec![
                     expected,
@@ -809,6 +850,37 @@ fn workspace_git_snapshot_and_one_shot_cached_and_fresh_lists() {
         let pending = client.enqueue(|ws, out| anyone_workspace_list_changes(ws, id, out));
         let barrier = client.enqueue(|ws, out| anyone_workspace_cached_changes(ws, id, out));
         assert_eq!(list(&mut client, barrier).total, 2);
+        let check = |client: &mut Client, version, bytes: &[u8]| {
+            let request = client.enqueue(|ws, out| {
+                anyone_workspace_check_change(ws, id, version, bytes.as_ptr(), bytes.len(), out)
+            });
+            let Seen::Result(_, result, ..) =
+                client.wait(|event| matches!(event, Seen::Result(r, ..) if *r == request))
+            else {
+                unreachable!()
+            };
+            result
+        };
+        use AnyoneStatus::{AnyoneDirectoryUnverified, AnyoneOk};
+        assert_eq!(
+            check(&mut client, earlier.revision, b"new\nfile"),
+            AnyoneDirectoryUnverified
+        );
+        assert_eq!(check(&mut client, current.revision, b"new\nfile"), AnyoneOk);
+        assert_eq!(
+            check(&mut client, current.revision, b"new\\nfile"),
+            AnyoneDirectoryUnverified
+        );
+        assert_eq!(
+            check(&mut client, current.revision, b"/etc/hosts"),
+            AnyoneDirectoryUnverified
+        );
+        fs::rename(repo.join("untracked"), repo.join("old")).unwrap();
+        fs::write(repo.join("untracked"), b"new").unwrap();
+        assert_eq!(
+            check(&mut client, current.revision, b"untracked"),
+            AnyoneDirectoryUnverified
+        );
         client.close();
         assert!(!client.queued.iter().chain(client.rx.try_iter().collect::<Vec<_>>().iter())
             .any(|event| matches!(event, Seen::Changes(request, ..) | Seen::Result(request, ..) if *request == pending)));
@@ -928,10 +1000,25 @@ fn workspace_abi_snapshots_commands_and_borrowed_terminal() {
         client.command(|ws, out| {
             anyone_workspace_rename_session(ws, uuid, AnyoneText::borrowed(""), out)
         });
-        client.snapshot(|s| {
+        let focused = client.snapshot(|s| {
             s.focused == Some(uuid)
                 && s.sessions[0].visible
                 && s.sessions[0].strings[4].as_deref() == Some("")
+        });
+        let session = &focused.sessions[0];
+        assert!(session.run_us > 0 && session.read_version > 0);
+        let reading = AnyoneReading {
+            uuid,
+            core_id: core,
+            run_us: session.run_us,
+            version: session.read_version,
+        };
+        client.command(|ws, out| anyone_workspace_set_window_visible(ws, true, out));
+        client.command(|ws, out| {
+            anyone_workspace_set_reader_at(ws, &reading, anyone_workspace_event_time(), out)
+        });
+        client.command(|ws, out| {
+            anyone_workspace_set_reader_at(ws, ptr::null(), anyone_workspace_event_time(), out)
         });
         client.wait(|e| matches!(e, Seen::Dirty(id, true) if *id == core));
         assert!(matches!(
@@ -1114,6 +1201,8 @@ while [ ! -e finish ]; do /bin/sleep .025; done
     assert_eq!(call.ended_at_ms, 0);
     assert_eq!(call.stdin, AnyoneSubcallStdin::AnyoneSubcallStdinDevNull);
     assert_eq!(call.warning, AnyoneSubcallWarning::AnyoneSubcallWarningLog);
+    assert_ne!(call.pending_warning, 0);
+    assert_eq!(call.warning_keyword.as_deref(), Some("not logged in"));
     assert_eq!(
         call.strings,
         [
@@ -1137,6 +1226,27 @@ while [ ! -e finish ]; do /bin/sleep .025; done
             AnyoneStatus::AnyoneInvalidArgument
         );
         assert_eq!(request, 0);
+        client.command(|ws, out| anyone_workspace_set_app_active(ws, true, out));
+        client.command(|ws, out| anyone_workspace_set_window_visible(ws, true, out));
+        client.command(|ws, out| {
+            anyone_workspace_read_subcall_warning(
+                ws,
+                call.session,
+                snapshot.sessions[0].run_us,
+                call.id,
+                call.pending_warning,
+                out,
+            )
+        });
+        let seen = client.snapshot(|s| {
+            s.subcalls
+                .iter()
+                .any(|c| c.id == call.id && c.pending_warning == 0)
+        });
+        let evidence = seen.subcalls.iter().find(|c| c.id == call.id).unwrap();
+        assert_eq!(evidence.warning, call.warning);
+        assert_eq!(evidence.strings[7], call.strings[7]);
+        assert_eq!(seen.focused, snapshot.focused);
         client.command(|ws, out| {
             anyone_workspace_follow_subcall_log(
                 ws,
@@ -1175,6 +1285,40 @@ while [ ! -e finish ]; do /bin/sleep .025; done
     });
     let ended = done.subcalls.iter().find(|c| c.id == call.id).unwrap();
     assert_eq!(ended.warning, AnyoneSubcallWarning::AnyoneSubcallWarningLog);
+    assert_eq!(ended.pending_warning, 0);
+}
+
+#[test]
+fn notification_samples_preserve_dispatch_and_subcall_in_the_callback() {
+    let (tx, rx) = mpsc::channel();
+    let mut ctx = Context {
+        tx,
+        handle: AtomicPtr::new(ptr::null_mut()),
+        home: PathBuf::new(),
+    };
+    let owner = Uuid::new(*b"00000001-0000-4000-8000-000000000001").unwrap();
+    for (variant, run, id, title, body) in [
+        (
+            4,
+            9_007_199_254_740_993,
+            0,
+            "会话提醒",
+            "claude · 等你确认权限",
+        ),
+        (5, i64::MAX, u64::MAX, "子调用提醒", "codex · 日志中有告警"),
+    ] {
+        assert!(emit_sample(
+            variant,
+            receive,
+            ptr::from_mut(&mut ctx).cast()
+        ));
+        let Seen::Notification(uuid, run_us, subcall, heading, message) = rx.try_recv().unwrap()
+        else {
+            panic!("missing notification");
+        };
+        assert_eq!((uuid, run_us, subcall), (Some(owner.into()), run, id));
+        assert_eq!((heading.as_str(), message.as_str()), (title, body));
+    }
 }
 
 #[test]
@@ -1300,7 +1444,8 @@ fn history_commands_copy_rows_and_return_session_ids_and_status() {
                 effort: Some("high".into()),
                 created_at: 1,
                 archived_at: 123,
-                starts_new: true,
+                cwd: home.to_str().unwrap().to_owned(),
+                recovery: AnyoneRecoveryPlan::AnyoneRecoveryFresh,
             }]
         );
         assert_eq!(
@@ -1397,11 +1542,40 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
         );
         layout!(
             AnyoneWorkspaceSession,
+            run_us,
+            read_version,
             quota_account_id,
             cost_usd,
             observed_effort,
             shell_agent,
             shell_status
+        );
+        layout!(
+            AnyoneProjectSnapshot,
+            git_cwd,
+            worktree,
+            git_refreshing,
+            git_revision
+        );
+        layout!(
+            AnyoneGitChangeList,
+            files,
+            file_count,
+            total_count,
+            revision,
+            cwd,
+            worktree,
+            branch,
+            has_head
+        );
+        layout!(AnyoneReading, uuid, core_id, run_us, version);
+        layout!(AnyoneFrame, missing_count, at_live_edge);
+        layout!(
+            AnyoneSubcallSnapshot,
+            warning_line,
+            warning_keyword,
+            pending_warning,
+            automatic_log
         );
         layout!(AnyoneWorkspaceSnapshot, quotas, quota_count);
         layout!(
@@ -1409,7 +1583,16 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
             has_archived_sessions,
             history_revision
         );
-        layout!(AnyoneWorkspaceEvent, changes, history);
+        layout!(
+            AnyoneWorkspaceEvent,
+            changes,
+            history,
+            recovery,
+            worktree,
+            branch,
+            notification_subcall_id,
+            notification_run_us
+        );
         layout!(AnyoneHistoryList, sessions, session_count);
         layout!(
             AnyoneArchivedSession,
@@ -1419,7 +1602,8 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
             title,
             created_at,
             archived_at,
-            starts_new_conversation
+            cwd,
+            recovery
         );
         drop(input);
         let result = compiler.wait_with_output().unwrap();
@@ -1458,6 +1642,8 @@ fn workspace_session_exposes_observed_usage_during_callback() {
             shell_status: None,
             lifecycle: state::Lifecycle::Ready,
             unread: false,
+            run_us: 7,
+            read_version: 0,
             core_id: None,
             pid: None,
             pid_started_at: None,
@@ -1465,10 +1651,12 @@ fn workspace_session_exposes_observed_usage_during_callback() {
             exit_screen_empty: false,
             remaining_processes: false,
             verifying_exit: false,
+            replay_truncated: None,
             last_exit_code: None,
             last_exit_signal: None,
             last_error: None,
             recovery_confirmation: false,
+            adopted: false,
             visible: false,
             displaced: false,
             created_at: 1,

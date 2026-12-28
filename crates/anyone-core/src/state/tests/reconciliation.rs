@@ -7,7 +7,9 @@ pub(super) fn insert_missing(home: &Path, cwd: &Path, state: &str) -> Uuid {
         .insert_project(&store::ProjectFields {
             key: format!("missing-{}", model::uuid_text(&uuid)),
             name: "Missing".into(),
-            root_path: cwd.to_str().unwrap().into(),
+            // Registration stores the canonical project root. The separate
+            // launch path below keeps the spelling selected by the user.
+            root_path: cwd.canonicalize().unwrap().to_str().unwrap().into(),
             git_common_dir: None,
             sort_order: 99,
             created_at: 1,
@@ -204,16 +206,6 @@ fn reopening_ten_full_rings_finishes_invisibly_before_the_io_barrier() {
 #[test]
 #[ignore = "requires the bundled App and an AppKit session; run alone with ANYONE_BENCH_APP"]
 fn bundled_app_and_daemon_idle_after_ten_full_rings() {
-    struct App(std::process::Child);
-    impl Drop for App {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    let executable =
-        std::env::var_os("ANYONE_BENCH_APP").expect("absolute bundled executable path");
     let daemon = crate::test_support::RealDaemon::new();
     let f = Fixture::new(daemon.home());
     seed_full_rings(&f, daemon.executable());
@@ -233,13 +225,7 @@ fn bundled_app_and_daemon_idle_after_ten_full_rings() {
     drop(store);
     let database = db(&f.home);
     let started = Instant::now();
-    let mut app = App(Process::new(executable)
-        .env_clear()
-        .envs(f.vars(None))
-        .env("ANYONE_HOME", &f.home)
-        .env("CFFIXED_USER_HOME", &f.home)
-        .spawn()
-        .unwrap());
+    let mut app = f.open_window();
     let pid = app.0.id() as i32;
     let daemon_pid = daemon.pid();
     eventually(|| {
@@ -431,8 +417,7 @@ fn startup_repairs_closing_marks_absent_live_dormant_and_keeps_exited_rings() {
     eventually(|| !remote_list(&f.home).iter().any(|r| r.uuid == passive));
 }
 
-fn make_worktree(f: &Fixture) -> PathBuf {
-    let linked = f.home.join("linked");
+fn repo_git(f: &Fixture, dir: &Path, args: &[&str]) {
     let selected = Process::new("/usr/bin/xcode-select")
         .arg("-p")
         .output()
@@ -440,36 +425,391 @@ fn make_worktree(f: &Fixture) -> PathBuf {
     assert!(selected.status.success());
     let developer = String::from_utf8(selected.stdout).unwrap();
     let binary = Path::new(developer.trim_end()).join("usr/bin/git");
-    let git = |args: &[&str]| {
-        let output = Process::new(&binary)
-            .env_clear()
-            .envs(f.vars(None))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args([
-                "--no-optional-locks",
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-C",
-            ])
-            .arg(&f.project)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
+    let output = Process::new(&binary)
+        .env_clear()
+        .envs(f.vars(None))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+        ])
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn make_worktree(f: &Fixture) -> PathBuf {
+    let linked = f.home.join("linked");
+    let git = |args: &[&str]| repo_git(f, &f.project, args);
     git(&["init", "--template=", "-b", "trunk"]);
     git(&["commit", "--allow-empty", "-m", "fixture"]);
     git(&["worktree", "add", "-b", "topic", linked.to_str().unwrap()]);
     linked
+}
+
+#[test]
+fn git_results_follow_the_selected_launch_folder_across_sibling_worktrees() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let linked = make_worktree(&f);
+    let child = linked.join("src");
+    fs::create_dir(&child).unwrap();
+    fs::write(child.join("only-in-topic"), b"pending\n").unwrap();
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let primary = client.launch(&f.project, project, 1);
+    let other = client.launch(&child, project, 4);
+    for (selected, expected, count) in [(primary, "trunk", 0), (other, "topic", 1)] {
+        let focus = client.workspace.focus(selected).unwrap();
+        client.result(focus).unwrap();
+        let refresh = client.workspace.refresh_git(vec![project]).unwrap();
+        client.result(refresh).unwrap();
+        let (snapshot, ..) = client.snapshot(|s| {
+            s.focused == Some(selected)
+                && matches!(s.projects[0].git, ProjectGitSnapshot::Ready { .. })
+        });
+        let ProjectGitSnapshot::Ready {
+            branch,
+            changed_files,
+            ..
+        } = &snapshot.projects[0].git
+        else {
+            unreachable!()
+        };
+        assert_eq!((branch.as_str(), *changed_files), (expected, count));
+        assert_eq!(snapshot.projects.len(), 1);
+    }
+}
+
+#[test]
+fn launches_in_the_requested_worktree_but_rejects_a_different_repository() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let linked = make_worktree(&f);
+    let nested = linked.join("src");
+    fs::create_dir_all(&nested).unwrap();
+    let alias = f.home.join("alias");
+    std::os::unix::fs::symlink(&nested, &alias).unwrap();
+    let other = f.project.join("other");
+    fs::create_dir(&other).unwrap();
+    repo_git(
+        &f,
+        &other,
+        &["init", "--quiet", "--template=", "-b", "other"],
+    );
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let check = client
+        .workspace
+        .validate_directory(project, alias.clone())
+        .unwrap();
+    assert_eq!(
+        client.result(check).unwrap(),
+        Outcome::Directory {
+            worktree: Some(linked.canonicalize().unwrap().to_str().unwrap().into()),
+            branch: Some("topic".into()),
+        }
+    );
+    let (invalid, wrong) = client
+        .workspace
+        .create_session(project, other.clone(), 4)
+        .unwrap();
+    assert!(
+        client.result(invalid).is_err(),
+        "the other repository must never be launched under the first"
+    );
+    assert!(remote_list(&f.home).is_empty());
+    let (mut store, _) = store::Store::open_at(&f.home).unwrap();
+    let saved = store.load().unwrap();
+    assert_eq!(saved.projects.len(), 1);
+    assert!(
+        saved
+            .sessions
+            .iter()
+            .all(|s| s.id != model::uuid_text(&wrong))
+    );
+    drop(store);
+    let uuid = client.launch(&alias, project, 4);
+    let (snapshot, ..) = client.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_some()));
+    let launched = session(&snapshot, uuid).unwrap();
+    assert_eq!(launched.project_id, project);
+    assert_eq!(Path::new(&launched.cwd), alias);
+    assert_eq!(
+        crate::observe::cwd(launched.pid.unwrap() as i32)
+            .unwrap()
+            .unwrap(),
+        nested.canonicalize().unwrap()
+    );
+    let picker = client
+        .workspace
+        .validate_directory(project, nested.clone())
+        .unwrap();
+    assert!(matches!(
+        client.result(picker),
+        Ok(Outcome::Directory { .. })
+    ));
+    let profile = snapshot
+        .profiles
+        .iter()
+        .find(|p| p.agent_kind == "codex")
+        .unwrap();
+    let choose = |client: &Client| {
+        client
+            .workspace
+            .queue_picked_session(
+                project,
+                nested.clone(),
+                profile.id,
+                profile.revision,
+                picker,
+                ("directory-model".into(), "high".into()),
+            )
+            .unwrap()
+    };
+    let launch = choose(&client);
+    let Outcome::Session(picked) = client.result(launch).unwrap() else {
+        panic!("expected picked session")
+    };
+    let (snapshot, ..) = client.snapshot(|s| session(s, picked).is_some_and(|s| s.pid.is_some()));
+    let picked = session(&snapshot, picked).unwrap();
+    assert_eq!(picked.model.as_deref(), Some("directory-model"));
+    assert_eq!(
+        crate::observe::cwd(picked.pid.unwrap() as i32)
+            .unwrap()
+            .unwrap(),
+        nested.canonicalize().unwrap()
+    );
+    let stale = choose(&client);
+    assert!(matches!(
+        client.result(stale),
+        Err(Error::DirectoryUnverified)
+    ));
+    let terminal = client
+        .workspace
+        .queue_terminal(project, nested.clone())
+        .unwrap();
+    let Outcome::Session(shell) = client.result(terminal).unwrap() else {
+        panic!("expected terminal")
+    };
+    let (snapshot, ..) = client.snapshot(|s| session(s, shell).is_some_and(|s| s.pid.is_some()));
+    assert_eq!(
+        session(&snapshot, shell).unwrap().cwd,
+        nested.to_str().unwrap()
+    );
+    assert_eq!(snapshot.projects.len(), 1);
+}
+
+#[test]
+fn a_worktree_that_switches_its_common_directory_invalidates_the_picker() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let linked = make_worktree(&f);
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let preview = client
+        .workspace
+        .validate_directory(project, linked.clone())
+        .unwrap();
+    assert!(matches!(
+        client.result(preview),
+        Ok(Outcome::Directory { .. })
+    ));
+    let (snapshot, ..) = client.snapshot(|s| !s.profiles.is_empty());
+    let profile = &snapshot.profiles[0];
+    let marker = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = Path::new(marker.trim().strip_prefix("gitdir: ").unwrap());
+    let other = f.home.join("different.git");
+    fs::create_dir(&other).unwrap();
+    fs::write(
+        admin.join("commondir"),
+        other.as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    let launch = client
+        .workspace
+        .queue_picked_session(
+            project,
+            linked,
+            profile.id,
+            profile.revision,
+            preview,
+            ("".into(), "".into()),
+        )
+        .unwrap();
+    assert!(matches!(
+        client.result(launch),
+        Err(Error::DirectoryUnverified)
+    ));
+    assert!(remote_list(&f.home).is_empty());
+}
+
+#[test]
+fn a_plain_root_cannot_be_redirected_after_it_was_registered() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let other = f.home.join("other");
+    fs::rename(&f.project, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &f.project).unwrap();
+    let check = client.workspace.validate_directory(project, other).unwrap();
+    assert!(matches!(
+        client.result(check),
+        Err(Error::DirectoryUnverified)
+    ));
+    let check = client
+        .workspace
+        .validate_directory(project, PathBuf::new())
+        .unwrap();
+    assert!(matches!(
+        client.result(check),
+        Err(Error::DirectoryUnverified)
+    ));
+    assert!(remote_list(&f.home).is_empty());
+}
+
+#[test]
+fn a_plain_project_that_became_bare_requires_a_new_project_identity() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    repo_git(
+        &f,
+        &f.project,
+        &["init", "-q", "--bare", "--template=", "-b", "bare"],
+    );
+    let check = client
+        .workspace
+        .validate_directory(project, f.project.clone())
+        .unwrap();
+    assert!(matches!(
+        client.result(check),
+        Err(Error::DirectoryUnverified)
+    ));
+    assert!(remote_list(&f.home).is_empty());
+}
+
+#[test]
+fn a_folder_replaced_while_reviewing_cannot_receive_a_launch() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut client = f.open();
+    let edit = client
+        .workspace
+        .update_profile(
+            1,
+            crate::profile::Field::ExtraArgs,
+            "--dangerously-skip-permissions".into(),
+        )
+        .unwrap();
+    client.result(edit).unwrap();
+    let (request, _) = client
+        .workspace
+        .create_session(0, f.project.clone(), 1)
+        .unwrap();
+    assert!(matches!(
+        client.result(request),
+        Ok(Outcome::LaunchReview { .. })
+    ));
+    fs::rename(&f.project, f.home.join("original")).unwrap();
+    fs::create_dir(&f.project).unwrap();
+    let confirm = client.workspace.resolve_launch(request, true).unwrap();
+    assert!(matches!(
+        client.result(confirm),
+        Err(Error::DirectoryUnverified)
+    ));
+    let stored = store::Store::open_at(&f.home).unwrap().0.load().unwrap();
+    assert!(stored.projects.is_empty() && stored.sessions.is_empty());
+    assert!(remote_list(&f.home).is_empty());
+}
+
+#[test]
+fn a_plain_directory_preview_never_inserts_a_project_or_survives_replacement() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let left = f.project.join("left");
+    let right = f.project.join("right");
+    fs::create_dir(&left).unwrap();
+    fs::create_dir(&right).unwrap();
+    let (snapshot, ..) = client.snapshot(|s| !s.profiles.is_empty());
+    let shell = snapshot
+        .profiles
+        .iter()
+        .find(|p| p.agent_kind == "shell")
+        .unwrap();
+    let first = client
+        .workspace
+        .validate_directory(project, left.clone())
+        .unwrap();
+    assert!(matches!(
+        client.result(first),
+        Ok(Outcome::Directory {
+            worktree: None,
+            branch: None
+        })
+    ));
+    let next = client
+        .workspace
+        .validate_directory(project, right.clone())
+        .unwrap();
+    client.result(next).unwrap();
+    let stale = client
+        .workspace
+        .queue_picked_session(
+            project,
+            left,
+            shell.id,
+            shell.revision,
+            first,
+            ("".into(), "".into()),
+        )
+        .unwrap();
+    assert!(matches!(
+        client.result(stale),
+        Err(Error::DirectoryUnverified)
+    ));
+    fs::remove_dir(&right).unwrap();
+    let gone = client
+        .workspace
+        .queue_picked_session(
+            project,
+            right,
+            shell.id,
+            shell.revision,
+            next,
+            ("".into(), "".into()),
+        )
+        .unwrap();
+    assert!(matches!(
+        client.result(gone),
+        Err(Error::DirectoryUnverified)
+    ));
+    let saved = store::Store::open_at(&f.home).unwrap().0.load().unwrap();
+    assert_eq!(saved.projects.len(), 1);
+    assert!(saved.sessions.is_empty() && remote_list(&f.home).is_empty());
 }
 
 #[test]
@@ -544,11 +884,8 @@ fn adopts_live_worktree_sessions_after_the_database_is_lost_or_rebuilt() {
             f.project.join(".git").canonicalize().unwrap()
         );
         let adopted = session(&snapshot, uuid).unwrap();
-        let default = snapshot
-            .profiles
-            .iter()
-            .find(|p| p.agent_kind == "agy" && p.is_default)
-            .unwrap();
+        assert!(adopted.adopted);
+        assert!(session(&snapshot, shell).unwrap().adopted);
         assert_eq!(adopted.lifecycle, Lifecycle::Starting);
         assert!(!adopted.visible);
         assert_eq!(adopted.pid, Some(pid as u32));
@@ -559,11 +896,54 @@ fn adopts_live_worktree_sessions_after_the_database_is_lost_or_rebuilt() {
         assert!(row(&f.home, uuid).started.is_some());
         assert_eq!(adopted.project_id, project.id);
         assert_eq!(adopted.agent_kind, "agy");
-        assert_eq!(adopted.profile_id, Some(default.id));
-        assert_eq!(adopted.model, default.model);
+        assert_eq!(adopted.profile_id, None);
+        assert_eq!(adopted.model, None);
+        assert_eq!(session(&snapshot, shell).unwrap().profile_id, None);
+        let args: String = db(&f.home)
+            .query_row(
+                "SELECT extra_args_json FROM sessions WHERE id=?1",
+                [model::uuid_text(&uuid)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(args, "[]");
         assert_eq!(Path::new(&adopted.cwd), linked.canonicalize().unwrap());
         assert_eq!(reopened.project(&linked), project.id);
     }
+    // The metadata must survive archiving, process exit and reopening the
+    // store. A later default cannot authorize a replacement process.
+    let mut client = f.open();
+    client.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_some()));
+    let close = client.workspace.close_session(uuid).unwrap();
+    client.result(close).unwrap();
+    client.snapshot(|s| session(s, uuid).is_none() && s.has_archived_sessions);
+    drop(client);
+    let mut client = f.open();
+    let reopen = client.workspace.reopen_session(Some(uuid)).unwrap();
+    assert!(matches!(
+        client.result(reopen),
+        Err(Error::Launch(crate::agents::LaunchError::UnknownLaunch))
+    ));
+    assert!(row(&f.home, uuid).archived.is_some());
+    drop(client);
+    // A previously reopened legacy row is protected by the dispatch guard too.
+    store::Store::open_at(&f.home)
+        .unwrap()
+        .0
+        .reopen_session(model::uuid_text(&uuid))
+        .unwrap();
+    let mut client = f.open();
+    let focus = client.workspace.focus(uuid).unwrap();
+    assert!(matches!(
+        client.result(focus),
+        Err(Error::Launch(crate::agents::LaunchError::UnknownLaunch))
+    ));
+    assert!(remote_list(&f.home).iter().all(|r| r.uuid != uuid));
+    let (snapshot, ..) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.last_error.is_some()));
+    let dormant = session(&snapshot, uuid).unwrap();
+    assert!(dormant.adopted && dormant.profile_id.is_none());
+    assert_eq!(dormant.lifecycle, Lifecycle::Dormant);
 }
 
 #[test]
@@ -719,6 +1099,54 @@ pub(super) fn attached(conn: &mut UnixStream, request_id: u32, uuid: Uuid, end: 
             exit: None,
         },
     );
+}
+
+#[test]
+fn lagged_discards_the_previous_replay_notice_before_the_new_boundary() {
+    let home = temp();
+    let f = Fixture::new(home.path());
+    let uuid = insert_missing(&f.home, &f.project, "Live");
+    let listener = bind(&f.home);
+    let mut client = f.open();
+    let mut peer = accepted(listener, protocol::VERSION, 1);
+    list(&mut peer, vec![mock_live(uuid, 0)]);
+    let (request_id, _) = attachment(&mut peer);
+    attached(&mut peer, request_id, uuid, 0);
+    let (initial, ..) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.replay_truncated == Some(false)));
+    let core = session(&initial, uuid).unwrap().core_id.unwrap();
+    client.queued.clear();
+    reply(&mut peer, Wire::Lagged { uuid, at: 0 });
+    let (request_id, _) = attachment(&mut peer);
+    let fence = client.workspace.set_app_active(true).unwrap();
+    client.result(fence).unwrap();
+    let (waiting, ..) = client.snapshot(|s| s.app_active);
+    assert_eq!(session(&waiting, uuid).unwrap().replay_truncated, None);
+    reply(
+        &mut peer,
+        Wire::Attached {
+            request_id,
+            uuid,
+            pid: std::process::id() as i32,
+            size: SIZE,
+            start: 1,
+            end: 2,
+            truncated: true,
+            restore: vec![],
+            exit: None,
+        },
+    );
+    reply(
+        &mut peer,
+        Wire::Output {
+            uuid,
+            offset: 1,
+            bytes: vec![b'x'],
+        },
+    );
+    let (recovered, ..) =
+        client.snapshot(|s| session(s, uuid).is_some_and(|s| s.replay_truncated == Some(true)));
+    assert_eq!(session(&recovered, uuid).unwrap().core_id, Some(core));
 }
 
 fn unresponsive_attach_does_not_block_workspace(acknowledge: bool) {

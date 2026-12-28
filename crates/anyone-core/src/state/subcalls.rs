@@ -48,16 +48,19 @@ pub struct SubcallSnapshot {
     pub stderr_path: Option<String>,
     pub result_path: Option<String>,
     pub warning: SubcallWarning,
+    pub log_warning: Option<(&'static str, String)>,
+    /// Nonzero only while the displayed evidence still needs to be seen.
+    pub pending_warning: u64,
     pub event_log: bool,
     pub timeline_candidate: bool,
     pub automatic_log: Option<SubcallStream>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SubcallWarning {
     #[default]
     None,
-    Log(String),
+    Log,
     WaitingStdin,
     NoFinalOutput,
 }
@@ -109,6 +112,7 @@ struct Call {
     id: u64,
     parent_id: Option<u64>,
     session: Uuid,
+    parent_run_us: Option<i64>,
     process: Fingerprint,
     details: Details,
     tracking: Tracking,
@@ -125,6 +129,10 @@ struct Call {
     last_growth: Instant,
     logs: WarningLogs,
     warning: SubcallWarning,
+    log_warning: Option<(&'static str, String)>,
+    log_seen: bool,
+    warning_version: u64,
+    warning_seen: bool,
     detected: Alerts,
     announced: Alerts,
 }
@@ -162,6 +170,7 @@ impl Call {
             id,
             parent_id: None,
             session,
+            parent_run_us: None,
             process,
             details,
             tracking,
@@ -178,6 +187,10 @@ impl Call {
             last_growth: now,
             logs: WarningLogs::default(),
             warning: SubcallWarning::None,
+            log_warning: None,
+            log_seen: false,
+            warning_version: 0,
+            warning_seen: false,
             detected: Alerts::default(),
             announced: Alerts::default(),
         }
@@ -363,33 +376,56 @@ impl Call {
     }
 
     fn update_warning(&mut self, waiting: bool, ended: bool) -> bool {
-        // The sidebar has room for one warning. Independently remember
-        // other categories even when a log alert has higher visual priority.
+        // A log line is retained. A changing process observation may coexist
+        // with it and needs its own version even after the line was read.
         self.detected.waiting |= waiting;
         // A timeout can be reversed by re-identifying the same live
         // process. Don't consume the exit alert before an actual exit.
         let missing = ended && self.tracking.confirmed() && self.no_final_output();
         self.detected.missing |= missing;
-        if matches!(self.warning, SubcallWarning::Log(_)) {
-            return false;
-        }
-        let line = self
-            .logs
-            .update(self.stdout.as_ref(), self.stderr.as_ref(), ended);
-        let warning = if let Some(line) = line {
-            self.detected.log = true;
+        let new_log = if self.log_warning.is_none()
+            && let Some(hit) = self
+                .logs
+                .update(self.stdout.as_ref(), self.stderr.as_ref(), ended)
+        {
+            self.log_warning = Some(hit);
             self.logs = WarningLogs::default();
-            SubcallWarning::Log(line)
-        } else if waiting {
+            self.detected.log = true;
+            true
+        } else {
+            false
+        };
+        let warning = if waiting {
             SubcallWarning::WaitingStdin
         } else if missing {
             SubcallWarning::NoFinalOutput
         } else {
             SubcallWarning::None
         };
-        let changed = self.warning != warning;
+        self.set_warning(warning, new_log)
+    }
+
+    fn set_warning(&mut self, mut warning: SubcallWarning, new_log: bool) -> bool {
+        if warning == SubcallWarning::None && self.log_warning.is_some() {
+            warning = SubcallWarning::Log;
+        }
+        if self.warning == warning && !new_log {
+            return false;
+        }
+        // Waiting can disappear and recur in the same process. The first
+        // drawer's receipt must not consume the second observation.
+        self.warning_version = self.warning_version.wrapping_add(1).max(1);
+        self.warning_seen = warning == SubcallWarning::Log && self.log_seen;
         self.warning = warning;
-        changed
+        true
+    }
+
+    fn pending_warning(&self) -> u64 {
+        if self.warning_seen || self.warning == SubcallWarning::None {
+            0
+        } else {
+            self.warning_version
+        }
     }
 
     fn no_final_output(&self) -> bool {
@@ -433,7 +469,9 @@ impl Call {
             stdout_path: path(SubcallStream::Stdout),
             stderr_path: path(SubcallStream::Stderr),
             result_path: path(SubcallStream::Result),
-            warning: self.warning.clone(),
+            warning: self.warning,
+            log_warning: self.log_warning.clone(),
+            pending_warning: self.pending_warning(),
             event_log: self
                 .agy_log
                 .as_deref()
@@ -634,8 +672,7 @@ impl Observer {
             } else if status == Liveness::Alive {
                 changed |= call.sample(now, wall_ms, self.retention.idle, None);
             } else if call.warning == SubcallWarning::WaitingStdin {
-                call.warning = SubcallWarning::None;
-                changed = true;
+                changed |= call.set_warning(SubcallWarning::None, false);
             }
         }
         changed
@@ -898,10 +935,28 @@ impl Observer {
         true
     }
 
-    pub(super) fn snapshots(&mut self, now: Instant) -> Vec<SubcallSnapshot> {
-        let retained = self.calls.iter().map(|c| c.id).collect::<HashSet<_>>();
+    pub(super) fn snapshots(
+        &mut self,
+        now: Instant,
+        sessions: &[model::Session],
+    ) -> Vec<SubcallSnapshot> {
+        // Retain observers for process safety, but don't show an old run's
+        // log or connect a new child to an earlier parent's retained row.
+        let retained = self
+            .calls
+            .iter()
+            .filter(|c| {
+                c.parent_run_us.is_none_or(|run| {
+                    sessions
+                        .iter()
+                        .any(|parent| parent.uuid == c.session && parent.run_us() == run)
+                })
+            })
+            .map(|c| c.id)
+            .collect::<HashSet<_>>();
         self.calls
             .iter_mut()
+            .filter(|c| retained.contains(&c.id))
             .map(|c| {
                 let mut snapshot = c.snapshot(now);
                 snapshot.parent_id = snapshot.parent_id.filter(|id| retained.contains(id));
@@ -1032,25 +1087,82 @@ impl State {
             .collect()
     }
 
+    pub(super) fn read_subcall_warning(
+        &mut self,
+        owner: Uuid,
+        run_us: i64,
+        id: u64,
+        version: u64,
+    ) -> Result<(), Error> {
+        let parent = &self.sessions[self.index(owner)?];
+        // A drawer may belong to another project. It never needs to take
+        // focus from that project's PTY or change the parent's unread bit.
+        if !self.app_active
+            || !self.reading_window_visible
+            || parent.run_us() != run_us
+            || parent.displaced
+            || parent.row.closing
+            || parent.lifecycle() == Lifecycle::Dormant
+            || version == 0
+        {
+            return Err(Error::Invalid);
+        }
+        let call = self
+            .subcalls
+            .calls
+            .iter_mut()
+            .find(|call| {
+                call.id == id && call.session == owner && call.parent_run_us == Some(run_us)
+            })
+            .ok_or(Error::NotFound)?;
+        if call.warning_version != version || call.warning == SubcallWarning::None {
+            return Err(Error::Invalid);
+        }
+        if !call.warning_seen {
+            call.warning_seen = true;
+            call.log_seen = call.log_warning.is_some();
+            self.push.pending = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_notified_call(&self, uuid: Uuid, run_us: i64, id: u64) -> bool {
+        self.subcalls.calls.iter().any(|call| {
+            call.id == id
+                && call.session == uuid
+                && call.parent_run_us == Some(run_us)
+                && call.tracking.confirmed()
+                && call
+                    .ended
+                    .is_none_or(|(end, _)| end.elapsed() < self.subcalls.retention.ended)
+        })
+    }
+
     fn notify_subcall_alerts(&mut self) {
         let background = self.subcalls.alerts_since.is_some() && !self.app_active;
         let foreground = self.app_active && self.system.window_visible && self.companion.is_some();
         for call in &mut self.subcalls.calls {
             let reasons = call.announced.take(call.detected);
-            if reasons.iter().all(Option::is_none) {
+            let alert = (foreground || background)
+                && self.inventory.known
+                && call.tracking.confirmed()
+                && reasons.iter().any(Option::is_some);
+            // Bind at discovery, even when alerts are off. A retained call may
+            // report a late warning after the parent UUID has been relaunched.
+            if !alert && call.parent_run_us.is_some() {
                 continue;
             }
-            if (!foreground && !background)
-                || !self.inventory.known
-                || !call.tracking.confirmed()
-                || !self.sessions.iter().any(|s| {
-                    s.uuid == call.session
-                        && s.core_id.is_some()
-                        && !s.replaying
-                        && !s.displaced
-                        && !s.row.closing
-                        && !s.ended()
-                })
+            let Some(parent) = self.sessions.iter().find(|s| s.uuid == call.session) else {
+                continue;
+            };
+            let run_us = parent.run_us();
+            if *call.parent_run_us.get_or_insert(run_us) != run_us
+                || !alert
+                || parent.core_id.is_none()
+                || parent.replaying
+                || parent.displaced
+                || parent.row.closing
+                || parent.ended()
             {
                 continue;
             }
@@ -1064,8 +1176,7 @@ impl State {
                 continue;
             }
             for reason in reasons.into_iter().flatten() {
-                (self.events)(Event::Notification(
-                    call.session,
+                (self.events)(parent.notification(
                     &Notification {
                         title: "子调用提醒".into(),
                         body: format!("{} · {reason}", call.details.agent.as_str()),

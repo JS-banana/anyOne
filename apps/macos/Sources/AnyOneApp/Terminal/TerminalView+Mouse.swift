@@ -73,6 +73,16 @@ extension TerminalView {
     // Keep the local selection path on retained screens. The core disables
     // terminal reports before notifying the view of the disconnection.
     guard let input = inputSession else { return }
+    if mouse.button != UInt32(ANYONE_MOUSE_NONE) {
+      if mouse.action == UInt32(ANYONE_MOUSE_PRESS) {
+        heldButtons[mouse.button] = mouse
+      } else if mouse.action == UInt32(ANYONE_MOUSE_RELEASE) {
+        guard heldButtons.removeValue(forKey: mouse.button) != nil else { return }
+      } else {
+        guard heldButtons[mouse.button] != nil else { return }
+        heldButtons[mouse.button] = mouse
+      }
+    }
     if mouse.action == UInt32(ANYONE_MOUSE_MOTION),
       queuedMousePresses[mouse.button]?.bufferDrag(mouse) == true
     {

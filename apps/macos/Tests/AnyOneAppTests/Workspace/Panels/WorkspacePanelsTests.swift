@@ -1,3 +1,4 @@
+import AppKit
 import Testing
 
 @testable import AnyOneApp
@@ -16,6 +17,23 @@ private final class FakePanel: WorkspacePanel {
 
 @MainActor
 struct WorkspacePanelsTests {
+  @Test func terminalCompositionOwnsEscapeWhileAReadOnlyPopoverIsOpen() throws {
+    _ = NSApplication.shared
+    let terminal = TerminalView(argv: [])
+    let main = MainWindow(size: .init(width: 900, height: 600), terminal: terminal)
+    defer { main.window.close() }
+    try #require(main.window.makeFirstResponder(terminal))
+    let panel = WorkspaceQuotaPopover(.init(session: nil, quotas: [], now: Date()))
+    main.panels.present(panel, as: .quota)
+    terminal.setMarkedText(
+      "zhong", selectedRange: .init(location: 5, length: 0), replacementRange: .init())
+    try #require(main.isComposing)
+    let escape = try key(53, "\u{1b}", windowNumber: main.window.windowNumber)
+    #expect(main.window.handlePopoverKey?(escape) == false)
+    terminal.unmarkText()
+    #expect(main.window.handlePopoverKey?(escape) == true)
+  }
+
   @Test(arguments: WorkspacePanels.Kind.allCases)
   func openingAPanelClosesEverythingExceptTheActivityCompanionPair(kind: WorkspacePanels.Kind) {
     let panels = WorkspacePanels()

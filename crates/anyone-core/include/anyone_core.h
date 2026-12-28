@@ -9,6 +9,26 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+/**
+ * Effects of explicit CLI options. These flags do not describe the user's
+ * global CLI settings or grant permission to launch anything.
+ */
+#define ANYONE_LAUNCH_BYPASS 1
+
+#define ANYONE_LAUNCH_NO_SANDBOX 2
+
+#define ANYONE_LAUNCH_NO_PROMPT 4
+
+#define ANYONE_LAUNCH_AUTO_REVIEW 8
+
+#define ANYONE_LAUNCH_TRUST_HOOKS 16
+
+#define ANYONE_LAUNCH_TRUST_PROJECT 32
+
+#define ANYONE_LAUNCH_ACCEPT_EDITS 64
+
+#define ANYONE_LAUNCH_ALLOW_TOOLS 128
+
 #define ANYONE_MOUSE_PRESS 0
 
 #define ANYONE_MOUSE_RELEASE 1
@@ -120,6 +140,7 @@ enum AnyoneStatus
   AnyoneDaemonAdoptionPending = 29,
   AnyoneHomeConflict = 30,
   AnyoneMissingTerminalProfile = 31,
+  AnyoneDirectoryUnverified = 32,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneStatus AnyoneStatus;
@@ -191,6 +212,7 @@ enum AnyoneGitState
   AnyoneGitUnknown = 0,
   AnyoneGitNotRepository = 1,
   AnyoneGitReady = 2,
+  AnyoneGitFailed = 3,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneGitState AnyoneGitState;
@@ -235,6 +257,21 @@ enum AnyoneLifecycle
 typedef enum AnyoneLifecycle AnyoneLifecycle;
 #else
 typedef uint32_t AnyoneLifecycle;
+#endif // __STDC_VERSION__ >= 202311L
+
+enum AnyoneReplay
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneNoReplay = 0,
+  AnyoneReplayComplete = 1,
+  AnyoneReplayTruncated = 2,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneReplay AnyoneReplay;
+#else
+typedef uint32_t AnyoneReplay;
 #endif // __STDC_VERSION__ >= 202311L
 
 enum AnyoneSubcallStdin
@@ -320,11 +357,37 @@ enum AnyoneWorkspaceOutcome
   AnyoneWorkspaceSessionId = 3,
   AnyoneWorkspaceChanges = 4,
   AnyoneWorkspaceHistory = 5,
+  AnyoneWorkspaceLaunchReview = 6,
+  AnyoneWorkspaceRecoveryPlan = 7,
+  AnyoneWorkspaceDirectory = 8,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneWorkspaceOutcome AnyoneWorkspaceOutcome;
 #else
 typedef uint32_t AnyoneWorkspaceOutcome;
+#endif // __STDC_VERSION__ >= 202311L
+
+/**
+ * A read-only assessment. Dispatch always rechecks the actual binding.
+ */
+enum AnyoneRecoveryPlan
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneRecoveryUnverified = 0,
+  AnyoneRecoveryResume = 1,
+  AnyoneRecoveryFresh = 2,
+  AnyoneRecoveryShell = 3,
+  AnyoneRecoveryChoosePreset = 4,
+  AnyoneRecoveryMissingDirectory = 5,
+  AnyoneRecoveryDataDirectoryChanged = 6,
+  AnyoneRecoveryPermissionDenied = 7,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneRecoveryPlan AnyoneRecoveryPlan;
+#else
+typedef uint32_t AnyoneRecoveryPlan;
 #endif // __STDC_VERSION__ >= 202311L
 
 enum AnyoneSubcallLogStopReason
@@ -520,6 +583,10 @@ typedef struct {
    */
   bool io_error;
   /**
+   * A user write was rejected since the previous summary. No input bytes are exposed.
+   */
+  bool input_rejected;
+  /**
    * Only for AnyoneMouseMode: button reporting is active.
    */
   bool mouse_reporting;
@@ -544,6 +611,13 @@ typedef struct {
   size_t changed_files;
   uint64_t lines_added;
   uint64_t lines_removed;
+  /**
+   * Original launch directory; NULL means the project root is the fallback.
+   */
+  AnyoneText git_cwd;
+  AnyoneText worktree;
+  uint64_t git_revision;
+  bool git_refreshing;
 } AnyoneProjectSnapshot;
 
 typedef struct {
@@ -563,6 +637,7 @@ typedef struct {
   AnyoneText extra_env;
   AnyoneOptionAsAlt option_as_alt;
   bool is_default;
+  uint32_t launch_risks;
   int64_t sort_order;
 } AnyoneProfileSnapshot;
 
@@ -589,13 +664,29 @@ typedef struct {
   AnyoneLifecycle lifecycle;
   bool unread;
   /**
+   * Stable identity of the current dispatch, in Unix microseconds.
+   */
+  int64_t run_us;
+  /**
+   * Zero until this attachment or end page can receive a read receipt.
+   */
+  uint64_t read_version;
+  /**
    * Zero when not attached to the core runtime.
    */
   uint64_t core_id;
+  /**
+   * Result of the completed replay, scoped to core_id. Never persisted.
+   */
+  AnyoneReplay replay;
   AnyoneExitKind exit_kind;
   int32_t exit_value;
   AnyoneText last_error;
   bool recovery_confirmation;
+  /**
+   * The process was attached without a verifiable launch snapshot.
+   */
+  bool adopted;
   bool visible;
   bool displaced;
   /**
@@ -701,6 +792,14 @@ typedef struct {
   AnyoneText result_path;
   AnyoneSubcallWarning warning;
   AnyoneText warning_line;
+  /**
+   * Literal from the core's fixed keyword list, independent of the log excerpt.
+   */
+  AnyoneText warning_keyword;
+  /**
+   * The version awaiting a visible drawer. Zero for no warning or an acknowledged one.
+   */
+  uint64_t pending_warning;
   /**
    * An independently verified native event log can be opened after exit.
    */
@@ -860,6 +959,11 @@ typedef struct {
   const AnyoneGitChange *files;
   size_t file_count;
   size_t total_count;
+  uint64_t revision;
+  AnyoneText cwd;
+  AnyoneText worktree;
+  AnyoneText branch;
+  bool has_head;
 } AnyoneGitChangeList;
 
 typedef struct {
@@ -872,7 +976,8 @@ typedef struct {
   AnyoneText effort;
   int64_t created_at;
   int64_t archived_at;
-  bool starts_new_conversation;
+  AnyoneText cwd;
+  AnyoneRecoveryPlan recovery;
 } AnyoneArchivedSession;
 
 /**
@@ -927,9 +1032,23 @@ typedef struct {
   uint64_t request;
   AnyoneWorkspaceOutcome outcome;
   /**
+   * LaunchReview only. Reply to this request once with resolve_launch.
+   */
+  uint32_t launch_risks;
+  AnyoneText launch_agent;
+  /**
+   * RecoveryPlan result only.
+   */
+  AnyoneRecoveryPlan recovery;
+  /**
    * Project or profile ID, according to outcome. Changes use the project ID.
    */
   int64_t row_id;
+  /**
+   * Directory outcome. Both are absent outside a Git worktree.
+   */
+  AnyoneText worktree;
+  AnyoneText branch;
   /**
    * Session outcome, notification, or session-specific warning.
    */
@@ -956,6 +1075,10 @@ typedef struct {
    * A workspace-local subcall ID for a notification, zero for session-only delivery.
    */
   uint64_t notification_subcall_id;
+  /**
+   * Notification only. Matches the parent session's run_us at emission.
+   */
+  int64_t notification_run_us;
 } AnyoneWorkspaceEvent;
 
 typedef struct {
@@ -965,6 +1088,13 @@ typedef struct {
    */
   int64_t started_us;
 } AnyoneFinishedRun;
+
+typedef struct {
+  AnyoneUuid uuid;
+  uint64_t core_id;
+  int64_t run_us;
+  uint64_t version;
+} AnyoneReading;
 
 typedef struct {
   AnyoneText version;
@@ -1137,6 +1267,10 @@ typedef struct {
    */
   const AnyoneMissingGlyph *missing;
   size_t missing_count;
+  /**
+   * Whether these exact cells show the latest output rather than scrollback.
+   */
+  bool at_live_edge;
 } AnyoneFrame;
 
 typedef struct {
@@ -1243,8 +1377,8 @@ AnyoneStatus anyone_workspace_open(AnyoneText home,
                                    AnyoneWorkspace **out);
 
 /**
- * Synchronously calls back once with fixed workspace snapshot `variant`
- * (0 to 3), as an AnyoneWorkspaceUpdated event. No I/O or workspace state;
+ * Synchronously calls back once with a fixed snapshot (variants 0 to 3)
+ * or session/subcall notification (4 or 5). No I/O or workspace state;
  * checks that the Swift side decodes this header's layout. As for a live
  * update, the event, its arrays and all nested strings are borrowed only
  * until the callback returns. An unknown variant is an invalid argument.
@@ -1347,6 +1481,32 @@ AnyoneStatus anyone_workspace_cached_changes(const AnyoneWorkspace *ws,
                                              uint64_t *request);
 
 /**
+ * Verify the original bytes of a listed file against the same checkout and
+ * revision immediately before opening it. Never reconstruct a displayed path.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, a readable path range and writable request.
+ */
+AnyoneStatus anyone_workspace_check_change(const AnyoneWorkspace *ws,
+                                           int64_t project_id,
+                                           uint64_t revision,
+                                           const uint8_t *path,
+                                           size_t len,
+                                           uint64_t *request);
+
+/**
+ * Verify a launch folder without creating a project or session. A project
+ * ID of zero discovers the folder for a first launch.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, writable output and readable path bytes.
+ */
+AnyoneStatus anyone_workspace_validate_directory(const AnyoneWorkspace *ws,
+                                                 int64_t project_id,
+                                                 AnyoneText cwd,
+                                                 uint64_t *request);
+
+/**
  * Searches archived sessions by project, title, agent or launch model.
  * A zero preferred project
  * leaves the groups in most recently closed order.
@@ -1358,6 +1518,16 @@ AnyoneStatus anyone_workspace_list_history(const AnyoneWorkspace *ws,
                                            int64_t preferred_project,
                                            AnyoneText filter,
                                            uint64_t *request);
+
+/**
+ * Check the selected finished run without launching or releasing it.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_inspect_recovery(const AnyoneWorkspace *ws,
+                                               AnyoneFinishedRun run,
+                                               uint64_t *request);
 
 /**
  * Queues reopening a session without launching it. If uuid is NULL, choose
@@ -1384,7 +1554,9 @@ AnyoneStatus anyone_workspace_create_session(const AnyoneWorkspace *ws,
 
 /**
  * Queues a session using the previewed preset plus one-time model and effort.
- * Empty values request CLI defaults. This never edits the preset.
+ * Empty values request CLI defaults. A nonzero directory_request must
+ * match the last validated folder. Project zero discovers a new project
+ * only after any required launch review. This never edits the preset.
  *
  * # Safety
  * Pass a live workspace or NULL, writable request output and readable text ranges.
@@ -1394,14 +1566,27 @@ AnyoneStatus anyone_workspace_create_picked_session(const AnyoneWorkspace *ws,
                                                     AnyoneText cwd,
                                                     int64_t profile_id,
                                                     uint64_t revision,
+                                                    uint64_t directory_request,
                                                     AnyoneText model,
                                                     AnyoneText effort,
                                                     uint64_t *request);
 
 /**
+ * Resolve a launch review. No launch is dispatched on cancellation.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_resolve_launch(const AnyoneWorkspace *ws,
+                                             uint64_t proposal,
+                                             bool accept,
+                                             uint64_t *request);
+
+/**
  * Queues a new session with the current default shell profile only.
  * Empty cwd uses the project's root. Without a default shell, reports
- * AnyoneMissingTerminalProfile unless the user explicitly requested a rebuild.
+ * AnyoneMissingTerminalProfile. Resolve that request with resolve_launch
+ * to rebuild or cancel without replacing the selected directory.
  *
  * # Safety
  * Pass a live workspace or NULL, writable request output and a readable cwd.
@@ -1409,7 +1594,6 @@ AnyoneStatus anyone_workspace_create_picked_session(const AnyoneWorkspace *ws,
 AnyoneStatus anyone_workspace_create_terminal(const AnyoneWorkspace *ws,
                                               int64_t project_id,
                                               AnyoneText cwd,
-                                              bool rebuild_if_missing,
                                               uint64_t *request);
 
 /**
@@ -1424,6 +1608,19 @@ AnyoneStatus anyone_workspace_focus(const AnyoneWorkspace *ws, AnyoneUuid uuid, 
  * Capture an event time in the same monotonic clock as PTY reports, in ns.
  */
 uint64_t anyone_workspace_event_time(void);
+
+/**
+ * Acknowledge a presented event or clear reading focus with NULL.
+ * Reading never starts or attaches a session.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, an optional readable snapshot identity,
+ * a timestamp from anyone_workspace_event_time and writable request output.
+ */
+AnyoneStatus anyone_workspace_set_reader_at(const AnyoneWorkspace *ws,
+                                            const AnyoneReading *reading,
+                                            uint64_t event_time,
+                                            uint64_t *request);
 
 /**
  * Queues focus with a timestamp from anyone_workspace_event_time.
@@ -1447,6 +1644,32 @@ AnyoneStatus anyone_workspace_focus_existing_at(const AnyoneWorkspace *ws,
                                                 AnyoneUuid uuid,
                                                 uint64_t event_time,
                                                 uint64_t *request);
+
+/**
+ * Checks an exact notification target after inventory reconciliation. Zero
+ * subcall_id focuses that dispatch without recovery; otherwise only validate.
+ * Success follows a current workspace snapshot, including any required attach.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_visit_notification_at(const AnyoneWorkspace *ws,
+                                                    AnyoneUuid uuid,
+                                                    int64_t run_us,
+                                                    uint64_t subcall_id,
+                                                    uint64_t event_time,
+                                                    uint64_t *request);
+
+/**
+ * Withdraws an unconsumed notification visit by request ID. Never launches a
+ * session or overrides newer focus. Safe if the visit has already failed.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_withdraw_notification(const AnyoneWorkspace *ws,
+                                                    uint64_t visit,
+                                                    uint64_t *request);
 
 /**
  * Confirms the displayed recovery prompt for the currently focused session.
@@ -1525,6 +1748,19 @@ AnyoneStatus anyone_workspace_rename_session(const AnyoneWorkspace *ws,
                                              AnyoneUuid uuid,
                                              AnyoneText title,
                                              uint64_t *request);
+
+/**
+ * Acknowledge the exact warning displayed in a focused subcall drawer.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_read_subcall_warning(const AnyoneWorkspace *ws,
+                                                   AnyoneUuid owner,
+                                                   int64_t run_us,
+                                                   uint64_t id,
+                                                   uint64_t version,
+                                                   uint64_t *request);
 
 /**
  * Opt in to one background notification per subcall and warning category.

@@ -3,6 +3,7 @@
 mod tests;
 
 use super::{Message, Request, protocol};
+use crate::io::InputSource;
 use crate::io::kqueue::{Queue, event};
 use anyoned::bench_stats;
 use protocol::{MAX_DATA, Uuid};
@@ -21,7 +22,7 @@ pub(in crate::io) const FIRST_INPUT_REQUEST: u32 = 1 << 31;
 pub(in crate::io) struct Socket {
     stream: UnixStream,
     receive: Receive,
-    control: VecDeque<Vec<u8>>,
+    control: VecDeque<(Option<SpawnFrame>, Vec<u8>)>,
     closes: VecDeque<Vec<u8>>,
     input: HashMap<Uuid, Input>,
     outstanding: HashMap<Uuid, VecDeque<SentInput>>,
@@ -36,8 +37,15 @@ pub(in crate::io) struct Socket {
 #[derive(PartialEq, Eq)]
 enum FrameKind {
     Control,
+    Spawn(SpawnFrame),
     Close,
     Input(Uuid, SentInput),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SpawnFrame {
+    request: u32,
+    deadline: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,12 +53,12 @@ struct SentInput {
     request_id: u32,
     remaining: usize,
     charged: bool,
-    user: bool,
+    source: InputSource,
 }
 
 struct InputChunk {
     bytes: Vec<u8>,
-    user: bool,
+    source: InputSource,
 }
 
 #[derive(Default)]
@@ -98,7 +106,26 @@ impl Socket {
     }
 
     pub fn control(&mut self, frame: Vec<u8>) {
-        self.control.push_back(frame);
+        self.control.push_back((None, frame));
+    }
+
+    pub fn spawn(&mut self, request: u32, frame: Vec<u8>, deadline: Instant) {
+        self.control
+            .push_back((Some(SpawnFrame { request, deadline }), frame));
+    }
+
+    /// A prefix on the wire cannot be withdrawn without closing this socket.
+    /// A complete frame may already have started a child; List will decide.
+    pub fn cancel_spawn(&mut self, request: u32) -> bool {
+        if matches!(self.sending_kind, FrameKind::Spawn(frame) if frame.request == request) {
+            if self.sent != 0 {
+                return false;
+            }
+            self.clear_sending();
+        }
+        self.control
+            .retain(|(spawn, _)| spawn.is_none_or(|frame| frame.request != request));
+        true
     }
 
     pub fn close(&mut self, uuid: Uuid, request_id: u32) {
@@ -112,6 +139,12 @@ impl Socket {
     /// Don't wait for the daemon to reap the children.
     pub fn finish_closes(&mut self, queue: &Queue) {
         if !self.pending_close() {
+            return;
+        }
+        // Finishing a partial Spawn could launch a process after cancellation
+        // or expiry. Drop the connection instead. Persisted workspace close
+        // intents will be reissued at the next inventory.
+        if self.sent != 0 && matches!(self.sending_kind, FrameKind::Spawn(_)) {
             return;
         }
         self.control.clear();
@@ -144,7 +177,7 @@ impl Socket {
         self.sending_kind == FrameKind::Close || !self.closes.is_empty()
     }
 
-    pub fn input(&mut self, uuid: Uuid, bytes: Vec<u8>, user: bool) {
+    pub fn input(&mut self, uuid: Uuid, bytes: Vec<u8>, source: InputSource) {
         if bytes.is_empty() {
             return;
         }
@@ -159,11 +192,11 @@ impl Socket {
         // Coalesce adjacent keystrokes if the socket is already backed up.
         if let Some(last) = chunks
             .back_mut()
-            .filter(|last| last.user == user && last.bytes.len() + bytes.len() <= MAX_DATA)
+            .filter(|last| last.source == source && last.bytes.len() + bytes.len() <= MAX_DATA)
         {
             last.bytes.extend(bytes);
         } else {
-            chunks.push_back(InputChunk { bytes, user });
+            chunks.push_back(InputChunk { bytes, source });
         }
     }
 
@@ -217,7 +250,7 @@ impl Socket {
             let flushed = frame.remaining.min(bytes);
             if frame.charged {
                 credited = credited.saturating_add(flushed);
-                user_written |= frame.user && flushed > 0;
+                user_written |= frame.source == InputSource::Keyboard && flushed > 0;
             }
             frame.remaining = frame.remaining.saturating_sub(flushed);
             bytes = bytes.saturating_sub(flushed);
@@ -231,7 +264,7 @@ impl Socket {
         (credited, user_written)
     }
 
-    pub fn reject_input(&mut self, request_id: u32) -> Option<(Uuid, usize)> {
+    pub fn reject_input(&mut self, request_id: u32) -> Option<(Uuid, usize, bool)> {
         // A rejected frame produces no byte credits. Its error arrives before
         // any credits for later requests, which the daemon processes in order.
         let (uuid, frames, index) = self.outstanding.iter_mut().find_map(|(&uuid, frames)| {
@@ -244,7 +277,9 @@ impl Socket {
         if !input.charged && frames.is_empty() {
             self.outstanding.remove(&uuid);
         }
-        input.charged.then_some((uuid, input.remaining))
+        input
+            .charged
+            .then_some((uuid, input.remaining, input.source != InputSource::Passive))
     }
 
     pub fn send_round(&mut self, queue: &Queue, writable: bool) -> io::Result<()> {
@@ -280,6 +315,16 @@ impl Socket {
         while budget > 0 {
             if self.sending.is_empty() && !self.stage()? {
                 break;
+            }
+            // A descheduled worker can cross the deadline within one round.
+            if let FrameKind::Spawn(frame) = self.sending_kind
+                && Instant::now() >= frame.deadline
+            {
+                if self.sent != 0 {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                self.clear_sending();
+                continue;
             }
             let end = self.sending.len().min(self.sent + budget);
             let result = self.stream.write(&self.sending[self.sent..end]);
@@ -318,8 +363,9 @@ impl Socket {
             self.sending_kind = FrameKind::Close;
             return Ok(true);
         }
-        if let Some(frame) = self.control.pop_front() {
+        if let Some((spawn, frame)) = self.control.pop_front() {
             self.sending = frame;
+            self.sending_kind = spawn.map_or(FrameKind::Control, FrameKind::Spawn);
             return Ok(true);
         }
         let Some(uuid) = self.writers.pop_front() else {
@@ -332,7 +378,7 @@ impl Socket {
         let first = input.chunks.front().expect("scheduled writer has a chunk");
         let end = first.bytes.len().min(input.offset + MAX_DATA);
         let bytes = first.bytes[input.offset..end].to_vec();
-        let user = first.user;
+        let source = first.source;
         if end == first.bytes.len() {
             input.chunks.pop_front();
             input.offset = 0;
@@ -363,7 +409,7 @@ impl Socket {
                 request_id,
                 remaining,
                 charged: true,
-                user,
+                source,
             },
         );
         Ok(true)

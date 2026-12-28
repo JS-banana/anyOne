@@ -4,7 +4,32 @@ import SwiftUI
 @MainActor
 final class WorkspaceSubcallDrawer: ThemePane {
   static let minimumWidth: CGFloat = 360
+
+  struct Source: Equatable {
+    let run: WorkspaceSidebarContent.Run
+    let title: String
+
+    init?(_ id: UUID, in snapshot: WorkspaceSnapshot) {
+      guard let parent = snapshot.sessions.first(where: { $0.id == id }),
+        WorkspacePresentation.canVisitActivity(parent)
+      else { return nil }
+      run = .init(parent)
+      let project = snapshot.projects.first { $0.id == parent.projectID }
+      title = [project?.name, WorkspacePresentation.title(parent)].compactMap { $0 }
+        .joined(separator: " › ")
+    }
+  }
+
   private(set) var call: WorkspaceSnapshot.Subcall
+  var submittedWarning: UInt64?
+  var showsWarning: Bool {
+    guard call.pendingWarning != 0, window != nil, !warning.isHiddenOrHasHiddenAncestor,
+      WorkspacePresentation.subcallWarning(call) != .log || call.warningKeyword != nil,
+      layer?.animation(forKey: "subcall.arrival") == nil
+    else { return false }
+    layoutSubtreeIfNeeded()
+    return !warning.visibleRect.isEmpty && warning.visibleRect.contains(warning.bounds)
+  }
   private var buffer: WorkspaceSubcallLogBuffer
   private(set) var streams: [WorkspaceSubcallStream] = []
   private var followFailed = false
@@ -13,10 +38,15 @@ final class WorkspaceSubcallDrawer: ThemePane {
   var onStream: ((WorkspaceSubcallStream?) -> Void)?
   var onTimeline: (() -> Void)?
   var onNewSession: ((NSButton) -> Void)?
+  var onLocateParent: (() -> Void)?
   private(set) var timeline: WorkspaceSubcallTimeline?
   private var timelineView: NSHostingView<SubcallTimelineView>?
 
   private let heading = NSTextField(labelWithString: "")
+  private let process = NSTextField(labelWithString: "")
+  var source: Source? {
+    didSet { if source != oldValue { updateHeading() } }
+  }
   private let cwd = NSTextField(labelWithString: "")
   private let status = NSTextField(labelWithString: "")
   private var parentLabel: String?
@@ -26,39 +56,45 @@ final class WorkspaceSubcallDrawer: ThemePane {
   private let pagePicker = NSSegmentedControl(
     labels: ["时间线", "日志"], trackingMode: .selectOne, target: nil, action: nil)
   private let newSession = NSButton(title: "在此目录新建会话", target: nil, action: nil)
-  private let closeButton = NSButton(
-    image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭调用详情")!,
-    target: nil, action: nil)
+  private let closeButton = HoverIconButton(
+    symbol: "xmark", accessibilityDescription: "关闭调用详情", pointSize: 12, weight: .semibold)
   private let scrollView = NSScrollView()
   private let logView = NSTextView(usingTextLayoutManager: false)
   private let placeholder = NSTextField(labelWithString: "")
   private let logFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
 
-  init(call: WorkspaceSnapshot.Subcall, now: Date, parentLabel: String? = nil) {
+  init(
+    call: WorkspaceSnapshot.Subcall, now: Date, source: Source? = nil,
+    parentLabel: String? = nil
+  ) {
+    self.source = source
     self.call = call
     buffer = WorkspaceSubcallLogBuffer(id: call.id)
     // The terminal pane assigns the final frame in layout(). AppKit can lay
     // out the drawer's stacks before then, so start with room for the insets.
-    super.init(Theme.panel, frame: NSRect(x: 0, y: 0, width: Self.minimumWidth, height: 180))
+    super.init(
+      DesignTokens.Surface.elevated,
+      frame: NSRect(x: 0, y: 0, width: Self.minimumWidth, height: 180)
+    )
     setAccessibilityRole(.group)
     setAccessibilityLabel("子调用详情")
 
     heading.font = .systemFont(ofSize: 14, weight: .semibold)
-    heading.lineBreakMode = .byTruncatingTail
+    heading.lineBreakMode = .byTruncatingMiddle
     heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    process.lineBreakMode = .byTruncatingMiddle
+    process.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     status.lineBreakMode = .byTruncatingTail
     status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     cwd.lineBreakMode = .byTruncatingMiddle
     cwd.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    closeButton.isBordered = false
-    closeButton.contentTintColor = .secondaryLabelColor
-    closeButton.widthAnchor.constraint(equalToConstant: 22).isActive = true
-    closeButton.heightAnchor.constraint(equalToConstant: 22).isActive = true
+    closeButton.widthAnchor.constraint(equalToConstant: 24).isActive = true
+    closeButton.heightAnchor.constraint(equalToConstant: 24).isActive = true
     closeButton.toolTip = "关闭调用详情（Esc）"
     closeButton.target = self
     closeButton.action = #selector(close)
 
-    for label in [cwd, status, warning, followNotice, placeholder] {
+    for label in [process, cwd, status, warning, followNotice, placeholder] {
       label.font = .systemFont(ofSize: 11)
       label.textColor = .secondaryLabelColor
     }
@@ -103,6 +139,18 @@ final class WorkspaceSubcallDrawer: ThemePane {
     let details = NSStackView(views: [
       header, cwd, status, warning, toolbar, followNotice, streamPicker,
     ])
+    if source != nil {
+      let locate = NSButton(title: "定位父会话", target: self, action: #selector(locateParent))
+      locate.controlSize = .small
+      locate.toolTip = "切换到此子调用所属的终端"
+      let context = NSStackView()
+      context.addView(process, in: .leading)
+      context.addView(locate, in: .trailing)
+      context.alignment = .centerY
+      context.setHuggingPriority(.required, for: .vertical)
+      details.insertArrangedSubview(context, at: 1)
+      context.widthAnchor.constraint(equalTo: header.widthAnchor).isActive = true
+    }
     details.orientation = .vertical
     details.alignment = .leading
     details.spacing = 7
@@ -131,12 +179,12 @@ final class WorkspaceSubcallDrawer: ThemePane {
     logView.setAccessibilityLabel("子调用日志文本")
     scrollView.documentView = logView
     scrollView.hasVerticalScroller = true
-    scrollView.drawsBackground = false
+    scrollView.drawsBackground = true
+    refreshLogWell()
     placeholder.alignment = .center
 
-    let separator = NSBox()
-    separator.boxType = .separator
-    let edge = ThemePane(Theme.separator)
+    let separator = ThemePane(DesignTokens.Stroke.hairline)
+    let edge = ThemePane(DesignTokens.Stroke.hairline)
     for view in [details, separator, scrollView, placeholder, edge] {
       view.translatesAutoresizingMaskIntoConstraints = false
       addSubview(view)
@@ -148,6 +196,7 @@ final class WorkspaceSubcallDrawer: ThemePane {
       separator.topAnchor.constraint(equalTo: details.bottomAnchor),
       separator.leadingAnchor.constraint(equalTo: leadingAnchor),
       separator.trailingAnchor.constraint(equalTo: trailingAnchor),
+      separator.heightAnchor.constraint(equalToConstant: 0.5),
       scrollView.topAnchor.constraint(equalTo: separator.bottomAnchor),
       scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
       scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -158,13 +207,24 @@ final class WorkspaceSubcallDrawer: ThemePane {
       edge.leadingAnchor.constraint(equalTo: leadingAnchor),
       edge.topAnchor.constraint(equalTo: topAnchor),
       edge.bottomAnchor.constraint(equalTo: bottomAnchor),
-      edge.widthAnchor.constraint(equalToConstant: 1),
+      edge.widthAnchor.constraint(equalToConstant: 0.5),
     ])
     update(call, now: now, parentLabel: parentLabel)
     select(nil)
   }
 
   required init?(coder: NSCoder) { nil }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    refreshLogWell()
+  }
+
+  private func refreshLogWell() {
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      scrollView.backgroundColor = DesignTokens.Surface.canvas.native
+    }
+  }
 
   func update(_ call: WorkspaceSnapshot.Subcall, now: Date, parentLabel: String? = nil) {
     let changedProcessState = self.call.isRunning != call.isRunning
@@ -212,22 +272,30 @@ final class WorkspaceSubcallDrawer: ThemePane {
 
   private func updateHeading() {
     if let issue = WorkspacePresentation.subcallWarning(call) {
-      let message = issue.message(
-        line: call.agentKind == "agy" && timeline != nil ? nil : call.warningLine)
-      warning.stringValue = issue == .log ? "⚠ \(message)" : message
+      // The short, allow-listed cause comes first even if the excerpt is
+      // truncated. The agy event page must not expose arbitrary log text.
+      let line = call.agentKind == "agy" && timeline != nil ? nil : call.warningLine
+      let message = issue.message(line: line, keyword: call.warningKeyword)
+      warning.stringValue = issue == .log || call.warningKeyword != nil ? "⚠ \(message)" : message
       warning.toolTip = message
-      warning.textColor = issue.tone.native
+      warning.textColor = call.pendingWarning == 0 ? Theme.neutral.native : issue.tone.native
       warning.isHidden = false
     } else {
       warning.isHidden = true
     }
 
-    let title =
-      WorkspacePresentation.subcallName(
-        call, observedModel: timeline?.model, observedEffort: timeline?.effort)
-      + " · PID \(call.pid)"
-    heading.stringValue = title
-    heading.toolTip = title
+    let name = WorkspacePresentation.subcallName(
+      call, includeAgent: source == nil, observedModel: timeline?.model,
+      observedEffort: timeline?.effort)
+    let title = name.isEmpty ? "PID \(call.pid)" : "\(name) · PID \(call.pid)"
+    if let source {
+      heading.stringValue = "\(source.title) › \(call.agentKind)"
+      process.stringValue = title
+      process.toolTip = title
+    } else {
+      heading.stringValue = title
+    }
+    heading.toolTip = heading.stringValue
   }
 
   func refreshTime(_ now: Date) {
@@ -402,6 +470,8 @@ final class WorkspaceSubcallDrawer: ThemePane {
   }
 
   @objc private func close() { onClose?() }
+
+  @objc private func locateParent() { onLocateParent?() }
 
   @objc private func choosePreset() {
     guard newSession.isEnabled else { return }

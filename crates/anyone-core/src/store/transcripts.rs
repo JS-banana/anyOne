@@ -23,6 +23,29 @@ pub(crate) struct CursorWrite<'a> {
     pub cost_usd: Option<f64>,
 }
 
+impl Store {
+    /// Read only the primary checkpoint; history never hydrates tool logs.
+    pub(crate) fn primary_checkpoint(&self, session: &Session) -> Result<Option<Position>, Error> {
+        let Some(path) = &session.transcript_path else {
+            return Ok(None);
+        };
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT dev, inode, offset FROM transcript_cursors WHERE session_id=?1 AND path=?2",
+                [&session.id, path],
+                |row| {
+                    Ok(Position {
+                        dev: row.get::<_, i64>(0)? as u64,
+                        inode: row.get::<_, i64>(1)? as u64,
+                        offset: unsigned(row, 2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+}
+
 pub(super) fn load(
     tx: &Transaction<'_>,
     id: Option<&str>,

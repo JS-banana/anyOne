@@ -167,6 +167,17 @@ fn codex_root_pid_lookup_validates_first_line_and_home() {
         probe_vendor_session(&record, child.pid(), &dirs).unwrap(),
         None
     );
+    fixture(
+        &path,
+        format!(
+            "{}\n",
+            json!({"type":"session_meta", "payload":{"source":"exec","id":VENDOR,"cwd":record.cwd}})
+        ),
+    );
+    assert_eq!(
+        probe_vendor_session(&record, child.pid(), &dirs).unwrap(),
+        None
+    );
     rollout(&path, VENDOR, &record.cwd);
     let expected = VendorSession {
         id: VENDOR.into(),
@@ -216,7 +227,7 @@ fn agy_pid_lookup_ignores_wal_and_computes_canonical_layout() {
 }
 
 #[test]
-fn codex_exit_scan_needs_unique_recent_rollout_in_same_cwd() {
+fn codex_exit_scan_cannot_identify_even_a_unique_recent_rollout_in_the_same_cwd() {
     let root = temp();
     let dirs = dirs(root.path());
     let mut record = session(AgentKind::Codex, root.path());
@@ -226,7 +237,7 @@ fn codex_exit_scan_needs_unique_recent_rollout_in_same_cwd() {
     record.dispatched_at = Some(0);
     rollout(&first, VENDOR, &record.cwd);
     rollout(&second, UUID, "/a/different/cwd");
-    assert_eq!(scan_vendor_session(&record, &dirs).unwrap().id, VENDOR);
+    assert_eq!(scan_vendor_session(&record, &dirs), None);
     let created = |file| {
         fs::metadata(file)
             .unwrap()

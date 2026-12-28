@@ -3,6 +3,22 @@ use crate::{env, git};
 use anyoned::protocol::Uuid;
 use std::{cell::Cell, ffi::c_void, os::unix::ffi::OsStrExt, path::PathBuf, ptr};
 
+impl From<state::RecoveryPlan> for AnyoneRecoveryPlan {
+    fn from(plan: state::RecoveryPlan) -> Self {
+        use state::RecoveryPlan::*;
+        match plan {
+            Resume => Self::AnyoneRecoveryResume,
+            Fresh => Self::AnyoneRecoveryFresh,
+            Shell => Self::AnyoneRecoveryShell,
+            ChoosePreset => Self::AnyoneRecoveryChoosePreset,
+            DirectoryUnavailable => Self::AnyoneRecoveryMissingDirectory,
+            DataDirectoryChanged => Self::AnyoneRecoveryDataDirectoryChanged,
+            PermissionDenied => Self::AnyoneRecoveryPermissionDenied,
+            Unverified => Self::AnyoneRecoveryUnverified,
+        }
+    }
+}
+
 impl From<state::Error> for AnyoneStatus {
     fn from(error: state::Error) -> Self {
         use state::Error::*;
@@ -16,6 +32,7 @@ impl From<state::Error> for AnyoneStatus {
             HomeConflict => Self::AnyoneHomeConflict,
             NotFound => Self::AnyoneWorkspaceNotFound,
             MissingTerminalProfile => Self::AnyoneMissingTerminalProfile,
+            DirectoryUnverified => Self::AnyoneDirectoryUnverified,
             Invalid | InvalidProfile(_) => Self::AnyoneInvalidArgument,
             ProjectInUse => Self::AnyoneProjectInUse,
             AdoptionUnavailable(_) => Self::AnyoneAdoptionUnavailable,
@@ -119,7 +136,7 @@ impl From<git::ChangeKind> for AnyoneGitChangeKind {
     }
 }
 
-fn with_changes(summary: &git::GitSummary, emit: impl FnOnce(&AnyoneGitChangeList)) {
+fn with_changes(summary: &git::GitSummary, revision: u64, emit: impl FnOnce(&AnyoneGitChangeList)) {
     let files: Vec<_> = summary
         .files
         .iter()
@@ -141,24 +158,21 @@ fn with_changes(summary: &git::GitSummary, emit: impl FnOnce(&AnyoneGitChangeLis
         files: array(&files),
         file_count: files.len(),
         total_count: summary.changed_files,
+        revision,
+        cwd: optional(summary.cwd().to_str()),
+        worktree: optional(summary.worktree().to_str()),
+        branch: AnyoneText::borrowed(&summary.branch),
+        has_head: summary.has_head(),
     });
 }
 
 fn subcall_snapshot(call: &state::SubcallSnapshot) -> AnyoneSubcallSnapshot {
     use state::{StdinKind, SubcallWarning};
-    let (warning, line) = match &call.warning {
-        SubcallWarning::None => (AnyoneSubcallWarning::AnyoneSubcallNoWarning, None),
-        SubcallWarning::Log(line) => (
-            AnyoneSubcallWarning::AnyoneSubcallWarningLog,
-            Some(line.as_str()),
-        ),
-        SubcallWarning::WaitingStdin => {
-            (AnyoneSubcallWarning::AnyoneSubcallWarningWaitingStdin, None)
-        }
-        SubcallWarning::NoFinalOutput => (
-            AnyoneSubcallWarning::AnyoneSubcallWarningNoFinalOutput,
-            None,
-        ),
+    let warning = match call.warning {
+        SubcallWarning::None => AnyoneSubcallWarning::AnyoneSubcallNoWarning,
+        SubcallWarning::Log => AnyoneSubcallWarning::AnyoneSubcallWarningLog,
+        SubcallWarning::WaitingStdin => AnyoneSubcallWarning::AnyoneSubcallWarningWaitingStdin,
+        SubcallWarning::NoFinalOutput => AnyoneSubcallWarning::AnyoneSubcallWarningNoFinalOutput,
     };
     let stdin = match call.stdin {
         StdinKind::Other => AnyoneSubcallStdin::AnyoneSubcallStdinOther,
@@ -186,7 +200,9 @@ fn subcall_snapshot(call: &state::SubcallSnapshot) -> AnyoneSubcallSnapshot {
         stderr_path: optional(call.stderr_path.as_deref()),
         result_path: optional(call.result_path.as_deref()),
         warning,
-        warning_line: optional(line),
+        warning_line: optional(call.log_warning.as_ref().map(|(_, text)| text.as_str())),
+        warning_keyword: optional(call.log_warning.as_ref().map(|(keyword, _)| *keyword)),
+        pending_warning: call.pending_warning,
         timeline_candidate: call.timeline_candidate,
         automatic_log: call
             .automatic_log
@@ -264,28 +280,36 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
         .iter()
         .map(|p| {
             use state::ProjectGitSnapshot::*;
-            let (git_state, branch, changed_files, lines_added, lines_removed) = match &p.git {
-                Unknown => (AnyoneGitState::AnyoneGitUnknown, None, 0, 0, 0),
-                NotRepository => (AnyoneGitState::AnyoneGitNotRepository, None, 0, 0, 0),
-                Ready {
-                    branch,
-                    changed_files,
-                    lines_added,
-                    lines_removed,
-                } => (
-                    AnyoneGitState::AnyoneGitReady,
-                    Some(branch.as_str()),
-                    *changed_files,
-                    *lines_added,
-                    *lines_removed,
-                ),
-            };
+            let (git_state, branch, worktree, changed_files, lines_added, lines_removed) =
+                match &p.git {
+                    Unknown => (AnyoneGitState::AnyoneGitUnknown, None, None, 0, 0, 0),
+                    Failed => (AnyoneGitState::AnyoneGitFailed, None, None, 0, 0, 0),
+                    NotRepository => (AnyoneGitState::AnyoneGitNotRepository, None, None, 0, 0, 0),
+                    Ready {
+                        worktree,
+                        branch,
+                        changed_files,
+                        lines_added,
+                        lines_removed,
+                    } => (
+                        AnyoneGitState::AnyoneGitReady,
+                        Some(branch.as_str()),
+                        Some(worktree.as_str()),
+                        *changed_files,
+                        *lines_added,
+                        *lines_removed,
+                    ),
+                };
             AnyoneProjectSnapshot {
                 id: p.id,
                 name: AnyoneText::borrowed(&p.fields.name),
                 root: AnyoneText::borrowed(&p.fields.root_path),
                 branch: optional(branch),
                 git_state,
+                git_cwd: optional(p.git_cwd.as_deref()),
+                git_refreshing: p.git_refreshing,
+                git_revision: p.git_revision,
+                worktree: optional(worktree),
                 changed_files,
                 lines_added,
                 lines_removed,
@@ -306,6 +330,7 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
             extra_env: AnyoneText::borrowed(&p.extra_env),
             option_as_alt: p.option_as_alt.as_str().into(),
             is_default: p.is_default,
+            launch_risks: p.launch_risks,
             sort_order: p.sort_order,
         })
         .collect::<Vec<_>>();
@@ -330,11 +355,19 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
                 title: optional(s.title.as_deref()),
                 lifecycle: s.lifecycle.into(),
                 unread: s.unread,
+                run_us: s.run_us,
+                read_version: s.read_version,
                 core_id: s.core_id.unwrap_or(0),
+                replay: match s.replay_truncated {
+                    None => AnyoneReplay::AnyoneNoReplay,
+                    Some(false) => AnyoneReplay::AnyoneReplayComplete,
+                    Some(true) => AnyoneReplay::AnyoneReplayTruncated,
+                },
                 exit_kind,
                 exit_value,
                 last_error: optional(s.last_error.as_deref()),
                 recovery_confirmation: s.recovery_confirmation,
+                adopted: s.adopted,
                 visible: s.visible,
                 displaced: s.displaced,
                 created_at: s.created_at,
@@ -440,7 +473,12 @@ impl ForeignCallback {
             status: AnyoneStatus::AnyoneOk,
             request: 0,
             outcome: AnyoneWorkspaceDone,
+            launch_risks: 0,
+            launch_agent: optional(None),
+            recovery: AnyoneRecoveryPlan::AnyoneRecoveryUnverified,
             row_id: 0,
+            worktree: optional(None),
+            branch: optional(None),
             has_uuid: false,
             uuid: AnyoneUuid::default(),
             notification_title: optional(None),
@@ -451,6 +489,7 @@ impl ForeignCallback {
             history: ptr::null(),
             subcall_timeline: ptr::null(),
             notification_subcall_id: 0,
+            notification_run_us: 0,
         };
         let send = |event: &_| {
             IN_CALLBACK.with(|flag| {
@@ -488,6 +527,13 @@ impl ForeignCallback {
                         event.outcome = AnyoneWorkspaceProject;
                         event.row_id = id;
                     }
+                    Ok(state::Outcome::Directory { worktree, branch }) => {
+                        event.outcome = AnyoneWorkspaceDirectory;
+                        event.worktree = optional(worktree.as_deref());
+                        event.branch = optional(branch.as_deref());
+                        send(&event);
+                        return;
+                    }
                     Ok(state::Outcome::Profile(id)) => {
                         event.outcome = AnyoneWorkspaceProfile;
                         event.row_id = id;
@@ -496,6 +542,30 @@ impl ForeignCallback {
                         event.outcome = AnyoneWorkspaceSessionId;
                         event.has_uuid = true;
                         event.uuid = uuid.into();
+                    }
+                    Ok(state::Outcome::Recovery(plan)) => {
+                        event.outcome = AnyoneWorkspaceRecoveryPlan;
+                        event.recovery = plan.into();
+                    }
+                    Ok(state::Outcome::LaunchReview {
+                        agent,
+                        risks,
+                        recovery,
+                    }) => {
+                        event.outcome = AnyoneWorkspaceLaunchReview;
+                        event.launch_agent = AnyoneText::borrowed(agent.as_str());
+                        event.launch_risks = risks;
+                        if let Some(uuid) = recovery {
+                            event.has_uuid = true;
+                            event.uuid = uuid.into();
+                        }
+                    }
+                    Err(state::Error::Launch(error)) => {
+                        let detail = error.to_string();
+                        event.status = state::Error::Launch(error).into();
+                        event.error_detail = AnyoneText::borrowed(&detail);
+                        send(&event);
+                        return;
                     }
                     Err(state::Error::InvalidProfile(error)) => {
                         event.status = AnyoneStatus::AnyoneInvalidArgument;
@@ -531,7 +601,8 @@ impl ForeignCallback {
                         effort: optional(session.effort.as_deref()),
                         created_at: session.created_at,
                         archived_at: session.archived_at,
-                        starts_new_conversation: session.starts_new_conversation,
+                        cwd: AnyoneText::borrowed(&session.cwd),
+                        recovery: session.recovery.into(),
                     })
                     .collect();
                 let list = AnyoneHistoryList {
@@ -548,6 +619,7 @@ impl ForeignCallback {
             state::Event::Changes {
                 request,
                 project,
+                revision,
                 summary,
             } => {
                 event.kind = AnyoneWorkspaceCommand;
@@ -555,7 +627,7 @@ impl ForeignCallback {
                 event.outcome = AnyoneWorkspaceChanges;
                 event.row_id = project;
                 if let Some(summary) = summary {
-                    return with_changes(summary, |changes| {
+                    return with_changes(summary, revision, |changes| {
                         event.changes = changes;
                         send(&event);
                     });
@@ -575,13 +647,19 @@ impl ForeignCallback {
             }
             state::Event::StoreRebuilt => event.kind = AnyoneWorkspaceStoreRebuilt,
             state::Event::DaemonDisconnected => event.kind = AnyoneWorkspaceDaemonDisconnected,
-            state::Event::Notification(uuid, notification, subcall) => {
+            state::Event::Notification {
+                uuid,
+                run_us,
+                note,
+                subcall,
+            } => {
+                event.notification_run_us = run_us;
                 event.notification_subcall_id = subcall.unwrap_or_default();
                 event.kind = AnyoneWorkspaceNotification;
                 event.has_uuid = true;
                 event.uuid = uuid.into();
-                event.notification_title = AnyoneText::borrowed(&notification.title);
-                event.notification_body = AnyoneText::borrowed(&notification.body);
+                event.notification_title = AnyoneText::borrowed(&note.title);
+                event.notification_body = AnyoneText::borrowed(&note.body);
                 send(&event);
                 return;
             }
@@ -677,11 +755,7 @@ impl ForeignCallback {
 /// Sends a fixed bridge sample through the same conversion and callback path
 /// as a live workspace, on the calling thread. False for an unknown variant.
 pub(super) fn emit_sample(variant: usize, function: Callback, ctx: *mut c_void) -> bool {
-    let Some(snapshot) = sample::snapshot(variant) else {
-        return false;
-    };
-    ForeignCallback { function, ctx }.emit(state::Event::Snapshot(&snapshot));
-    true
+    sample::emit(variant, ForeignCallback { function, ctx })
 }
 
 mod sample;

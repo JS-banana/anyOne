@@ -500,6 +500,171 @@ fn stale_input_credits_do_not_release_new_attachment_reservations() {
 }
 
 #[test]
+fn rejected_user_frame_reports_once_without_exposing_its_bytes_or_retrying() {
+    let home = temp();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (mut driver, mut peer) = driver(&shared, home.path());
+    let callback: &Callback = &|_, _| {};
+    let id = inject_attach(&mut driver, &mut peer, SIZE, 0, callback);
+    for user in [false, true] {
+        driver.write(id, b"private-test-input".to_vec(), user);
+        flush(&mut driver);
+        let Request::Input { request_id, .. } = request(&mut peer) else {
+            panic!("expected input")
+        };
+        driver.message(
+            Message::Error {
+                request_id,
+                code: ErrorCode::QueueFull,
+                message: String::new(),
+            },
+            callback,
+        );
+        let session = driver.sessions.get_mut(&id).unwrap();
+        assert_eq!(session.summary.input_rejected, user);
+        assert!(!format!("{:?}", session.summary).contains("private-test-input"));
+        session.publish_summary(id, callback);
+        assert!(!session.summary.input_rejected);
+        flush(&mut driver);
+        assert_quiet(&mut peer);
+    }
+}
+
+#[test]
+fn rejected_pointer_actions_warn_without_marking_keyboard_input() {
+    use crate::{
+        ffi::{
+            ANYONE_MOUSE_LEFT, ANYONE_MOUSE_MOTION, ANYONE_MOUSE_PRESS, ANYONE_MOUSE_RELEASE,
+            AnyoneMouseEvent,
+        },
+        vt::pointer::{MOUSE_RESERVATION, Scroll},
+    };
+    let home = temp();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (mut driver, mut peer) = driver(&shared, home.path());
+    let callback: &Callback = &|_, _| {};
+    let id = inject_attach(&mut driver, &mut peer, SIZE, 0, callback);
+    driver.sessions.get_mut(&id).unwrap().summary.has_user_input = false;
+    driver.message(output(test_uuid(), 0, b"\x1b[?1003;1006h"), callback);
+    let mouse = AnyoneMouseEvent {
+        action: ANYONE_MOUSE_PRESS,
+        button: ANYONE_MOUSE_LEFT,
+        x_px: 0.1,
+        y_px: 8.0,
+        modifiers: 0,
+        click_count: 1,
+    };
+    let wheel = Scroll {
+        lines: 1.0,
+        x_px: 0.0,
+        y_px: 0.0,
+        modifiers: 0,
+    };
+    let wheel_reservation = wheel.reserved();
+    for (pointer, reserve, warn) in [
+        (Pointer::Mouse(mouse), MOUSE_RESERVATION, true),
+        (
+            Pointer::Mouse(AnyoneMouseEvent {
+                action: ANYONE_MOUSE_MOTION,
+                x_px: 39.9,
+                ..mouse
+            }),
+            MOUSE_RESERVATION,
+            false,
+        ),
+        (
+            Pointer::Mouse(AnyoneMouseEvent {
+                action: ANYONE_MOUSE_RELEASE,
+                ..mouse
+            }),
+            MOUSE_RESERVATION,
+            true,
+        ),
+        (Pointer::Scroll(wheel), wheel_reservation, true),
+    ] {
+        driver.pointer(id, pointer, reserve);
+        flush(&mut driver);
+        let Request::Input { request_id, .. } = request(&mut peer) else {
+            panic!("expected pointer input")
+        };
+        driver.message(
+            Message::Error {
+                request_id,
+                code: ErrorCode::QueueFull,
+                message: String::new(),
+            },
+            callback,
+        );
+        let session = driver.sessions.get_mut(&id).unwrap();
+        assert_eq!(session.summary.input_rejected, warn);
+        assert!(!session.summary.has_user_input);
+        session.publish_summary(id, callback);
+    }
+}
+
+#[test]
+fn rejection_before_lag_is_reported_once_after_reattach() {
+    let home = temp();
+    let shared = Shared {
+        queue: kqueue::Queue::new().unwrap(),
+        inbox: Mutex::default(),
+        atlas: Mutex::default(),
+    };
+    let (mut driver, mut peer) = driver(&shared, home.path());
+    let uuid = test_uuid();
+    let (callback, rx) = events();
+    let id = inject_attach(&mut driver, &mut peer, SIZE, 0, &*callback);
+    while rx.try_recv().is_ok() {}
+    driver.write(id, b"test".to_vec(), true);
+    flush(&mut driver);
+    let Request::Input { request_id, .. } = request(&mut peer) else {
+        panic!("expected input")
+    };
+    driver.message(
+        Message::Error {
+            request_id,
+            code: ErrorCode::QueueFull,
+            message: String::new(),
+        },
+        &*callback,
+    );
+    driver.message(Message::Lagged { uuid, at: 0 }, &*callback);
+    flush(&mut driver);
+    let Request::Attach { request_id, .. } = request(&mut peer) else {
+        panic!("expected reattach")
+    };
+    driver.message(
+        Message::Attached {
+            request_id,
+            uuid,
+            pid: 42,
+            size: SIZE,
+            start: 0,
+            end: 0,
+            truncated: false,
+            restore: vec![],
+            exit: None,
+        },
+        &*callback,
+    );
+    let rejected = observe(&rx, |ev| match ev {
+        Seen::Summary(_, s) if s.replay_baseline => Some(s.input_rejected),
+        _ => None,
+    });
+    assert!(rejected);
+    assert!(!driver.sessions[&id].summary.input_rejected);
+    assert_quiet(&mut peer);
+}
+
+#[test]
 fn first_input_credit_cannot_make_older_stream_offsets_eligible() {
     let home = temp();
     let shared = Shared {

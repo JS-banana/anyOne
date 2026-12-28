@@ -1,29 +1,29 @@
 import SwiftUI
 
 enum SidebarAppearance {
-  static let row = RoundedRectangle(cornerRadius: 8, style: .continuous)
-  static let sessionHeight: CGFloat = 58
-  static let projectHeader: CGFloat = 38
-  static let sessionInset: CGFloat = 5
-  static let trunkStart: CGFloat = projectHeader / 2 + 13
-  static let trunkX: CGFloat = sessionInset + SidebarTrack.Kind.session.inset
-  static let ease = Animation.easeInOut(duration: 0.19)
-  static let connector = Theme.connector.color
-  static let amber = Theme.amber.color
-  static let highlight = Theme.highlight.color
+  static let row = RoundedRectangle(cornerRadius: DesignTokens.Radius.row, style: .continuous)
+  static let projectCard = RoundedRectangle(
+    cornerRadius: DesignTokens.Radius.card, style: .continuous)
+  static let sessionHeight: CGFloat = DesignTokens.SidebarGeometry.sessionSlotHeight
+  static let projectHeader: CGFloat = DesignTokens.SidebarGeometry.cardHeaderHeight
+  static let sessionInset: CGFloat = DesignTokens.SidebarGeometry.sessionInset
+  static let sessionIconInset = DesignTokens.SidebarGeometry.iconLeading
+  static let sessionIconSize: CGFloat = DesignTokens.SidebarGeometry.iconSize
+  // Keep the terminal and menu visibly actionable before the first hover.
+  static func actionOpacity(active: Bool) -> Double { active ? 0.78 : 0.68 }
+  static let ease = MotionTokens.animation(.disclosure, reduceMotion: false) ?? .default
+  static let connector = DesignTokens.Stroke.tree.color
+  static let amber = DesignTokens.Semantic.waiting.color
+  static let highlight = DesignTokens.Semantic.running.color
 
-  static func accent(_ project: Int64) -> Color {
-    Theme.projectAccents[Int(project.magnitude % UInt64(Theme.projectAccents.count))]
-  }
+  static func inset(for width: CGFloat) -> CGFloat { width < 280 ? 8 : 10 }
 
-  static func tint(_ agent: String) -> Color {
-    switch agent {
-    case "claude": Theme.claude.color
-    case "codex": Theme.codex.color
-    case "agy": Theme.agy.color
-    case "pi": Theme.pi.color
-    default: Theme.shell.color
-    }
+  private static let folderColors = [
+    DesignTokens.Semantic.success, DesignTokens.Semantic.running, DesignTokens.Semantic.accent,
+    DesignTokens.Semantic.pi, DesignTokens.Semantic.waiting,
+  ]
+  static func folderColor(_ id: Int64) -> Color {
+    folderColors[Int(id.magnitude % UInt64(folderColors.count))].color
   }
 }
 
@@ -32,26 +32,76 @@ struct SidebarAgentMark: View {
   var compact = false
 
   var body: some View {
-    let box: CGFloat = compact ? 18 : 26
-    AgentIcon(agent: agent, size: AgentAppearance.sidebarSize(agent, compact: compact))
-      .frame(width: box, height: box)
+    let box: CGFloat =
+      compact
+      ? DesignTokens.SidebarGeometry.subcallIconSize
+      : DesignTokens.SidebarGeometry.iconSize
+    AgentIcon(agent: agent, size: box)
       .accessibilityHidden(true)
   }
 }
 
+/// Tactile hover & press plate without foreground opacity washout.
 struct SidebarRowStyle: ButtonStyle {
   let radius: CGFloat
+  var pressScale: CGFloat = 0.992
+  var leadingInset: CGFloat = 0
   @State private var hovering = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.isEnabled) private var isEnabled
 
   func makeBody(configuration: Configuration) -> some View {
+    let pressed = configuration.isPressed && isEnabled
+    let hovered = hovering && isEnabled
     configuration.label
-      .background {
+      .overlay {
         RoundedRectangle(cornerRadius: radius, style: .continuous)
-          .fill(.primary.opacity(configuration.isPressed ? 0.11 : hovering ? 0.055 : 0))
-          .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+          .fill(
+            pressed
+              ? DesignTokens.Fill.rowPressed.color
+              : hovered ? DesignTokens.Fill.rowHover.color : .clear
+          )
+          .padding(.leading, leadingInset)
+          .allowsHitTesting(false)
+          .animation(
+            MotionTokens.animation(pressed ? .press : .hover, reduceMotion: reduceMotion),
+            value: pressed ? 2 : (hovered ? 1 : 0))
       }
-      .opacity(configuration.isPressed ? 0.82 : 1)
+      .scaleEffect(pressed && !reduceMotion ? pressScale : 1)
+      .animation(MotionTokens.animation(.press, reduceMotion: reduceMotion), value: pressed)
+      .onHover { hovering = $0 }
+  }
+}
+
+/// Solid primary action button harmonized with `DesignTokens.Semantic.accent`.
+struct ProminentActionStyle: ButtonStyle {
+  var radius: CGFloat = DesignTokens.Radius.control
+  @State private var hovering = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.isEnabled) private var isEnabled
+
+  func makeBody(configuration: Configuration) -> some View {
+    let pressed = configuration.isPressed && isEnabled
+    let hovered = hovering && isEnabled
+    let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+    configuration.label
+      .foregroundStyle(DesignTokens.Text.onAccent.color)
+      .background {
+        shape.fill(DesignTokens.Semantic.accent.color)
+          .overlay {
+            if pressed {
+              shape.fill(Color.black.opacity(0.14))
+            } else if hovered {
+              shape.fill(Color.white.opacity(0.10))
+            }
+          }
+          .animation(
+            MotionTokens.animation(pressed ? .press : .hover, reduceMotion: reduceMotion),
+            value: pressed ? 2 : (hovered ? 1 : 0))
+      }
+      .opacity(isEnabled ? 1 : 0.45)
+      .scaleEffect(pressed && !reduceMotion ? 0.985 : 1)
+      .animation(MotionTokens.animation(.press, reduceMotion: reduceMotion), value: pressed)
       .onHover { hovering = $0 }
   }
 }
@@ -61,11 +111,12 @@ struct SidebarRowStyle: ButtonStyle {
 struct SidebarBranch: Shape {
   let last: Bool
   var elbow: CGFloat?
+  var curveRadius: CGFloat = DesignTokens.SidebarGeometry.elbowRadius
 
   func path(in rect: CGRect) -> Path {
     let y = elbow ?? rect.midY
     let x = rect.minX + 0.5
-    let curve = min(7, y - rect.minY, rect.width)
+    let curve = min(curveRadius, y - rect.minY, rect.width)
     var path = Path()
     path.move(to: CGPoint(x: x, y: rect.minY))
     path.addLine(to: CGPoint(x: x, y: y - curve))

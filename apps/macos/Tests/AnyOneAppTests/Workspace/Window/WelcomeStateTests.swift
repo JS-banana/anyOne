@@ -10,6 +10,8 @@ struct WelcomeStateTests {
     var state = WelcomeState()
     #expect(state.phase.text == "读取缓存中…")
     #expect(state.rows == ["待识别", "待识别", "待识别", "待识别"])
+    #expect(state.availability(of: "pi") == .checking)
+    #expect(state.availability(of: "shell") == nil)
 
     let cache = Detection(
       mode: "-lc",
@@ -21,6 +23,9 @@ struct WelcomeStateTests {
       ])
     state.read(cache)
     #expect(state.phase.text == "来自缓存")
+    #expect(state.availability(of: "codex") == .missingNode)
+    #expect(state.availability(of: "agy") == .missing)
+    #expect(state.availability(of: "pi") == .available)
     #expect(
       state.rows == [
         "✓  /tmp/bin/claude", "✓  /tmp/bin/codex  ·  node 未找到", "未找到", "✓  /tmp/bin/pi",
@@ -37,6 +42,9 @@ struct WelcomeStateTests {
         Agent(kind: "pi", path: nil, nodeOK: false),
       ])
     state.finish(refreshed, ms: 4_200)
+    #expect(state.availability(of: "codex") == .available)
+    #expect(state.unavailableReason(for: "codex") == nil)
+    #expect(state.availability(of: "pi") == .missing)
     #expect(state.phase.text == "已刷新（4.2 秒，-ilc）")
     #expect(state.rows == ["未找到", "✓  /tmp/nvm/codex  ·  node 可用", "✓  /tmp/bin/agy", "未找到"])
   }
@@ -49,6 +57,44 @@ struct WelcomeStateTests {
     state.finish(nil, ms: 10)
     #expect(state.phase.text == "环境刷新失败")
     #expect(state.rows.allSatisfy { $0 == "待识别" })
+    #expect(state.availability(of: "claude") == .unknown)
+    #expect(state.unavailableReason(for: "claude") == nil)
+  }
+
+  @MainActor @Test func remindersAndRecentRowsFollowTheDisplayedProjectAndRun() throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 720, height: 440), instance: .isolated(101))
+    defer { main.window.close() }
+    let now = Date()
+    let unread = WorkspaceSnapshot.Session.make(unread: true, coreID: 1, now: now)
+    let waiting = WorkspaceSnapshot.Session.make(
+      lifecycle: AnyoneWaitingQuestion.rawValue, coreID: 2)
+    let older = WorkspaceSnapshot.Session.make(coreID: 3, now: now.addingTimeInterval(-90))
+    let newest = WorkspaceSnapshot.Session.make(lifecycle: AnyoneDormant.rawValue, now: now)
+    let other = WorkspaceSnapshot.Session.make(projectID: 2, unread: true, coreID: 4)
+    let snapshot = WorkspaceSnapshot.make(
+      projects: [
+        .init(id: 1, name: "Test", root: "/tmp"), .init(id: 2, name: "Test", root: "/else"),
+      ],
+      sessions: [
+        unread, older, waiting, other, newest,
+        .make(displaced: true, now: now), .make(lifecycle: AnyoneClosing.rawValue, now: now),
+      ])
+    main.showSnapshot(snapshot, selected: nil, collapsed: [1, 2], now: now, preview: nil)
+    let welcome = try #require(panel(NSHostingView<WorkspaceWelcome>.self, in: main))
+    let first = try #require(welcome.rootView.project)
+    #expect(first.attention.map(\.id) == [waiting.id, unread.id])
+    #expect(first.recent.map(\.id) == [newest.id, older.id])
+    #expect(main.selection == nil && main.visibleSessionIDs.isEmpty)
+    let previous = try #require(first.recent.last)
+    #expect(!previous.matches(.make(id: older.id, coreID: 5)))
+    main.projectContext = 2
+    let second = try #require(welcome.rootView.project)
+    #expect(second.attention.map(\.id) == [other.id] && second.recent.isEmpty)
+    welcome.rootView.openSession(previous)
+    #expect(main.selection == nil)
+    welcome.rootView.openSession(try #require(second.attention.first))
+    #expect(main.selection == other.id && main.visibleSessionIDs == [other.id])
   }
 
   @MainActor

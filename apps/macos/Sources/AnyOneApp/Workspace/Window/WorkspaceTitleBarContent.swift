@@ -28,6 +28,7 @@ struct WorkspaceTitleBarContent: Equatable {
     let resetsAt: Date?
     let expiresAt: Date?
     let display: QuotaPreferences
+    private let expired: Bool
 
     init(
       window: QuotaWindow, quota: WorkspaceSnapshot.Quota, now: Date,
@@ -39,7 +40,9 @@ struct WorkspaceTitleBarContent: Equatable {
       // A window with no reset time is a dated observation, never a predicted reset.
       let horizon: TimeInterval = window == .fiveHours ? 5 * 3600 : 7 * 86400
       let expires = quota.resetsAt ?? observedAt.addingTimeInterval(horizon)
-      let valid = expires > now && (0...100).contains(quota.usedPercent)
+      let available = (0...100).contains(quota.usedPercent)
+      expired = available && expires <= now
+      let valid = available && expires > now
       percent = valid ? quota.usedPercent : nil
       resetsAt = valid ? quota.resetsAt : nil
       expiresAt = valid ? expires : nil
@@ -64,12 +67,12 @@ struct WorkspaceTitleBarContent: Equatable {
 
     var remaining: Double? { percent.map { 100 - $0 } }
 
-    var remainingText: String { Self.format(remaining) }
+    var remainingText: String { format(remaining) }
     var displayPercent: Double? { display.value == .remaining ? remaining : percent }
-    var displayText: String { Self.format(displayPercent) }
+    var displayText: String { format(displayPercent) }
 
-    private static func format(_ value: Double?) -> String {
-      guard let percent = value else { return "暂无数据" }
+    private func format(_ value: Double?) -> String {
+      guard let percent = value else { return expired ? "已过期" : "未提供" }
       if percent == 0 { return "0%" }
       if percent < 1 { return "<1%" }
       if percent > 99 && percent < 100 { return ">99%" }
@@ -85,7 +88,8 @@ struct WorkspaceTitleBarContent: Equatable {
 
     var accessibilityLabel: String {
       displayPercent == nil
-        ? "\(window.spoken)暂无数据" : "\(window.spoken)\(display.value.rawValue) \(displayText)"
+        ? "\(window.spoken)\(displayText)"
+        : "\(window.spoken)\(display.value.rawValue) \(displayText)"
     }
   }
 
@@ -108,34 +112,88 @@ struct WorkspaceTitleBarContent: Equatable {
   let branch: String?
   var folder: String? { directory?.label }
   let title: String?
+  let positionLabel: String?
+  let positionHelp: String?
   let directory: WorkspaceDirectory?
   let pools: [Pool]
+  let agent: String?
+  let configuration: String?
+  let toolDetail: String?
+  let effort: String?
   let model: String?
   let usage: WorkspaceSnapshot.SessionUsage?
 
+  /// Split model name and uppercase effort tag cleanly for the titlebar capsule
+  /// while always prioritizing observed effort over static model suffixes.
+  var modelDisplay: (name: String, effortBadge: String?)? {
+    guard let detail = toolDetail, !detail.isEmpty else { return nil }
+    if configuration != nil { return (detail, effort?.uppercased()) }
+    if agent == "agy", let family = LaunchSuggestions.family(kind: "agy", model: detail),
+      let level = family.level(for: detail)
+    {
+      if let effort, !effort.isEmpty, effort.caseInsensitiveCompare(level) != .orderedSame {
+        return (detail, effort.uppercased())
+      }
+      return (family.prefix, level.uppercased())
+    }
+    if let effort, !effort.isEmpty {
+      let cleaned = AgentAppearance.displayedModel(detail, showing: effort) ?? detail
+      return (cleaned, effort.uppercased())
+    }
+    return (detail, nil)
+  }
+
+  /// Compact token and USD cost readout surfaced in the telemetry capsule when space allows.
+  var compactUsageSummary: String? {
+    guard let usage else { return nil }
+    var parts: [String] = []
+    if usage.tokens.hasValues { parts.append(Self.tokenCount(usage.tokens.total)) }
+    if let cost = usage.costUSD, cost.isFinite, cost >= 0 { parts.append(Self.cost(cost)) }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+  }
+
   var path: String {
-    [project, folder ?? branch, title].compactMap { $0 }.joined(separator: " › ")
+    [project, folder, branch, title].compactMap { $0 }.joined(separator: " › ")
   }
   var outputSpeed: String? {
     guard let speed = usage?.outputTokensPerSecond, speed.isFinite, speed > 0 else { return nil }
     return Self.speed(speed) + " t/s"
   }
   var speedHelp: String {
-    "本会话近期输出速度，含首个 token 等待。统计最近最多 5 次输出不少于 200 token 的响应。"
+    "本会话近期均速按耗时加权，含首个 token 等待。统计最近最多 5 次输出不少于 200 token 的响应。"
   }
   var nextExpiration: Date? { pools.flatMap(\.limits).compactMap(\.expiresAt).min() }
+
+  var tightestPool: Pool? {
+    guard let limit = Quota.tightest(in: pools.flatMap(\.limits)),
+      let pool = pools.first(where: { $0.limits.contains(limit) })
+    else { return nil }
+    return Pool(agent: pool.agent, partner: pool.partner, limits: [limit])
+  }
 
   init(
     project: WorkspaceSnapshot.Project? = nil, session: WorkspaceSnapshot.Session? = nil,
     rootAliases: Set<UUID> = [], quotas: [WorkspaceSnapshot.Quota] = [], now: Date = .distantPast,
     display: QuotaPreferences = .init()
   ) {
-    self.display = display
+    self.init(
+      project: project, session: session, rootAliases: rootAliases,
+      subscriptions: WorkspaceQuotaContent(
+        session: session, quotas: quotas, now: now, display: display))
+  }
+
+  init(
+    project: WorkspaceSnapshot.Project?, session: WorkspaceSnapshot.Session?,
+    rootAliases: Set<UUID>, subscriptions: WorkspaceQuotaContent, launchDirectory: String? = nil,
+    positionHint: (label: String, help: String)? = nil
+  ) {
+    display = subscriptions.display
     self.project = project?.name
     directory = project.flatMap {
-      WorkspaceDirectory(project: $0, session: session, rootAliases: rootAliases)
+      WorkspaceDirectory(
+        project: $0, session: session, rootAliases: rootAliases, launchDirectory: launchDirectory)
     }
-    if directory?.isRoot == true, let git = project?.git, git.isReady,
+    if let directory, let git = project?.git, git.matches(directory), git.isReady,
       let name = git.branch, !name.isEmpty
     {
       branch = git.changedFiles > 0 ? "\(name)*" : name
@@ -143,39 +201,50 @@ struct WorkspaceTitleBarContent: Equatable {
       branch = nil
     }
     title = session.map(WorkspacePresentation.title)
+    positionLabel = positionHint?.label
+    positionHelp = positionHint?.help
 
     // A temporary foreground identity does not give a shell its own account.
     if let session, session.agentKind != "shell" {
+      agent = session.agentKind
       model = session.modelSummary
+      let resolvedEffort = [session.usage.observedEffort, session.effort]
+        .compactMap { $0 }.first { !$0.isEmpty }
+      effort = resolvedEffort
       usage = display.showsUsage ? session.usage : nil
-      let agent = session.agentKind
-      let modelID = session.activeModel?.lowercased() ?? ""
-      let partner = agent == "agy" && modelID.hasPrefix("3p-")
-      let gemini =
-        modelID == "gemini" || modelID.hasPrefix("gemini-") || modelID.hasPrefix("gemini ")
-      guard agent != "agy" || gemini || partner else {
+      let current = subscriptions.accounts.first {
+        $0.current && $0.agent == session.agentKind && $0.accountID == session.usage.quotaAccountID
+      }
+      configuration = current?.number.map { "配置 \($0)" }
+      if let configuration {
+        toolDetail = configuration
+      } else if session.agentKind == "agy", let partner = current?.currentPartner {
+        toolDetail = partner ? "第三方模型" : "Gemini"
+      } else if session.agentKind == "claude", let name = session.activeModel,
+        name.lowercased().hasPrefix("claude-")
+      {
+        toolDetail = String(name.dropFirst("claude-".count))
+      } else {
+        toolDetail = session.activeModel?.split(separator: "/").last.map(String.init)
+      }
+      guard let current, let partner = current.currentPartner else {
         pools = []
         return
       }
-      let limits = display.selectedLimits(
-        Quota.limits(
-          in: quotas, agent: agent, account: session.usage.quotaAccountID, partner: partner,
-          now: now,
-          display: display))
-      pools = limits.isEmpty ? [] : [Pool(agent: agent, partner: partner, limits: limits)]
+      let limits = display.selectedLimits(partner ? current.partner : current.primary)
+      pools = limits.isEmpty ? [] : [Pool(agent: current.agent, partner: partner, limits: limits)]
     } else {
+      agent = nil
+      configuration = nil
+      toolDetail = nil
+      effort = nil
       model = nil
       usage = nil
-      pools = Self.summary(quotas, now: now, display: display)
+      pools = Self.summary(subscriptions.accounts)
     }
   }
 
-  private static func summary(
-    _ quotas: [WorkspaceSnapshot.Quota], now: Date, display: QuotaPreferences
-  ) -> [Pool] {
-    guard !quotas.isEmpty else { return [] }
-    let accounts = WorkspaceQuotaContent(session: nil, quotas: quotas, now: now, display: display)
-      .accounts
+  private static func summary(_ accounts: [WorkspaceQuotaContent.Account]) -> [Pool] {
     return WorkspaceQuotaContent.providers.compactMap { agent in
       let provider = accounts.filter { $0.agent == agent }
       let primary = provider.flatMap(\.primary)
@@ -204,7 +273,7 @@ struct WorkspaceTitleBarContent: Equatable {
     let speed = usage.outputTokensPerSecond
     if speed.isFinite, speed > 0 {
       let value = Self.speed(speed)
-      items.append(spoken ? "输出速度每秒 \(value) token" : "输出速度 \(value) t/s")
+      items.append(spoken ? "近期均速每秒 \(value) token" : "近期均速 \(value) t/s")
     }
     return items.isEmpty ? nil : items.joined(separator: spoken ? "，" : "\n")
   }
@@ -222,7 +291,9 @@ struct WorkspaceTitleBarContent: Equatable {
     String(format: dollars < 100 ? "$%.2f" : "$%.0f", dollars)
   }
 
-  static func speed(_ perSecond: Double) -> String { String(format: "%.1f", perSecond) }
+  static func speed(_ perSecond: Double) -> String {
+    perSecond > 0 && perSecond < 0.1 ? "<0.1" : String(format: "%.1f", perSecond)
+  }
 }
 
 extension WorkspaceSnapshot.TokenUsage {

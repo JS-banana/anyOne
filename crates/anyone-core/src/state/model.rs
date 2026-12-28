@@ -38,6 +38,8 @@ pub(super) struct Session {
     pub row: store::Session,
     pub core_id: Option<u64>,
     pub replaying: bool,
+    /// Present only after a completed replay of this attachment.
+    pub replay_truncated: Option<bool>,
     pub remote: Option<Size>,
     pub uuid_released: bool,
     pub close_ticket: Option<u64>,
@@ -49,10 +51,10 @@ pub(super) struct Session {
     pub check_exit_screen: bool,
     pub visible: bool,
     pub displaced: bool,
-    pub queued_launch: bool,
+    pub queued_launch: Option<Box<git::LaunchDirectory>>,
     pub agy_auth_grace: Option<Instant>,
     pub pending_auth: Option<(io::StatusChange, bool)>,
-    pub last_viewed: Option<Instant>,
+    pub read_version: u64,
     pub vendor_lookup: metadata::VendorLookup,
     pub title_scan: crate::agents::TitleScan,
     pub terminal_title: Option<String>,
@@ -68,6 +70,7 @@ impl Session {
             row,
             core_id: None,
             replaying: false,
+            replay_truncated: None,
             remote: None,
             uuid_released: false,
             close_ticket: None,
@@ -79,10 +82,10 @@ impl Session {
             check_exit_screen: false,
             visible: false,
             displaced: false,
-            queued_launch: false,
+            queued_launch: None,
             agy_auth_grace,
             pending_auth: None,
-            last_viewed: None,
+            read_version: 1,
             vendor_lookup: metadata::VendorLookup::default(),
             title_scan: crate::agents::TitleScan::default(),
             terminal_title: None,
@@ -126,11 +129,26 @@ impl Session {
         {
             return None;
         }
-        Some(
-            row.dispatched_at
-                .unwrap_or_else(|| row.created_at.saturating_mul(1000))
-                .max(1),
-        )
+        Some(self.run_us())
+    }
+
+    pub(super) fn run_us(&self) -> i64 {
+        self.row
+            .dispatched_at
+            .unwrap_or_else(|| self.row.created_at.saturating_mul(1000))
+            .max(1)
+    }
+
+    pub(super) fn readable(&self) -> bool {
+        !self.row.closing
+            && !self.replaying
+            && !self.displaced
+            && (!self.check_exit_screen || self.remaining_processes)
+            && self.lifecycle() != Lifecycle::Dormant
+            && ((self.visible && self.core_id.is_some())
+                || (self.finished_run().is_some()
+                    && (self.exit_screen_empty
+                        || (self.remote.is_none() && self.core_id.is_none()))))
     }
 
     pub(super) fn has_background_work(&self) -> bool {
@@ -161,9 +179,12 @@ pub(super) struct State {
     pub sessions: Vec<Session>,
     pub has_archived_sessions: bool,
     pub history_revision: u64,
+    pub inspections: history::Inspections,
     pub quotas: store::quotas::Quotas,
     pub focused: Option<Uuid>,
     pub app_active: bool,
+    pub reading_window_visible: bool,
+    pub reader: Option<Reading>,
     pub foreground: Vec<(Instant, Option<Uuid>)>,
     pub activity_delivered: Option<Instant>,
     pub hydrated: Option<env::Hydrated>,
@@ -172,12 +193,15 @@ pub(super) struct State {
     awaiting_hydration: VecDeque<(CommandId, Uuid)>,
     pub git_thread: Option<(GitJob, JoinHandle<()>)>,
     pub git_pending: VecDeque<(GitJob, PathBuf)>,
+    pub directory_preview: Option<(CommandId, i64, Box<git::LaunchDirectory>)>,
     pub git_changes: git_changes::Changes,
     pub inventory: Inventory,
     pub closing: super::closing::Closing,
     pub daemon_restart: Option<daemon_update::DaemonRestart>,
     pub attachments: attach::Attachments,
     pub recovery: Option<recovery::Recovery>,
+    pub spawning: Option<commands::Launch>,
+    pub launch_review: Option<(CommandId, commands::ReviewedLaunch)>,
     pub subcalls: subcalls::Observer,
     pub system: system::Telemetry,
     pub companion: Option<super::companion::Companion>,
@@ -229,18 +253,24 @@ impl State {
             quotas: model.quotas,
             has_archived_sessions: model.has_archived_sessions,
             history_revision: 0,
+            inspections: history::Inspections::default(),
             focused: None,
             app_active: false,
+            reading_window_visible: false,
+            reader: None,
             foreground: Vec::new(),
             activity_delivered: None,
             git_thread: None,
             git_pending: VecDeque::new(),
+            directory_preview: None,
             git_changes: git_changes::Changes::default(),
             inventory: Inventory::default(),
             closing: super::closing::Closing::default(),
             daemon_restart: None,
             attachments: attach::Attachments::default(),
             recovery: None,
+            spawning: None,
+            launch_review: None,
             subcalls: subcalls::Observer::default(),
             system: system::Telemetry::default(),
             companion: None,
@@ -295,6 +325,7 @@ impl State {
     }
 
     pub(super) fn reject_pending_launches_for_update(&mut self) {
+        self.cancel_launch_checks_for_update();
         for (request, uuid) in std::mem::take(&mut self.awaiting_hydration) {
             self.reject_launch_for_update(request, uuid);
         }
@@ -321,7 +352,10 @@ impl State {
             {
                 self.tick_auth();
             }
+            // A delayed restart can cancel a later dormant focus. Give
+            // ordered commands their turn before reusing the launch slot.
             if !self.listing()
+                && deferred.is_empty()
                 && self
                     .recovery_deadline()
                     .is_some_and(|due| Instant::now() >= due)
@@ -352,7 +386,7 @@ impl State {
             if self.subcall_deadline(now).is_some_and(|due| due <= now) {
                 self.tick_subcalls(now, reads);
             }
-            if !self.listing() && self.daemon_restart.is_none() {
+            if !self.listing() && self.daemon_restart.is_none() && self.spawning.is_none() {
                 self.tick_finish();
             }
             if self
@@ -392,12 +426,31 @@ impl State {
                 .chain((!self.listing()).then(|| self.auth_deadline()).flatten())
                 .chain((!self.listing()).then(|| self.vendor_deadline()).flatten())
                 .chain(
-                    (!self.listing())
+                    (!self.listing() && deferred.is_empty())
                         .then(|| self.recovery_deadline())
                         .flatten(),
                 )
                 .min();
-            let message = match (!self.listing()).then(|| deferred.pop_front()).flatten() {
+            // Preserve dispatch order and keep a priority Close from
+            // overtaking its Spawn. Other terminals continue to progress.
+            let waits_for_spawn = |message: &Message| {
+                self.spawning.as_ref().is_some_and(|launch| {
+                    matches!(message, Message::Launch(..) | Message::Command(_, Action::RestartDaemon { .. }))
+                        || matches!(message, Message::Command(_, Action::CloseSession(uuid)) if *uuid == launch.uuid)
+                })
+            };
+            let ready = if self.listing() {
+                None
+            } else if self.spawning.is_some() {
+                deferred
+                    .iter()
+                    .position(|m| !waits_for_spawn(m))
+                    .and_then(|i| deferred.remove(i))
+            } else {
+                deferred.pop_front()
+            };
+            let from_inbox = ready.is_none();
+            let message = match ready {
                 Some(message) => message,
                 None => {
                     let received = self.mailbox.receive(deadline);
@@ -412,6 +465,10 @@ impl State {
                     }
                 }
             };
+            if waits_for_spawn(&message) {
+                deferred.push_back(message);
+                continue;
+            }
             if self.daemon_restart.is_some() {
                 match message {
                     Message::Command(request, ref action)
@@ -427,18 +484,49 @@ impl State {
                     _ => (),
                 }
             }
+            // A first spawn can precede the scheduled inventory refresh. Let
+            // a click expedite that one List, but never loop on List failure.
+            if from_inbox
+                && matches!(message, Message::Command(_, Action::VisitNotification(..)))
+                && !self.inventory.known
+                && self.list_deadline().is_some()
+            {
+                self.list_sessions();
+            }
+            // A click withdrawn behind the barrier must not momentarily
+            // publish a stale focus when the list arrives.
+            if let Message::Command(request, Action::WithdrawNotification(id)) = message {
+                if let Some(pos) = deferred.iter().position(|m| {
+                    matches!(m, Message::Command(queued, Action::VisitNotification(..)) if *queued == id)
+                }) {
+                    deferred.remove(pos);
+                    self.complete(id, Err(Error::Invalid));
+                    self.complete(request, Ok(Outcome::Done));
+                    continue;
+                }
+                if self.attachments.pending_visit(id) {
+                    self.command(request, Action::WithdrawNotification(id));
+                    continue;
+                }
+            }
             // Preferences must be able to stop sampling or withdraw an
             // automatic archive while the daemon is preparing its List.
-            if let Message::Command(
-                request,
-                action @ (Action::SetWindowVisible(_)
-                | Action::SetSystemMetrics(_)
-                | Action::SetAutoArchive(_)),
-            ) = message
-            {
-                self.command(request, action);
-                continue;
-            }
+            let message = match message {
+                Message::Command(request, action @ Action::SetWindowVisible(visible, at)) => {
+                    self.command(request, action);
+                    // Only telemetry may overtake List. Apply the same window
+                    // event in order with reader grants, revocations and output.
+                    Message::ReadingWindow(visible, at)
+                }
+                Message::Command(
+                    request,
+                    action @ (Action::SetSystemMetrics(_) | Action::SetAutoArchive(_)),
+                ) => {
+                    self.command(request, action);
+                    continue;
+                }
+                other => other,
+            };
             if self.listing()
                 && let Message::Command(request, Action::FinishExited(ref runs, reopen)) = message
                 && self.closing.claim_automatic(request, runs, reopen)
@@ -456,8 +544,10 @@ impl State {
                 && matches!(
                     message,
                     Message::Command(..)
+                        | Message::ReadingWindow(..)
                         | Message::Launch(..)
                         | Message::Summary(..)
+                        | Message::Remote(io::RemoteEvent::ReplayReset(_))
                         | Message::Remote(io::RemoteEvent::ActivityDelivered(_))
                 )
             {
@@ -466,15 +556,17 @@ impl State {
             }
             match message {
                 Message::Command(request, command) => self.command(request, command),
+                Message::ReadingWindow(visible, at) => self.set_reading_window(visible, at),
                 Message::Launch(request, uuid) => {
                     if self.hydrated.is_none() && self.hydration.is_some() {
                         self.awaiting_hydration.push_back((request, uuid));
-                    } else {
-                        let result = self.launch(uuid);
-                        self.complete(request, result);
+                    } else if let Err(error) = self.launch(request, uuid) {
+                        self.complete(request, Err(error));
                     }
                 }
+                Message::SpawnResult(request, result) => self.spawn_result(request, result),
                 Message::Hydrated(result, ms) => self.finish_hydration(result, ms),
+                Message::Inspected(request, report) => self.inspected(request, report),
                 Message::ProjectResolved(result) => self.project_resolved(result),
                 Message::ChangesCollected(project, result) => {
                     self.changes_collected(project, result)
@@ -482,6 +574,9 @@ impl State {
                 Message::Sessions(result) => self.listed(result),
                 Message::Remote(event) => self.remote_event(event),
                 Message::RuntimeFailed => {
+                    if let Some(launch) = &self.spawning {
+                        self.spawn_result(launch.request, Err(io::SpawnError::Uncertain));
+                    }
                     self.inventory.listing = false;
                     self.finish_list_failed();
                     self.inventory.due = None;
@@ -544,7 +639,12 @@ impl State {
             return Ok(());
         };
         if summary.replay_baseline || summary.io_error || summary.exit.is_some() {
-            self.sessions[index].replaying = false;
+            let s = &mut self.sessions[index];
+            s.replaying = false;
+            if summary.replay_baseline {
+                s.replay_truncated = summary.replay_truncated;
+                self.push.pending = true;
+            }
         }
         self.observe_shell(index, summary);
         if summary.io_error {
@@ -635,11 +735,12 @@ impl State {
             || s.row.spawn_uncertain
         {
             let last_active_at = now()?;
+            let unread = s.row.unread || (newly_ended && error.is_some());
             self.store.record_exit(
                 &s.row.id,
                 store::SessionStatus {
                     state: lifecycle.as_str(),
-                    unread: s.row.unread,
+                    unread,
                     last_active_at,
                 },
                 code,
@@ -647,6 +748,10 @@ impl State {
                 error.as_deref(),
             )?;
             s.row.state = lifecycle.as_str().into();
+            if newly_ended {
+                s.read_version += 1;
+            }
+            s.row.unread = unread;
             s.row.last_active_at = last_active_at;
             s.row.last_exit_code = code;
             s.row.last_exit_signal = signal;
