@@ -274,6 +274,21 @@ typedef enum AnyoneReplay AnyoneReplay;
 typedef uint32_t AnyoneReplay;
 #endif // __STDC_VERSION__ >= 202311L
 
+enum AnyoneQuotaPool
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneQuotaUnknown = 0,
+  AnyoneQuotaPrimary = 1,
+  AnyoneQuotaPartner = 2,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneQuotaPool AnyoneQuotaPool;
+#else
+typedef uint32_t AnyoneQuotaPool;
+#endif // __STDC_VERSION__ >= 202311L
+
 enum AnyoneSubcallStdin
 #if __STDC_VERSION__ >= 202311L
   : uint32_t
@@ -796,6 +811,7 @@ typedef struct {
    * Zero for agents without a quota source. Otherwise stable for this workspace lifetime.
    */
   uint32_t quota_account_id;
+  AnyoneQuotaPool quota_pool;
   /**
    * Reported or measured session cost in US dollars. Negative when unknown.
    */
@@ -888,6 +904,10 @@ typedef struct {
    * Unix epoch milliseconds.
    */
   int64_t observed_at_ms;
+  /**
+   * Observation cutoff in Unix milliseconds. Never infer a reset from this value.
+   */
+  int64_t expires_at_ms;
 } AnyoneQuotaSnapshot;
 
 /**

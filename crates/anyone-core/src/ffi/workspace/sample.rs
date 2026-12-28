@@ -117,7 +117,7 @@ fn session(row: u8, variant: usize) -> SessionSnapshot {
         uuid: uuid(row + 1),
         project_id: [31, i64::MAX, i64::MIN][row as usize],
         cwd: text("cwd").unwrap_or_default(),
-        agent_kind: ["shell", "codex", ""][row as usize].into(),
+        agent_kind: ["shell", "agy", ""][row as usize].into(),
         profile_id: [Some(32), Some(i64::MAX), None][row as usize],
         model: text("model"),
         effort: text("effort"),
@@ -150,7 +150,11 @@ fn session(row: u8, variant: usize) -> SessionSnapshot {
         created_at: [1_700_000_000_036, i64::MAX, i64::MIN][row as usize],
         last_active_at: [1_700_000_000_037, i64::MAX - 1, 0][row as usize],
         extra_running_subcalls: [38, usize::MAX, 0][row as usize],
-        observed_model: text("observed-model"),
+        observed_model: if (variant, row) == (2, 1) {
+            Some("3p-sample".into())
+        } else {
+            text("observed-model")
+        },
         tokens_input: [39, u64::MAX, 0][row as usize],
         tokens_cache_read: [40, u64::MAX - 1, 0][row as usize],
         tokens_cache_write: [41, u64::MAX - 2, 0][row as usize],

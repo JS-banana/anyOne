@@ -457,6 +457,11 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
                 context_tokens: s.context_tokens,
                 output_tokens_per_second: s.output_tokens_per_second,
                 quota_account_id: s.quota_account_id,
+                quota_pool: match s.quota_partner() {
+                    Some(false) => AnyoneQuotaPool::AnyoneQuotaPrimary,
+                    Some(true) => AnyoneQuotaPool::AnyoneQuotaPartner,
+                    None => AnyoneQuotaPool::AnyoneQuotaUnknown,
+                },
                 cost_usd: s.cost_usd.unwrap_or(-1.0),
                 observed_effort: optional(s.observed_effort.as_deref()),
                 shell_agent: optional(s.shell_agent),
@@ -479,6 +484,7 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
             used_percent: quota.used_percent,
             resets_at_ms: quota.resets_at_ms.unwrap_or(0),
             observed_at_ms: quota.observed_at_ms,
+            expires_at_ms: quota.expires_at_ms().unwrap_or(0),
         })
         .collect::<Vec<_>>();
     emit(&AnyoneWorkspaceSnapshot {

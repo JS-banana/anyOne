@@ -221,17 +221,9 @@ impl Companion {
             {
                 continue;
             }
-            let hours = match q.window {
-                "5h" | "3p-5h" => 5,
-                "7d" | "3p-7d" => 7 * 24,
-                _ => continue,
-            };
-            let expires = q
-                .resets_at_ms
-                .unwrap_or_else(|| q.observed_at_ms.saturating_add(hours * 3_600_000));
-            if expires <= wall {
+            let Some(expires) = q.expires_at_ms().filter(|&end| end > wall) else {
                 continue;
-            }
+            };
             let key = (q.account_id, q.window);
             low.insert(key, expires);
             if self

@@ -1610,13 +1610,15 @@ fn c_workspace_layout_matches_rust_and_compiles_with_stdio_in_either_order() {
             window,
             used_percent,
             resets_at_ms,
-            observed_at_ms
+            observed_at_ms,
+            expires_at_ms
         );
         layout!(
             AnyoneWorkspaceSession,
             run_us,
             read_version,
             quota_account_id,
+            quota_pool,
             cost_usd,
             observed_effort,
             shell_agent,
@@ -1809,6 +1811,7 @@ fn workspace_session_exposes_observed_usage_during_callback() {
             assert_eq!(history, [11.0, 19.5]);
             let row = &*snapshot.sessions;
             assert_eq!(row.quota_account_id, 4);
+            assert_eq!(row.quota_pool, AnyoneQuotaPool::AnyoneQuotaPrimary);
             assert_eq!(row.cost_usd, 0.75);
             copied.push(text(row.observed_effort).unwrap().to_owned());
             let quotas = std::slice::from_raw_parts(snapshot.quotas, snapshot.quota_count);
@@ -1822,6 +1825,8 @@ fn workspace_session_exposes_observed_usage_during_callback() {
                 (quotas[0].used_percent, quotas[0].resets_at_ms),
                 (11.25, 1017)
             );
+            assert_eq!(quotas[0].expires_at_ms, 1017);
+            assert_eq!(quotas[1].expires_at_ms, 1016 + 7 * 86_400_000);
             assert_eq!((quotas[1].used_percent, quotas[1].resets_at_ms), (22.5, 0));
             assert_eq!(text(row.model).unwrap(), "configured");
             assert_eq!(text(row.observed_model).unwrap(), "observed");
@@ -1839,6 +1844,31 @@ fn workspace_session_exposes_observed_usage_during_callback() {
             assert_eq!(row.output_tokens_per_second, 111.25);
         }
     });
+    // A different reported model supersedes the preset, even when unknown.
+    use AnyoneQuotaPool::*;
+    snapshot.sessions[0].model = Some("gemini-4-neon-high".into());
+    for (kind, account, observed, pool) in [
+        ("agy", 4, None, AnyoneQuotaPrimary),
+        ("agy", 4, Some("Gemini 4 Argon"), AnyoneQuotaPrimary),
+        ("agy", 4, Some("GEMINI"), AnyoneQuotaPrimary),
+        ("agy", 4, Some("3P-other"), AnyoneQuotaPartner),
+        ("agy", 4, Some("3p-"), AnyoneQuotaUnknown),
+        ("agy", 4, Some("geminix"), AnyoneQuotaUnknown),
+        ("agy", 4, Some("未知模型"), AnyoneQuotaUnknown),
+        ("agy", 0, Some("3p-other"), AnyoneQuotaUnknown),
+        ("shell", 4, Some("gemini"), AnyoneQuotaUnknown),
+        ("pi", 4, None, AnyoneQuotaUnknown),
+        ("codex", 4, None, AnyoneQuotaPrimary),
+    ] {
+        let row = &mut snapshot.sessions[0];
+        row.agent_kind = kind.into();
+        row.quota_account_id = account;
+        row.observed_model = observed.map(str::to_owned);
+        with_snapshot(&snapshot, |view| {
+            // SAFETY: the session is borrowed for this callback.
+            assert_eq!(unsafe { (*view.sessions).quota_pool }, pool);
+        });
+    }
     snapshot.sessions[0].observed_model = None;
     snapshot.sessions[0].context_tokens = 0;
     snapshot.sessions[0].output_tokens_per_second = 0.0;

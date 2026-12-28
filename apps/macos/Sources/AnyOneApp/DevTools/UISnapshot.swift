@@ -549,7 +549,7 @@ struct UISnapshot: Sendable {
         lastError: signal ? "信号 15" : nil, visible: false, displaced: false,
         createdAt: now.addingTimeInterval(-7200), lastActiveAt: now,
         finishedRunUS: Int64((now.timeIntervalSince1970 - 2520) * 1_000_000),
-        exitScreenEmpty: empty, usage: .init(quotaAccountID: 2))
+        exitScreenEmpty: empty, usage: .init(quotaAccountID: 2, quotaPartner: false))
       var rows = sample.sessions
       rows[2] = session
       let snapshot = WorkspaceSnapshot(
@@ -803,10 +803,10 @@ struct UISnapshot: Sendable {
   private static func quotaWorkspace(at now: Date) -> WorkspaceSnapshot {
     let sample = Self.example(at: now, cards: true)
     var sessions = sample.sessions
-    sessions[0].usage = .init(outputTokensPerSecond: 72.4, quotaAccountID: 1)
-    sessions[2].usage = .init(quotaAccountID: 2)
+    sessions[0].usage = .init(outputTokensPerSecond: 72.4, quotaAccountID: 1, quotaPartner: false)
+    sessions[2].usage = .init(quotaAccountID: 2, quotaPartner: false)
     sessions[3].usage = .init(outputTokensPerSecond: 48.5)
-    sessions[4].usage = .init(quotaAccountID: 3)
+    sessions[4].usage = .init(quotaAccountID: 3, quotaPartner: false)
     var observations: [WorkspaceSnapshot.Quota] = []
     for (id, kind, five, week, age): (UInt32, String, Double, Double, TimeInterval) in [
       (1, "claude", 37, 72, 0), (2, "codex", 63, 91, 120), (3, "agy", 19, 54, 360),
@@ -815,11 +815,14 @@ struct UISnapshot: Sendable {
       observations.append(
         .init(
           agentKind: kind, accountID: id, window: "5h", usedPercent: five,
-          resetsAt: now.addingTimeInterval(8100), observedAt: seen))
+          resetsAt: now.addingTimeInterval(8100), observedAt: seen,
+          validUntil: now.addingTimeInterval(8100)))
       observations.append(
         .init(
           agentKind: kind, accountID: id, window: "7d", usedPercent: week,
-          resetsAt: kind == "codex" ? nil : now.addingTimeInterval(280800), observedAt: seen))
+          resetsAt: kind == "codex" ? nil : now.addingTimeInterval(280800), observedAt: seen,
+          validUntil: kind == "codex"
+            ? seen.addingTimeInterval(604800) : now.addingTimeInterval(280800)))
     }
     return WorkspaceSnapshot(
       projects: sample.projects, profiles: sample.profiles, sessions: sessions,
@@ -867,13 +870,15 @@ struct UISnapshot: Sendable {
     let limits = [
       WorkspaceSnapshot.Quota(
         agentKind: "codex", accountID: 2, window: "5h", usedPercent: 44,
-        resetsAt: now.addingTimeInterval(-1), observedAt: now.addingTimeInterval(-7200)),
+        resetsAt: now.addingTimeInterval(-1), observedAt: now.addingTimeInterval(-7200),
+        validUntil: now.addingTimeInterval(-1)),
       .init(
         agentKind: "codex", accountID: 2, window: "7d", usedPercent: 100,
-        resetsAt: nil, observedAt: now),
+        resetsAt: nil, observedAt: now, validUntil: now.addingTimeInterval(604800)),
       .init(
         agentKind: "codex", accountID: 5, window: "5h", usedPercent: 15,
-        resetsAt: now.addingTimeInterval(5400), observedAt: now),
+        resetsAt: now.addingTimeInterval(5400), observedAt: now,
+        validUntil: now.addingTimeInterval(5400)),
     ]
     let details = WorkspaceQuotaContent(session: cards.sessions[2], quotas: limits, now: now)
     let edgeCases = try panelPNG(WorkspaceQuotaView(content: details))
@@ -884,7 +889,8 @@ struct UISnapshot: Sendable {
       many.quotas.append(
         .init(
           agentKind: agent, accountID: 12, window: "5h", usedPercent: 2.5,
-          resetsAt: now.addingTimeInterval(60), observedAt: now))
+          resetsAt: now.addingTimeInterval(60), observedAt: now,
+          validUntil: now.addingTimeInterval(60)))
     }
 
     return try [
@@ -1189,13 +1195,14 @@ struct UISnapshot: Sendable {
         tokens: .init(
           input: 123_000, cacheRead: 612_000, cacheWrite: 57_000, output: 37_000,
           reasoning: 14_000, context: 123_000),
-        outputTokensPerSecond: 94.4, quotaAccountID: 1, costUSD: 0.53)
+        outputTokensPerSecond: 94.4, quotaAccountID: 1, quotaPartner: false, costUSD: 0.53)
       sessions[1].usage = .init(
-        observedModel: "Gemini 4 Neon (High)", observedEffort: "high", quotaAccountID: 3)
+        observedModel: "Gemini 4 Neon (High)", observedEffort: "high", quotaAccountID: 3,
+        quotaPartner: false)
       sessions[2].usage = .init(
         observedModel: "gpt-6.2-sol",
         tokens: .init(input: 821, cacheRead: 6480, output: 899, reasoning: 200, context: 7301),
-        outputTokensPerSecond: 76.2, quotaAccountID: 2)
+        outputTokensPerSecond: 76.2, quotaAccountID: 2, quotaPartner: false)
     }
     if shellAgent {
       sessions[1] = session(0, "shell", nil, AnyoneReady.rawValue, age: 180)
@@ -1259,16 +1266,19 @@ struct UISnapshot: Sendable {
     var limits: [WorkspaceSnapshot.Quota] = [
       .init(
         agentKind: "claude", accountID: 1, window: "5h", usedPercent: 0,
-        resetsAt: now.addingTimeInterval(expired ? -1 : 4 * 3600 + 53 * 60), observedAt: now),
+        resetsAt: now.addingTimeInterval(expired ? -1 : 4 * 3600 + 53 * 60), observedAt: now,
+        validUntil: now.addingTimeInterval(expired ? -1 : 4 * 3600 + 53 * 60)),
       .init(
         agentKind: "claude", accountID: 1, window: "7d", usedPercent: 21,
-        resetsAt: now.addingTimeInterval(4 * 86_400 + 17 * 3600), observedAt: now),
+        resetsAt: now.addingTimeInterval(4 * 86_400 + 17 * 3600), observedAt: now,
+        validUntil: now.addingTimeInterval(4 * 86_400 + 17 * 3600)),
       .init(
         agentKind: "codex", accountID: 2, window: "5h", usedPercent: 75,
-        resetsAt: now.addingTimeInterval(53 * 60), observedAt: now),
+        resetsAt: now.addingTimeInterval(53 * 60), observedAt: now,
+        validUntil: now.addingTimeInterval(53 * 60)),
       .init(
         agentKind: "codex", accountID: 2, window: "7d", usedPercent: 93,
-        resetsAt: nil, observedAt: now),
+        resetsAt: nil, observedAt: now, validUntil: now.addingTimeInterval(604800)),
     ]
     for (key, percent, seconds): (String, Double, TimeInterval?) in [
       ("5h", 43, 9000), ("7d", 18, 289_800), ("3p-5h", 0, nil), ("3p-7d", 12, nil),
@@ -1276,7 +1286,9 @@ struct UISnapshot: Sendable {
       limits.append(
         .init(
           agentKind: "agy", accountID: 3, window: key, usedPercent: percent,
-          resetsAt: seconds.map(now.addingTimeInterval), observedAt: now.addingTimeInterval(-180)))
+          resetsAt: seconds.map(now.addingTimeInterval), observedAt: now.addingTimeInterval(-180),
+          validUntil: seconds.map(now.addingTimeInterval)
+            ?? now.addingTimeInterval(-180 + (key == "3p-5h" ? 5 * 3600 : 7 * 86400))))
     }
     return limits
   }

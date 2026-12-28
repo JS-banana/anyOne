@@ -11,7 +11,8 @@ struct QuotaPreview: View {
       window: window,
       quota: .init(
         agentKind: "codex", accountID: 1, window: window.rawValue,
-        usedPercent: window == .fiveHours ? 82 : 20, resetsAt: nil, observedAt: now
+        usedPercent: window == .fiveHours ? 82 : 20, resetsAt: nil, observedAt: now,
+        validUntil: .distantFuture
       ), now: now, display: preferences)
   }
 

@@ -44,6 +44,21 @@ pub struct QuotaSnapshot {
     pub observed_at_ms: i64,
 }
 
+impl QuotaSnapshot {
+    // An observation can become stale without a vendor-supplied reset date.
+    pub(crate) fn expires_at_ms(&self) -> Option<i64> {
+        let hours = match self.window {
+            "5h" | "3p-5h" => 5,
+            "7d" | "3p-7d" => 7 * 24,
+            _ => return None,
+        };
+        Some(
+            self.resets_at_ms
+                .unwrap_or_else(|| self.observed_at_ms.saturating_add(hours * 3_600_000)),
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ProjectSnapshot {
     pub id: i64,
@@ -144,6 +159,38 @@ pub struct SessionSnapshot {
     pub quota_account_id: u32,
     pub cost_usd: Option<f64>,
     pub observed_effort: Option<String>,
+}
+
+impl SessionSnapshot {
+    /// None means the active configuration or model cannot identify a pool.
+    pub(crate) fn quota_partner(&self) -> Option<bool> {
+        if self.quota_account_id == 0 {
+            return None;
+        }
+        match self.agent_kind.as_str() {
+            "claude" | "codex" => Some(false),
+            "agy" => {
+                let model = self
+                    .observed_model
+                    .as_deref()
+                    .filter(|m| !m.is_empty())
+                    .or(self.model.as_deref())?;
+                if model.len() > 3 && model.as_bytes()[..3].eq_ignore_ascii_case(b"3p-") {
+                    Some(true)
+                } else if model
+                    .as_bytes()
+                    .get(..6)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"gemini"))
+                    && matches!(model.as_bytes().get(6), None | Some(b'-' | b' '))
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]

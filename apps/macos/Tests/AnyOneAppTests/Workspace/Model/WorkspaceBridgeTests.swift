@@ -126,7 +126,7 @@ import UserNotifications
       tokens: extremeTokens, outputTokensPerSecond: Double.greatestFiniteMagnitude,
       quotaAccountID: UInt32.max, costUSD: 0)
     let extreme = WorkspaceSnapshot.Session(
-      id: uuid(2), projectID: Int64.max, cwd: long("cwd"), agentKind: "codex",
+      id: uuid(2), projectID: Int64.max, cwd: long("cwd"), agentKind: "agy",
       profileID: Int64.max, model: long("model"), effort: long("effort"),
       optionAsAlt: AnyoneAltLeft.rawValue, title: long("title"),
       lifecycle: AnyoneWaitingAuth.rawValue, unread: false, coreID: UInt64.max,
@@ -178,13 +178,14 @@ import UserNotifications
   private static let quotas: [WorkspaceSnapshot.Quota] = [
     .init(
       agentKind: "claude", accountID: 61, window: "5h", usedPercent: 62.5,
-      resetsAt: date(1_700_000_000_063), observedAt: date(1_700_000_000_064)),
+      resetsAt: date(1_700_000_000_063), observedAt: date(1_700_000_000_064),
+      validUntil: date(1_700_000_000_063)),
     .init(
       agentKind: "agy", accountID: .max, window: "3p-7d", usedPercent: .greatestFiniteMagnitude,
-      resetsAt: date(.max), observedAt: date(.max - 1)),
+      resetsAt: date(.max), observedAt: date(.max - 1), validUntil: date(.max)),
     .init(
       agentKind: "", accountID: 0, window: "", usedPercent: 0, resetsAt: nil,
-      observedAt: date(.min)),
+      observedAt: date(.min), validUntil: date(0)),
   ]
 
   @Test func rejectsAMissingCallbackOrAnUnknownVariant() {
@@ -284,7 +285,11 @@ import UserNotifications
     #expect(snapshot.profiles == Array(Self.profiles.prefix(count(1))))
     var sessions = Array(Self.sessions.prefix(count(2)))
     // The core flips this otherwise constant flag on one row of variant 2.
-    if variant == 2 { sessions[1].verifyingExit = false }
+    if variant == 2 {
+      sessions[1].verifyingExit = false
+      sessions[1].usage.observedModel = "3p-sample"
+      sessions[1].usage.quotaPartner = true
+    }
     #expect(snapshot.sessions.count == sessions.count)
     for (decoded, expected) in zip(snapshot.sessions, sessions) {
       #expect(decoded == expected)

@@ -37,9 +37,7 @@ struct WorkspaceTitleBarContent: Equatable {
       self.display = display
       self.window = window
       observedAt = quota.observedAt
-      // A window with no reset time is a dated observation, never a predicted reset.
-      let horizon: TimeInterval = window == .fiveHours ? 5 * 3600 : 7 * 86400
-      let expires = quota.resetsAt ?? observedAt.addingTimeInterval(horizon)
+      let expires = quota.validUntil
       let available = (0...100).contains(quota.usedPercent)
       expired = available && expires <= now
       let valid = available && expires > now

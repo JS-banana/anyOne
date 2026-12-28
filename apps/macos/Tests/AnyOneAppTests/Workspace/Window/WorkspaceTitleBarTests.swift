@@ -25,7 +25,8 @@ struct WorkspaceTitleBarTests {
   ) -> WorkspaceSnapshot.Quota {
     .init(
       agentKind: agent, accountID: account, window: window, usedPercent: percent,
-      resetsAt: remaining.map { now.addingTimeInterval($0) }, observedAt: now)
+      resetsAt: remaining.map { now.addingTimeInterval($0) }, observedAt: now,
+      validUntil: now.addingTimeInterval(remaining ?? (window.hasSuffix("5h") ? 18_000 : 604_800)))
   }
 
   private var project: WorkspaceSnapshot.Project {
@@ -66,7 +67,7 @@ struct WorkspaceTitleBarTests {
     selected.usage = .init(
       observedModel: "claude-opus-4-8", observedEffort: "xhigh",
       tokens: .init(input: 123_000, cacheRead: 612_000, cacheWrite: 57_000, output: 37_000),
-      outputTokensPerSecond: 94.4, quotaAccountID: 7, costUSD: 0.53)
+      outputTokensPerSecond: 94.4, quotaAccountID: 7, quotaPartner: false, costUSD: 0.53)
     return selected
   }
 
@@ -93,10 +94,11 @@ struct WorkspaceTitleBarTests {
             session.context_tokens = 66
             session.output_tokens_per_second = 94.4
             session.quota_account_id = 7
+            session.quota_pool = AnyoneQuotaPrimary.rawValue
             session.cost_usd = 0.53
             var quota = AnyoneQuotaSnapshot(
               agent_kind: kind, account_id: 7, window: window, used_percent: 77.5,
-              resets_at_ms: 1234, observed_at_ms: 1000)
+              resets_at_ms: 1234, observed_at_ms: 1000, expires_at_ms: 1234)
             var history: [Float] = [12, 19, 11]
             return history.withUnsafeMutableBufferPointer { samples in
               withUnsafeMutablePointer(to: &session) { row in
@@ -130,13 +132,14 @@ struct WorkspaceTitleBarTests {
       usage.tokens
         == .init(input: 11, cacheRead: 22, cacheWrite: 33, output: 44, reasoning: 5, context: 66))
     #expect(usage.outputTokensPerSecond == 94.4)
-    #expect(usage.quotaAccountID == 7)
+    #expect(usage.quotaAccountID == 7 && usage.quotaPartner == false)
     #expect(usage.costUSD == 0.53)
     #expect(
       copied.quotas == [
         .init(
           agentKind: "claude", accountID: 7, window: "5h", usedPercent: 77.5,
-          resetsAt: Date(timeIntervalSince1970: 1.234), observedAt: Date(timeIntervalSince1970: 1))
+          resetsAt: Date(timeIntervalSince1970: 1.234), observedAt: Date(timeIntervalSince1970: 1),
+          validUntil: Date(timeIntervalSince1970: 1.234))
       ])
     #expect(
       copied.system
@@ -149,6 +152,7 @@ struct WorkspaceTitleBarTests {
   @Test func quotasRequireAgentAndNonzeroMatchingAccountAndHideExpiredPercentage() throws {
     var selected = session()
     selected.usage.quotaAccountID = 7
+    selected.usage.quotaPartner = false
     let quotas = [
       quota("5h", 42, account: 6), quota("5h", 91, agent: "codex"),
       quota("5h", 88, remaining: -1), quota("7d", 21), quota("other", 12),
@@ -258,6 +262,7 @@ struct WorkspaceTitleBarTests {
   @Test func quotaChoicesFilterOnlyTheSelectedAccountAndKeepRiskBasedOnRemaining() throws {
     var active = session("codex")
     active.usage.quotaAccountID = 7
+    active.usage.quotaPartner = false
     active.usage.costUSD = 1.25
     active.usage.tokens.input = 530
     let records = [
@@ -383,7 +388,9 @@ struct WorkspaceTitleBarTests {
   @Test func lowBalancesRequireAnExplicitLiveOwnerAndTheCurrentModelPool() throws {
     func owner(_ kind: String, id: UInt32, model: String? = nil) -> WorkspaceSnapshot.Session {
       var row = session(kind)
-      row.usage = .init(observedModel: model, quotaAccountID: id)
+      row.usage = .init(
+        observedModel: model, quotaAccountID: id,
+        quotaPartner: kind == "shell" || kind == "pi" ? nil : false)
       return row
     }
     let shared = (0..<3).map { _ in owner("codex", id: 7) }
@@ -392,8 +399,10 @@ struct WorkspaceTitleBarTests {
     shell.shellAgent = .init(kind: "codex", status: AnyoneRunning.rawValue)
     var ended = WorkspaceSnapshot.Session.make(agentKind: "codex", lifecycle: AnyoneExited.rawValue)
     ended.usage.quotaAccountID = 7
+    ended.usage.quotaPartner = false
     var taken = WorkspaceSnapshot.Session.make(agentKind: "codex", displaced: true)
     taken.usage.quotaAccountID = 7
+    taken.usage.quotaPartner = false
     var agy = owner("agy", id: 7, model: "Gemini 4")
     let owners =
       shared + [
@@ -415,9 +424,11 @@ struct WorkspaceTitleBarTests {
     #expect(Set(hints.keys) == Set(shared.dropFirst().map(\.id)))
     #expect(hints.values.allSatisfy { $0.window == .sevenDays && $0.displayText == "9%" })
     agy.usage.observedModel = "3p-external"
+    agy.usage.quotaPartner = true
     #expect(content.lowBalances(in: [agy], excluding: nil)[agy.id]?.displayText == "10%")
     for unknown in ["unidentified", "3p-"] {
       agy.usage.observedModel = unknown
+      agy.usage.quotaPartner = nil
       #expect(content.lowBalances(in: [agy], excluding: nil).isEmpty)
       #expect(Content(session: agy, quotas: records, now: now).pools.isEmpty)
     }
@@ -439,8 +450,10 @@ struct WorkspaceTitleBarTests {
     defer { main.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
     var current = session("claude")
     current.usage.quotaAccountID = 7
+    current.usage.quotaPartner = false
     var background = session("codex")
     background.usage.quotaAccountID = 11
+    background.usage.quotaPartner = false
     let limits = [
       quota("5h", 22, remaining: 400),
       quota("5h", 82, agent: "codex", account: 11, remaining: 300),
@@ -487,6 +500,7 @@ struct WorkspaceTitleBarTests {
     let active = populatedSession
     var background = session()
     background.usage.quotaAccountID = 7
+    background.usage.quotaPartner = false
     let snapshot = WorkspaceSnapshot.make(
       projects: [project], sessions: [active, background],
       quotas: [quota("5h", 95, remaining: 200)])
@@ -1166,10 +1180,11 @@ struct WorkspaceTitleBarTests {
     let limits: [WorkspaceSnapshot.Quota] = [
       .init(
         agentKind: "claude", accountID: 7, window: "5h", usedPercent: 23, resetsAt: reset,
-        observedAt: clock),
+        observedAt: clock, validUntil: reset),
       .init(
         agentKind: "claude", accountID: 7, window: "7d", usedPercent: 17,
-        resetsAt: clock.addingTimeInterval(406_800), observedAt: clock),
+        resetsAt: clock.addingTimeInterval(406_800), observedAt: clock,
+        validUntil: clock.addingTimeInterval(406_800)),
     ]
     let snapshot = WorkspaceSnapshot.make(
       projects: [project], sessions: [selected], focused: selected.id, quotas: limits,
@@ -1207,7 +1222,7 @@ struct WorkspaceTitleBarTests {
       quotas: [
         .init(
           agentKind: "claude", accountID: 7, window: "5h", usedPercent: 23, resetsAt: reset,
-          observedAt: clock)
+          observedAt: clock, validUntil: reset)
       ], system: system)
     window.updateWorkspace(snapshot)
     window.selectSession(selected.id)
@@ -1230,6 +1245,7 @@ struct WorkspaceTitleBarTests {
   @Test func weekOnlyAndUnavailableObservationsDoNotInventValues() throws {
     var codex = session("codex")
     codex.usage.quotaAccountID = 7
+    codex.usage.quotaPartner = false
     let week = quota("7d", 51, agent: "codex")
     let content = Content(session: codex, quotas: [week], now: now)
     #expect(content.pools.first?.limits.map(\.window) == [.sevenDays])
@@ -1244,9 +1260,20 @@ struct WorkspaceTitleBarTests {
     #expect(value.percent == nil && value.expiresAt == nil)
   }
 
+  @Test func snapshotCutoffDoesNotInventAResetOrAssumeAWindowLength() {
+    let cutoff = now.addingTimeInterval(17)
+    let row = WorkspaceSnapshot.Quota(
+      agentKind: "codex", accountID: 7, window: "5h", usedPercent: 64,
+      resetsAt: nil, observedAt: now, validUntil: cutoff)
+    let current = Content.Quota(window: .fiveHours, quota: row, now: now)
+    #expect(current.expiresAt == cutoff && current.resetsAt == nil)
+    #expect(Content.Quota(window: .fiveHours, quota: row, now: cutoff).displayText == "已过期")
+  }
+
   @Test func quotaPanelSeparatesDirectoriesAndAgyPools() throws {
     var selected = session("agy")
     selected.usage.quotaAccountID = 11
+    selected.usage.quotaPartner = false
     selected.usage.observedModel = "gemini-4-neon-high"
     let limits = [
       quota("5h", 1, agent: "agy", account: 7), quota("5h", 91, agent: "agy", account: 11),
@@ -1269,8 +1296,10 @@ struct WorkspaceTitleBarTests {
     selected.usage.observedModel = "Gemini 4 Argon (Medium)"
     #expect(fiveHourText(Content(session: selected, quotas: limits, now: now)) == "9%")
     selected.usage.observedModel = "3p-other"
+    selected.usage.quotaPartner = true
     #expect(fiveHourText(Content(session: selected, quotas: limits, now: now)) == "100%")
     selected.usage.observedModel = "unknown"
+    selected.usage.quotaPartner = nil
     #expect(Content(session: selected, quotas: limits, now: now).pools.isEmpty)
     let shell = WorkspaceQuotaContent(session: session("shell"), quotas: limits, now: now)
     #expect(shell.accounts.count == 3 && !shell.accounts.contains(where: \.current))
@@ -1320,6 +1349,7 @@ struct WorkspaceTitleBarTests {
     #expect(other.pools.isEmpty && other.nextExpiration == nil)
     var active = session("codex")
     active.usage.quotaAccountID = 7
+    active.usage.quotaPartner = false
     let combined = Content(session: active, quotas: records, now: now)
     #expect(combined.pools.map(\.agent) == ["codex"])
     #expect(combined.nextExpiration == now.addingTimeInterval(360))
@@ -1375,7 +1405,8 @@ struct WorkspaceTitleBarTests {
     _ = NSApplication.shared
     let later = WorkspaceSnapshot.Quota(
       agentKind: "codex", accountID: 7, window: "7d", usedPercent: 40,
-      resetsAt: nil, observedAt: now.addingTimeInterval(-60))
+      resetsAt: nil, observedAt: now.addingTimeInterval(-60),
+      validUntil: now.addingTimeInterval(604_740))
     let records = [quota("5h", 50, agent: "codex"), later]
     let content = WorkspaceQuotaContent(session: nil, quotas: records, now: now)
     #expect(content.accounts.first?.sharedObservation == nil)

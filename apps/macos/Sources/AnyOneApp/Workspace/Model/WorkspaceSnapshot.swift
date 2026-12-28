@@ -88,12 +88,21 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     let status: UInt32
   }
 
+  private static func partner(_ pool: UInt32) -> Bool? {
+    switch pool {
+    case AnyoneQuotaPrimary.rawValue: false
+    case AnyoneQuotaPartner.rawValue: true
+    default: nil
+    }
+  }
+
   struct SessionUsage: Equatable, Sendable {
     var observedModel: String?
     var observedEffort: String?
     var tokens = TokenUsage()
     var outputTokensPerSecond = 0.0
     var quotaAccountID: UInt32 = 0
+    var quotaPartner: Bool?
     var costUSD: Double?
   }
 
@@ -113,6 +122,7 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     let usedPercent: Double
     let resetsAt: Date?
     let observedAt: Date
+    let validUntil: Date
   }
 
   struct SystemMetrics: Sendable, Equatable {
@@ -243,6 +253,7 @@ extension WorkspaceSnapshot {
             cacheWrite: $0.tokens_cache_write,
             output: $0.tokens_output, reasoning: $0.tokens_reasoning, context: $0.context_tokens),
           outputTokensPerSecond: $0.output_tokens_per_second, quotaAccountID: $0.quota_account_id,
+          quotaPartner: Self.partner($0.quota_pool),
           costUSD: $0.cost_usd >= 0 ? $0.cost_usd : nil),
         shellAgent: copy($0.shell_agent).map { kind in ShellAgent(kind: kind, status: status) })
     }
@@ -270,7 +281,8 @@ extension WorkspaceSnapshot {
         window: copy($0.window) ?? "", usedPercent: $0.used_percent,
         resetsAt: $0.resets_at_ms == 0
           ? nil : Date(timeIntervalSince1970: Double($0.resets_at_ms) / 1000),
-        observedAt: Date(timeIntervalSince1970: Double($0.observed_at_ms) / 1000))
+        observedAt: Date(timeIntervalSince1970: Double($0.observed_at_ms) / 1000),
+        validUntil: Date(timeIntervalSince1970: Double($0.expires_at_ms) / 1000))
     }
     completedToday = snapshot.companion.today
     completedYesterday = snapshot.companion.yesterday

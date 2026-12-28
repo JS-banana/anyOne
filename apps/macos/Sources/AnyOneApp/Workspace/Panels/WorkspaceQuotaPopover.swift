@@ -15,14 +15,7 @@ struct WorkspaceQuotaContent: Equatable {
   private static func source(for session: WorkspaceSnapshot.Session) -> Source? {
     let agent = session.agentKind
     let account = session.usage.quotaAccountID
-    guard providers.contains(agent), account != 0 else { return nil }
-    let model = session.activeModel?.lowercased() ?? ""
-    let partner = agent == "agy" && model.hasPrefix("3p-") && model.count > 3
-    if agent == "agy", !partner,
-      !(model == "gemini" || model.hasPrefix("gemini-") || model.hasPrefix("gemini "))
-    {
-      return nil
-    }
+    guard account != 0, let partner = session.usage.quotaPartner else { return nil }
     return Source(agent: agent, account: account, partner: partner)
   }
 

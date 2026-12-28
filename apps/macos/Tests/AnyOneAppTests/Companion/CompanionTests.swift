@@ -619,7 +619,8 @@ struct CompanionTests {
     var sample = snapshot([])
     let limit = WorkspaceSnapshot.Quota(
       agentKind: "agy", accountID: 9402, window: "3p-5h",
-      usedPercent: 89, resetsAt: now.addingTimeInterval(7200), observedAt: now)
+      usedPercent: 89, resetsAt: now.addingTimeInterval(7200), observedAt: now,
+      validUntil: now.addingTimeInterval(7200))
     sample.quotas = [limit]
     var raw = AnyoneCompanionSnapshot()
     raw.kind = AnyoneCompanionLowQuota.rawValue
@@ -635,7 +636,7 @@ struct CompanionTests {
     for (agent, account, window) in [("codex", UInt32(0), "7d"), ("claude", 7, "3p-5h")] {
       let wrong = WorkspaceSnapshot.Quota(
         agentKind: agent, accountID: account, window: window, usedPercent: 99,
-        resetsAt: nil, observedAt: now)
+        resetsAt: nil, observedAt: now, validUntil: now.addingTimeInterval(18000))
       sample.quotas = [wrong]
       #expect(CompanionNotice(.low(wrong), in: sample, now: now) == nil)
     }

@@ -25,9 +25,10 @@ struct SidebarFlowTests {
     let row = WorkspaceSnapshot.Session.make(cwd: project.root, agentKind: "codex", title: title)
     var low = WorkspaceSnapshot.Session.make(cwd: project.root, agentKind: "codex", title: title)
     low.usage.quotaAccountID = 7
+    low.usage.quotaPartner = false
     let limit = WorkspaceSnapshot.Quota(
       agentKind: "codex", accountID: 7, window: "7d", usedPercent: 99.5, resetsAt: nil,
-      observedAt: now)
+      observedAt: now, validUntil: now.addingTimeInterval(604800))
     main.showSnapshot(
       .make(projects: [project], sessions: [row, low], quotas: [limit]),
       selected: row.id, collapsed: [], now: now, preview: nil)

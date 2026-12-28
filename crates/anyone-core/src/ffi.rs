@@ -386,6 +386,14 @@ pub enum AnyoneReplay {
     AnyoneReplayTruncated = 2,
 }
 
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnyoneQuotaPool {
+    AnyoneQuotaUnknown = 0,
+    AnyoneQuotaPrimary = 1,
+    AnyoneQuotaPartner = 2,
+}
+
 #[repr(C)]
 pub struct AnyoneWorkspaceSession {
     pub uuid: AnyoneUuid,
@@ -444,6 +452,7 @@ pub struct AnyoneWorkspaceSession {
     pub output_tokens_per_second: f64,
     /// Zero for agents without a quota source. Otherwise stable for this workspace lifetime.
     pub quota_account_id: u32,
+    pub quota_pool: AnyoneQuotaPool,
     /// Reported or measured session cost in US dollars. Negative when unknown.
     pub cost_usd: f64,
     /// Effort reported by the agent. NULL when unknown.
@@ -466,6 +475,8 @@ pub struct AnyoneQuotaSnapshot {
     pub resets_at_ms: i64,
     /// Unix epoch milliseconds.
     pub observed_at_ms: i64,
+    /// Observation cutoff in Unix milliseconds. Never infer a reset from this value.
+    pub expires_at_ms: i64,
 }
 
 #[repr(u32)]
