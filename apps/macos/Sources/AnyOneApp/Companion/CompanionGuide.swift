@@ -16,6 +16,7 @@ final class CompanionGuide {
   private var light: SidebarFlowView?
   private var dismiss: Task<Void, Never>?
   private weak var home: CompanionView?
+  private weak var sidebar: SidebarState?
   private(set) var current: CompanionCue?
 
   func cancel() {
@@ -25,6 +26,8 @@ final class CompanionGuide {
     light = nil
     home?.stop()
     home = nil
+    sidebar?.pointing = false
+    sidebar = nil
     current = nil
   }
 
@@ -83,7 +86,7 @@ final class CompanionGuide {
       } else {
         var top = bounds.minY
         if let project, project.window === window {
-          top = frame(project).minY + SidebarAppearance.trunkStart
+          top = frame(project).maxY
         }
         if let scroll = target.enclosingScrollView {
           top = max(top, frame(scroll.contentView).minY)
@@ -91,13 +94,15 @@ final class CompanionGuide {
         guard y > top else { return false }
         let track = CGRect(
           x: bounds.minX + SidebarTrack.Kind.session.inset,
-          y: top, width: SidebarTrack.Kind.session.width - 3, height: y - top)
+          y: top, width: SidebarTrack.Kind.session.width, height: y - top)
         path.addPath(SidebarBranch(last: true, elbow: y).path(in: track).cgPath)
       }
     }
     cancel()
     let overlay = SidebarFlowView(frame: host.bounds)
     home = dock
+    self.sidebar = sidebar
+    sidebar.pointing = true
     current = cue
     light = overlay
     host.addSubview(overlay, positioned: .above, relativeTo: nil)

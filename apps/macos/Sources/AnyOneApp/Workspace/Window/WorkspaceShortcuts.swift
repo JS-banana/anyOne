@@ -33,7 +33,7 @@ struct WorkspaceShortcut {
   }
 
   static let projectMenu = [
-    Self(action: .changes, title: "查看项目根目录改动", key: "o"),
+    Self(action: .changes, title: "查看工作树改动", key: "o"),
     Self(action: .addProject, title: "添加项目…", key: "o", modifiers: [.command, .shift]),
     Self(action: .sidebar, title: "显示或隐藏边栏", key: "s", modifiers: [.command, .control]),
   ]
@@ -136,9 +136,19 @@ extension MainWindow: NSMenuItemValidation {
           menuItem.title = "关闭窗口"
           return true
         }
-        menuItem.title =
-          pickingProfile
-          ? "关闭启动面板" : selectedSession.flatMap { closeAction(for: $0) }?.title ?? "关闭会话"
+        if pickingProfile {
+          menuItem.title = "关闭启动面板"
+        } else if panels.open[.changes] != nil {
+          menuItem.title = "关闭改动清单"
+        } else if panels.open[.activity] != nil {
+          menuItem.title = "关闭活动列表"
+        } else if fileReading != nil {
+          menuItem.title = "关闭文件预览"
+        } else if subcallDrawerHasFocus {
+          menuItem.title = "关闭调用详情"
+        } else {
+          menuItem.title = selectedSession.flatMap { closeAction(for: $0) }?.title ?? "关闭会话"
+        }
       } else if action == .newTerminal {
         menuItem.title = currentProject.map { "在「\($0.name)」新建终端" } ?? "选择目录并新建终端…"
       }
@@ -167,7 +177,9 @@ extension MainWindow: NSMenuItemValidation {
   }
 
   private func canPerform(_ action: WorkspaceShortcut.Action) -> Bool {
-    if pickingProfile { return action == .close }
+    if pickingProfile || panels.open[.activity] != nil || panels.open[.changes] != nil {
+      return action == .close
+    }
     let historyShortcut = action == .history || action == .reopenLatest
     guard window.attachedSheet == nil,
       window.isKeyWindow || (historyShortcut && historyHasKeyWindow)
@@ -180,14 +192,16 @@ extension MainWindow: NSMenuItemValidation {
       return terminal != nil && terminalFont.applying(change) != terminalFont
     case .newSession: return currentProject != nil && defaultProfile != nil
     case .newTerminal: return snapshotValue != nil
-    case .choosePreset: return currentProject != nil
+    case .choosePreset: return snapshotValue != nil
     case .select(let number):
-      return WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) != nil
+      return !isComposing
+        && WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) != nil
     case .activity: return nextActivity != nil
-    case .returnFromActivity: return returnSession != nil && terminal?.hasMarkedText() != true
-    case .cycle: return !visibleSessionIDs.isEmpty
+    case .returnFromActivity: return canReturnFromActivity
+    case .cycle: return !isComposing && !visibleSessionIDs.isEmpty
     case .close:
-      return selectedSession.flatMap { closeAction(for: $0) } != nil
+      return fileReading != nil || subcallDrawerHasFocus
+        || selectedSession.flatMap { closeAction(for: $0) } != nil
     case .changes: return canOpenDirectoryPanel && selectedGitProject != nil
     case .reopenLatest: return canReopenLatest
     case .history: return true
@@ -204,13 +218,18 @@ extension MainWindow: NSMenuItemValidation {
       findBar.dismiss(restoreFocus: true)
       terminal?.scrollToBottom()
     case .newSession:
-      if let project = currentProject, let profile = defaultProfile {
-        createSession(project: project.id, profile: profile.id)
+      if let project = currentProject, let profile = defaultProfile,
+        let cwd = launchDirectory(for: project.id)
+      {
+        if localTools.unavailableReason(for: profile.agentKind) != nil {
+          showProfiles(for: project.id, cwd: cwd)
+        } else {
+          createSession(project: project.id, cwd: cwd, profile: profile.id)
+        }
       }
     case .fontSize(let change): changeTerminalFontSize(change)
     case .newTerminal: newTerminal(in: currentProject?.id)
-    case .choosePreset:
-      if let project = currentProject { showProfiles(for: project.id) }
+    case .choosePreset: showProfiles(for: currentProject?.id)
     case .select(let number):
       if let id = WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) {
         selectSession(id)
@@ -222,7 +241,19 @@ extension MainWindow: NSMenuItemValidation {
         selectSession(id)
       }
     case .close:
-      if pickingProfile { closePicker() } else { closeSelectedSession(nil) }
+      if pickingProfile {
+        closePicker()
+      } else if panels.open[.changes] != nil {
+        panels.close(.changes)
+      } else if panels.open[.activity] != nil {
+        panels.close(.activity)
+      } else if fileReading != nil {
+        closeFile(returnToList: true)
+      } else if subcallDrawerHasFocus {
+        _ = dismissFocusedSubcallDrawer()
+      } else {
+        closeSelectedSession(nil)
+      }
     case .changes:
       if let project = selectedGitProject { openChanges(project.id) }
     case .history: openHistory()

@@ -13,10 +13,36 @@ pub(super) struct Attachments {
     active: Option<Active>,
     exhausted: HashSet<Uuid>,
     focus: Option<(Uuid, CommandId)>,
+    notification: Option<PendingVisit>,
+    notification_focus: Option<NotificationFocus>,
     ticket: u64,
 }
 
+struct PendingVisit {
+    request: CommandId,
+    target: NotificationTarget,
+    at: Instant,
+    inventory_deadline: Option<Instant>,
+}
+
+struct NotificationFocus {
+    request: CommandId,
+    previous: Option<(Uuid, i64)>,
+}
+
 impl Attachments {
+    fn awaiting_notification(&self, uuid: Uuid) -> bool {
+        self.notification
+            .as_ref()
+            .is_some_and(|visit| visit.target.uuid == uuid)
+    }
+
+    pub(super) fn pending_visit(&self, id: CommandId) -> bool {
+        self.notification
+            .as_ref()
+            .is_some_and(|visit| visit.request == id)
+    }
+
     pub(super) fn has_work(&self) -> bool {
         self.active.is_some() || !self.queue.is_empty()
     }
@@ -36,7 +62,135 @@ struct Active {
 }
 
 impl State {
+    // A database row alone cannot prove that the old process is still here.
+    // This command runs behind List, and again at attach completion if needed.
+    fn notification_session(&self, target: NotificationTarget) -> Option<usize> {
+        let index = self.index(target.uuid).ok()?;
+        let s = &self.sessions[index];
+        if !self.inventory.can_locate_notification(target.uuid)
+            || self.daemon_restart.is_some()
+            || self.closing.finishing(target.uuid)
+            || self
+                .spawning
+                .as_ref()
+                .is_some_and(|job| job.uuid == target.uuid)
+            || s.displaced
+            || s.row.closing
+            || s.row.spawn_uncertain
+            || s.lifecycle() == Lifecycle::Dormant
+            || s.run_us() != target.run_us
+        {
+            return None;
+        }
+        let retained = s.finished_run() == Some(target.run_us);
+        let live = !s.ended() && s.remote.is_some() && s.row.pid.is_some() && !s.uuid_released;
+        (live || retained).then_some(index)
+    }
+
+    pub(super) fn visit_notification(
+        &mut self,
+        request: CommandId,
+        target: NotificationTarget,
+        at: Instant,
+    ) {
+        self.check_visit(PendingVisit {
+            request,
+            target,
+            at,
+            inventory_deadline: None,
+        });
+    }
+
+    fn check_visit(&mut self, mut visit: PendingVisit) {
+        // Attached can arrive during another session's archive reservation
+        // or before the exit watch's List. Keep the click revocable while
+        // the VT continues to replay, then verify the exact run again.
+        let PendingVisit {
+            request,
+            target,
+            at,
+            ..
+        } = visit;
+        if self.listing() || self.inventory.checking_exit(target.uuid) {
+            // A click can spend arbitrarily long behind another healthy
+            // replay. Only count time spent waiting for inventory itself.
+            let until = visit
+                .inventory_deadline
+                .get_or_insert_with(|| Instant::now() + ATTACH_TIMEOUT);
+            if !self.listing() && Instant::now() >= *until {
+                self.complete(request, Err(Error::NotFound));
+                return;
+            }
+            self.cancel_notification_attach();
+            self.attachments.notification = Some(visit);
+            return;
+        }
+        let Some(index) = self.notification_session(target) else {
+            self.complete(request, Err(Error::NotFound));
+            return;
+        };
+        if let Some(id) = target.subcall {
+            if self.has_notified_call(target.uuid, target.run_us, id) {
+                // Discovery can precede the next coalesced snapshot.
+                self.push_snapshot();
+                self.complete(request, Ok(Outcome::Done));
+            } else {
+                self.complete(request, Err(Error::NotFound));
+            }
+            return;
+        }
+        if self.recovery.is_some() || self.launch_review.is_some() {
+            self.complete(request, Err(Error::Invalid));
+            return;
+        }
+        // Do not move focus while waiting for a connection that can still fail.
+        self.cancel_notification_attach();
+        let s = &self.sessions[index];
+        if s.core_id.is_none() && s.remote.is_some() {
+            visit.inventory_deadline = None;
+            self.attachments.notification = Some(visit);
+            self.attachments.exhausted.remove(&target.uuid);
+            self.queue_attach(index);
+            return;
+        }
+        let previous = self.focused.and_then(|uuid| {
+            let old = &self.sessions[self.index(uuid).ok()?];
+            Some((uuid, old.run_us()))
+        });
+        self.publish_focus(Some(index), at);
+        self.attachments.notification_focus = Some(NotificationFocus { request, previous });
+        self.complete(request, Ok(Outcome::Done));
+    }
+
+    fn cancel_notification_attach(&mut self) {
+        if let Some(visit) = self.attachments.notification.take() {
+            self.complete(visit.request, Err(Error::Invalid));
+        }
+    }
+
+    pub(super) fn withdraw_notification(&mut self, visit: CommandId) {
+        if self.attachments.pending_visit(visit) {
+            self.cancel_notification_attach();
+        }
+        // Input or another UI action can win after publication but before Swift
+        // consumes the result. Only undo this particular focus, never a later one.
+        if let Some(change) = self
+            .attachments
+            .notification_focus
+            .take_if(|f| f.request == visit)
+        {
+            let previous = change.previous.and_then(|(uuid, run)| {
+                let index = self.index(uuid).ok()?;
+                let s = &self.sessions[index];
+                (s.run_us() == run && !s.displaced && !s.row.closing).then_some(index)
+            });
+            self.publish_focus(previous, Instant::now());
+        }
+    }
+
     pub(super) fn supersede_attach_focus(&mut self) {
+        self.cancel_notification_attach();
+        self.attachments.notification_focus = None;
         if let Some((_, request)) = self.attachments.focus.take() {
             self.complete(request, Ok(Outcome::Done));
         }
@@ -108,6 +262,14 @@ impl State {
 
     pub(super) fn tick_attach(&mut self, allow_start: bool) {
         let now = Instant::now();
+        if self.attachments.notification.as_ref().is_some_and(|v| {
+            v.inventory_deadline.is_some_and(|until| {
+                !self.listing() && (now >= until || !self.inventory.checking_exit(v.target.uuid))
+            })
+        }) {
+            let visit = self.attachments.notification.take().unwrap();
+            self.check_visit(visit);
+        }
         if self
             .attachments
             .active
@@ -127,7 +289,9 @@ impl State {
             .filter(|(_, job)| job.ready <= now)
             .filter_map(|(position, job)| {
                 let index = self.candidate(job.uuid)?;
-                let priority = if self.focused == Some(job.uuid) {
+                let priority = if self.focused == Some(job.uuid)
+                    || self.attachments.awaiting_notification(job.uuid)
+                {
                     0
                 } else if self.sessions[index].row.closing {
                     1
@@ -169,8 +333,12 @@ impl State {
         (s.remote.is_some()
             && s.core_id.is_none()
             && !s.displaced
-            && (!s.ended() || s.visible || self.focused == Some(uuid) || s.row.closing))
-            .then_some(index)
+            && (!s.ended()
+                || s.visible
+                || self.focused == Some(uuid)
+                || s.row.closing
+                || self.attachments.awaiting_notification(uuid)))
+        .then_some(index)
     }
 
     pub(super) fn attach_result(&mut self, ticket: u64, result: Result<u64, AttachFailure>) {
@@ -204,6 +372,7 @@ impl State {
         s.core_id = Some(id);
         s.uuid_released = false;
         s.replaying = true;
+        s.replay_truncated = None;
         self.push.pending = true;
         if s.visible {
             let _ = self.runtime.visible(id, true);
@@ -334,6 +503,17 @@ impl State {
     }
 
     fn complete_attach_focus(&mut self, uuid: Uuid, result: Result<Outcome, Error>) {
+        if let Some(visit) = self
+            .attachments
+            .notification
+            .take_if(|visit| visit.target.uuid == uuid)
+        {
+            if result.is_ok() {
+                self.check_visit(visit);
+            } else {
+                self.complete(visit.request, Err(Error::NotFound));
+            }
+        }
         if self
             .attachments
             .focus

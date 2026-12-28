@@ -8,16 +8,16 @@
 
 ## 特点
 
-- **原生终端**：Agent 在 Metal 终端里以原生界面运行，不套 WebView，也不重画聊天界面。
-- **不改 CLI 配置**：不写 `~/.claude`、`~/.codex`、`~/.gemini`、`~/.pi`，也不在你的仓库里留文件。启动预设保存在 anyOne 内部。
-- **只托管，不编排**：会话状态来自终端协议、进程事件和只读转录文件，不读屏，也不替你回答审批请求。
-- **退出不断线**：后台守护进程继续托管会话，重开应用即可接回。
+- **原生终端**　按 ⌘T 在项目中打开登录 Shell，或按 ⇧⌘N 选择 Agent、模型和思考档位。Agent 在 Metal 终端里显示自己的命令行界面。
+- **启动预设**　预设保存在 anyOne 内部。anyOne 不修改各 CLI 的配置，也不在项目里留文件。
+- **会话状态**　anyOne 通过终端协议、进程事件和只读转录文件判断状态，不读屏。审批由你在 CLI 中处理。
+- **退出与关闭**　按 ⌘Q 退出应用后，守护进程继续托管会话。重开应用即可接回。按 ⌘W 并确认结束会话后，可按 ⌘Y 查看历史。重开已结束的 Shell 会在原目录启动新进程。
 
 ## 安装
 
 需要 Apple 芯片 Mac、macOS 14 及以上。从 [Releases](https://github.com/JS-banana/anyOne/releases/latest) 下载 DMG，拖入「应用程序」。安装包未经 Apple 公证，首次打开若被拦截，见 [Apple 说明](https://support.apple.com/zh-cn/102445)。校验与更新见[安装与发布](docs/releasing.md)。
 
-> 内置 agy 预设带有 `--dangerously-skip-permissions`。要保留权限确认，请先在「设置 → 启动预设」里删掉它。
+> 首次使用当前源码版时，agy 预设保留权限确认。升级会沿用已有预设。若要保留确认，请在「设置 → 启动预设」中检查 agy，移除旧预设中可能存在的 `--dangerously-skip-permissions`。
 
 从源码构建见[贡献指南](CONTRIBUTING.md)。
 

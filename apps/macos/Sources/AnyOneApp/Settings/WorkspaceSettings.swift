@@ -25,9 +25,9 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case .appearance: "paintpalette"
     case .terminal: "terminal"
     case .profiles: "paperplane"
-    case .quotas: "gauge.with.dots.needle.67percent"
+    case .quotas: "gauge.medium"
     case .companion: "face.smiling"
-    case .subcalls: "point.3.connected.trianglepath.dotted"
+    case .subcalls: "arrow.branch"
     case .shortcuts: "keyboard"
     case .about: "info.circle"
     }
@@ -116,44 +116,65 @@ struct WorkspaceSettings: View {
   @FocusState private var navigationFocused: Bool
 
   var body: some View {
-    NavigationSplitView {
+    let navShape = RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+    return NavigationSplitView {
       VStack(alignment: .leading, spacing: 0) {
-        Text("设置").font(.system(size: 19, weight: .semibold))
-          .padding(.horizontal, 21).padding(.top, 9).padding(.bottom, 18)
+        Text("设置")
+          .font(.system(size: 16, weight: .semibold))
+          .foregroundStyle(DesignTokens.Text.primary.color)
+          .padding(.horizontal, 19).padding(.top, 10).padding(.bottom, 14)
         if let marker = instance.marker {
           Text(marker).font(.system(size: 11, weight: .semibold)).monospacedDigit()
-            .foregroundStyle(Theme.testMarker.color).padding(.horizontal, 21).padding(.bottom, 8)
+            .foregroundStyle(DesignTokens.Semantic.testMarker.color)
+            .padding(.horizontal, 19).padding(.bottom, 8)
         }
-        VStack(spacing: 4) {
+        VStack(spacing: 2) {
           ForEach(SettingsPage.allCases) { page in
             let selected = state.page == page
             Button {
               state.page = page
               navigationFocused = true
             } label: {
-              HStack(spacing: 11) {
+              HStack(spacing: 9) {
                 Image(systemName: page.symbol)
-                  .font(.system(size: 15))
-                  .frame(width: 20)
+                  .font(.system(size: 13.5, weight: .medium))
+                  .frame(width: 18)
                   .foregroundStyle(
-                    selected ? Theme.link.color : Color.primary.opacity(0.86)
+                    selected ? DesignTokens.Text.accent.color : DesignTokens.Text.secondary.color
                   )
                   .accessibilityHidden(true)
-                Text(page.rawValue).font(.system(size: 14, weight: .medium)).fixedSize()
+                Text(page.rawValue)
+                  .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                  .foregroundStyle(
+                    selected ? DesignTokens.Text.primary.color : DesignTokens.Text.secondary.color
+                  )
+                  .fixedSize()
                 Spacer(minLength: 0)
               }
-              .frame(height: 36).padding(.horizontal, 11)
-              .background(
-                selected ? Theme.settingsSelection.color : .clear, in: SidebarAppearance.row
-              )
+              .frame(height: 32).padding(.leading, 11).padding(.trailing, 10)
+              .background {
+                if selected {
+                  navShape
+                    .fill(DesignTokens.Fill.rowSelected.color)
+                    .overlay(
+                      navShape.strokeBorder(DesignTokens.Stroke.selectedRim.color, lineWidth: 0.5)
+                    )
+                    .overlay(alignment: .leading) {
+                      Capsule()
+                        .fill(DesignTokens.Semantic.accent.color)
+                        .frame(width: 2.5, height: 16)
+                        .padding(.leading, 1.5)
+                    }
+                }
+              }
               .contentShape(Rectangle())
             }
-            .buttonStyle(SidebarRowStyle(radius: 8))
+            .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control))
             .focusable(false)
             .accessibilityAddTraits(selected ? .isSelected : [])
           }
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 10)
         .focusable()
         .focused($navigationFocused)
         .onMoveCommand { direction in
@@ -170,13 +191,16 @@ struct WorkspaceSettings: View {
         .onAppear { navigationFocused = state.page != .profiles }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .background(Theme.settingsSide.color)
+      .background(DesignTokens.Surface.elevatedSide.color)
       .navigationSplitViewColumnWidth(min: 178, ideal: 184, max: 184)
       .toolbar(removing: .sidebarToggle)
     } detail: {
       VStack(alignment: .leading, spacing: 0) {
         HStack(spacing: 8) {
-          Text(state.page.rawValue).font(.system(size: 21, weight: .semibold)).fixedSize()
+          Text(state.page.rawValue)
+            .font(.system(size: 18, weight: .semibold))
+            .foregroundStyle(DesignTokens.Text.primary.color)
+            .fixedSize()
             .accessibilityAddTraits(.isHeader)
           Spacer(minLength: 8)
           if state.page == .quotas { QuotaPreview(preferences: state.quotas) }
@@ -188,10 +212,10 @@ struct WorkspaceSettings: View {
         detail
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .background(Theme.settingsBody.color)
+      .background(DesignTokens.Surface.canvas.color)
     }
     .navigationSplitViewStyle(.balanced)
-    .tint(Theme.link.color)
+    .tint(DesignTokens.Semantic.accent.color)
   }
 
   @ViewBuilder private var detail: some View {
@@ -346,10 +370,14 @@ struct SettingCaption: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 3) {
-      Text(title).font(.system(size: 14, weight: .medium))
-      Text(explanation).font(.system(size: 12)).foregroundStyle(.secondary)
+      Text(title)
+        .font(.system(size: 13, weight: .medium))
+        .foregroundStyle(DesignTokens.Text.primary.color)
+      Text(explanation)
+        .font(.system(size: 11.5))
+        .foregroundStyle(DesignTokens.Text.secondary.color)
         .fixedSize(horizontal: false, vertical: true)
     }
-    .padding(.vertical, 5)
+    .padding(.vertical, 4)
   }
 }

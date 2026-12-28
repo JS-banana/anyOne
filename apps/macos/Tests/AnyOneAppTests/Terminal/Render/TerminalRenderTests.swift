@@ -477,6 +477,32 @@ struct TerminalRenderTests {
     }.value
   }
 
+  @Test func warmedRetinaCJKSessionSwitchesKeepTheSharedAtlas() async throws {
+    try await Task.detached {
+      let runtime = try TerminalRuntime()
+      let renderer = try TerminalRenderer()
+      let fonts = TerminalFonts(scale: 2)
+      let grid = TerminalGrid(cols: 100, rows: 20)
+      let sessions = try [0x4E00, 0x6000].map { start in
+        let text = String(
+          (start..<(start + 512)).compactMap { UnicodeScalar($0).map(Character.init) })
+        return try runtime.replay(Data((text + "🧭").utf8), grid: grid, metrics: fonts.metrics)
+      }
+      func switchPair() throws {
+        for id in sessions {
+          try autoreleasepool {
+            _ = try renderer.image(runtime: runtime.raw, id: id, grid: grid, fonts: fonts)
+          }
+        }
+      }
+      try switchPair()
+      try switchPair()
+      let warm = renderer.generation
+      try switchPair()
+      #expect(renderer.generation == warm)
+    }.value
+  }
+
   @Test func atlasFullResetsThenGrowsWhenTheFrameNeedsIt() async throws {
     try await Task.detached {
       let runtime = try TerminalRuntime()

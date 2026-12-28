@@ -16,48 +16,93 @@ const INITIAL_SIZE: Size = Size {
     cell_h: 16,
 };
 
+pub(super) struct Launch {
+    pub request: CommandId,
+    pub uuid: Uuid,
+    recovering: bool,
+}
+
+pub(super) struct DirectoryCheck {
+    cwd: PathBuf,
+    selected: git::DirectoryStamp,
+    project: i64,
+    created_at: Option<i64>,
+    action: DirectoryAction,
+}
+
+enum DirectoryAction {
+    Add,
+    Preview,
+    Create(Uuid, SessionProfile, u64),
+}
+
+// One modal decision per window. A new review supersedes an older one;
+// approvals never carry arbitrary arguments back across the UI boundary.
+pub(super) enum ReviewedLaunch {
+    Create {
+        uuid: Uuid,
+        project: i64,
+        created_at: Option<i64>,
+        directory: Box<git::LaunchDirectory>,
+        choice: SessionProfile,
+        revision: u64,
+    },
+    Recover {
+        uuid: Uuid,
+        dispatched: Option<i64>,
+        confirmed: bool,
+    },
+}
+
 pub(super) enum SessionProfile {
     Id(i64),
     Picked {
         id: i64,
         revision: u64,
+        directory_request: CommandId,
         model: String,
         effort: String,
     },
-    DefaultShell {
-        rebuild_if_missing: bool,
-    },
+    DefaultShell,
 }
 
 pub(super) enum Action {
     AddProject(PathBuf),
+    ValidateDirectory(i64, PathBuf),
     RemoveProject(i64),
     RenameProject(i64, String),
     ReorderProjects(Vec<i64>),
     RefreshGit(Vec<i64>),
     ListChanges(i64, bool),
-    ListHistory(Option<i64>, String),
+    CheckChange(i64, u64, PathBuf),
+    PreviewChange(i64, u64, PathBuf, git::preview::Mode, CommandId),
+    Inspect(history::Query),
     ReopenSession(Option<Uuid>),
     AddProfile(String),
     UpdateProfile(i64, profile::Field, String),
     RemoveProfile(i64),
     SetDefaultProfile(i64),
     CreateSession(Option<Uuid>, i64, PathBuf, SessionProfile),
+    ResolveLaunch(CommandId, bool),
     RestartDaemon {
         generation: u64,
         alive_sessions: usize,
     },
     Focus(Uuid, Instant),
     FocusExisting(Uuid, Instant),
+    VisitNotification(NotificationTarget, Instant),
+    WithdrawNotification(CommandId),
     ConfirmRecovery(Uuid),
-    SetVisible(Uuid, bool),
+    SetVisible(Uuid, bool, Instant),
     CloseSession(Uuid),
     FinishExited(Vec<(Uuid, i64)>, bool),
     SetAutoArchive(bool),
     RenameSession(Uuid, String),
     SetAppActive(bool, Instant),
+    SetReader(Option<Reading>, Instant),
+    ReadSubcallWarning(Uuid, i64, u64, u64),
     SetSubcallAlerts(bool),
-    SetWindowVisible(bool),
+    SetWindowVisible(bool, Instant),
     SetSystemMetrics(bool),
     SetCompanion(Option<CompanionSettings>),
     RecapShown(u32),
@@ -70,8 +115,10 @@ impl Action {
         matches!(
             self,
             Self::CreateSession(..)
+                | Self::ResolveLaunch(..)
                 | Self::Focus(..)
                 | Self::FocusExisting(..)
+                | Self::VisitNotification(..)
                 | Self::ConfirmRecovery(..)
                 | Self::RestartDaemon { .. }
                 | Self::CloseSession(..)
@@ -82,6 +129,10 @@ impl Action {
 }
 
 impl Workspace {
+    pub fn resolve_launch(&self, proposal: CommandId, accept: bool) -> Result<CommandId, Error> {
+        self.submit(Action::ResolveLaunch(proposal, accept))
+    }
+
     fn submit(&self, action: Action) -> Result<CommandId, Error> {
         let request = self.next.fetch_add(1, Ordering::Relaxed);
         self.mailbox.send(Message::Command(request, action))?;
@@ -90,6 +141,10 @@ impl Workspace {
 
     pub fn add_project(&self, path: PathBuf) -> Result<CommandId, Error> {
         self.submit(Action::AddProject(path))
+    }
+
+    pub fn validate_directory(&self, project: i64, path: PathBuf) -> Result<CommandId, Error> {
+        self.submit(Action::ValidateDirectory(project, path))
     }
 
     pub fn remove_project(&self, id: i64) -> Result<CommandId, Error> {
@@ -113,12 +168,41 @@ impl Workspace {
         self.submit(Action::ListChanges(project, cached_only))
     }
 
+    pub fn check_change(
+        &self,
+        project: i64,
+        revision: u64,
+        path: PathBuf,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::CheckChange(project, revision, path))
+    }
+
+    pub(crate) fn preview_change(
+        &self,
+        project: i64,
+        revision: u64,
+        path: PathBuf,
+        mode: git::preview::Mode,
+        previous: CommandId,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::PreviewChange(
+            project, revision, path, mode, previous,
+        ))
+    }
+
     pub fn list_history(
         &self,
         preferred_project: Option<i64>,
         filter: String,
     ) -> Result<CommandId, Error> {
-        self.submit(Action::ListHistory(preferred_project, filter))
+        self.submit(Action::Inspect(history::Query::History(
+            preferred_project,
+            filter,
+        )))
+    }
+
+    pub fn inspect_recovery(&self, uuid: Uuid, started_us: i64) -> Result<CommandId, Error> {
+        self.submit(Action::Inspect(history::Query::Ended(uuid, started_us)))
     }
 
     pub fn reopen_session(&self, uuid: Option<Uuid>) -> Result<CommandId, Error> {
@@ -183,8 +267,8 @@ impl Workspace {
         cwd: PathBuf,
         id: i64,
         revision: u64,
-        model: String,
-        effort: String,
+        directory_request: CommandId,
+        (model, effort): (String, String),
     ) -> Result<CommandId, Error> {
         self.submit(Action::CreateSession(
             None,
@@ -193,23 +277,19 @@ impl Workspace {
             SessionProfile::Picked {
                 id,
                 revision,
+                directory_request,
                 model,
                 effort,
             },
         ))
     }
 
-    pub(crate) fn queue_terminal(
-        &self,
-        project_id: i64,
-        cwd: PathBuf,
-        rebuild_if_missing: bool,
-    ) -> Result<CommandId, Error> {
+    pub(crate) fn queue_terminal(&self, project_id: i64, cwd: PathBuf) -> Result<CommandId, Error> {
         self.submit(Action::CreateSession(
             None,
             project_id,
             cwd,
-            SessionProfile::DefaultShell { rebuild_if_missing },
+            SessionProfile::DefaultShell,
         ))
     }
 
@@ -223,6 +303,18 @@ impl Workspace {
 
     pub(crate) fn focus_existing_at(&self, uuid: Uuid, at: Instant) -> Result<CommandId, Error> {
         self.submit(Action::FocusExisting(uuid, at))
+    }
+
+    pub(crate) fn visit_notification_at(
+        &self,
+        target: NotificationTarget,
+        at: Instant,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::VisitNotification(target, at))
+    }
+
+    pub(crate) fn withdraw_notification(&self, visit: CommandId) -> Result<CommandId, Error> {
+        self.submit(Action::WithdrawNotification(visit))
     }
 
     pub fn confirm_recovery(&self, uuid: Uuid) -> Result<CommandId, Error> {
@@ -241,7 +333,7 @@ impl Workspace {
     }
 
     pub fn set_visible(&self, uuid: Uuid, visible: bool) -> Result<CommandId, Error> {
-        self.submit(Action::SetVisible(uuid, visible))
+        self.submit(Action::SetVisible(uuid, visible, Instant::now()))
     }
 
     pub fn close_session(&self, uuid: Uuid) -> Result<CommandId, Error> {
@@ -273,7 +365,25 @@ impl Workspace {
     }
 
     pub fn set_window_visible(&self, visible: bool) -> Result<CommandId, Error> {
-        self.submit(Action::SetWindowVisible(visible))
+        self.submit(Action::SetWindowVisible(visible, Instant::now()))
+    }
+
+    pub(crate) fn read_subcall_warning(
+        &self,
+        owner: Uuid,
+        run_us: i64,
+        id: u64,
+        version: u64,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::ReadSubcallWarning(owner, run_us, id, version))
+    }
+
+    pub(crate) fn set_reader_at(
+        &self,
+        reader: Option<Reading>,
+        at: Instant,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::SetReader(reader, at))
     }
 
     pub fn set_companion(&self, settings: Option<CompanionSettings>) -> Result<CommandId, Error> {
@@ -304,26 +414,59 @@ impl State {
     pub(super) fn command(&mut self, request: CommandId, action: Action) {
         let result = match action {
             Action::AddProject(path) => {
-                self.git_pending.push_back((GitJob::Add(request), path));
-                self.start_git();
+                if let Err(error) = self.resolve_directory(request, 0, path, DirectoryAction::Add) {
+                    self.complete(request, Err(error));
+                }
+                return;
+            }
+            Action::ValidateDirectory(project, path) => {
+                // Only the most recently opened picker may authorize a launch.
+                self.directory_preview.take_if(|(id, _, _)| *id != 0);
+                self.cancel_directory_checks(
+                    |check| matches!(check.action, DirectoryAction::Preview),
+                    || Error::DirectoryUnverified,
+                );
+                if let Err(error) =
+                    self.resolve_directory(request, project, path, DirectoryAction::Preview)
+                {
+                    self.complete(request, Err(error));
+                }
                 return;
             }
             Action::CreateSession(uuid, project, cwd, profile) => {
-                let created = uuid
+                if let Err(error) = uuid
                     .map_or_else(io::new_uuid, Ok)
                     .map_err(Error::Runtime)
-                    .and_then(|uuid| self.create(uuid, project, cwd, profile).map(|()| uuid));
-                match created {
-                    Ok(uuid) => {
-                        self.push_snapshot();
-                        let _ = self.mailbox.send(Message::Launch(request, uuid));
-                        return;
-                    }
-                    Err(error) => Err(error),
+                    .and_then(|uuid| {
+                        self.resolve_directory(
+                            request,
+                            project,
+                            cwd,
+                            DirectoryAction::Create(uuid, profile, self.profiles_revision),
+                        )
+                    })
+                {
+                    self.complete(request, Err(error));
                 }
+                return;
+            }
+            Action::ResolveLaunch(proposal, accept) => {
+                if let Err(error) = self.resolve_launch(request, proposal, accept) {
+                    self.complete(request, Err(error));
+                }
+                return;
             }
             Action::Focus(uuid, at) | Action::FocusExisting(uuid, at) => {
                 self.request_focus(request, uuid, at, matches!(action, Action::Focus(..)));
+                return;
+            }
+            Action::VisitNotification(target, at) => {
+                self.visit_notification(request, target, at);
+                return;
+            }
+            Action::WithdrawNotification(visit) => {
+                self.withdraw_notification(visit);
+                self.complete(request, Ok(Outcome::Done));
                 return;
             }
             Action::ConfirmRecovery(uuid) => {
@@ -353,13 +496,23 @@ impl State {
                 self.complete(request, Ok(Outcome::Done));
                 return;
             }
-            Action::SetWindowVisible(visible) => {
+            Action::SetWindowVisible(visible, _) => {
                 if self.companion.is_some() && visible != self.system.window_visible {
                     self.push.pending = true;
                 }
                 self.system.set_visible(visible, Instant::now());
                 self.subcalls.detail_hidden = !visible;
                 self.complete(request, Ok(Outcome::Done));
+                return;
+            }
+            Action::ReadSubcallWarning(owner, run_us, id, version) => {
+                let result = self.read_subcall_warning(owner, run_us, id, version);
+                self.complete(request, result.map(|()| Outcome::Done));
+                return;
+            }
+            Action::SetReader(reader, at) => {
+                let result = self.set_reader(reader, at).map(|()| Outcome::Done);
+                self.complete(request, result);
                 return;
             }
             Action::FollowTimeline(id, subscription) => {
@@ -379,6 +532,7 @@ impl State {
                 for id in projects {
                     if self.projects.iter().any(|p| p.id == id) {
                         self.git_changes.request(id, None, now);
+                        self.push.pending = true;
                     }
                 }
                 self.complete(request, Ok(Outcome::Done));
@@ -388,13 +542,21 @@ impl State {
                 self.list_changes(request, project, cached_only);
                 return;
             }
-            Action::ListHistory(project, filter) => {
-                match self.list_history(project, &filter) {
-                    Ok(sessions) => (self.events)(Event::History {
-                        request,
-                        sessions: &sessions,
-                    }),
-                    Err(error) => self.complete(request, Err(error)),
+            Action::CheckChange(project, revision, path) => {
+                self.complete(request, self.check_change(project, revision, &path));
+                return;
+            }
+            Action::PreviewChange(project, revision, path, mode, previous) => {
+                self.queue_preview(request, project, revision, &path, mode, previous);
+                return;
+            }
+            Action::Inspect(query) => {
+                self.inspect(request, query);
+                return;
+            }
+            Action::ReopenSession(target) => {
+                if let Err(error) = self.check_archive(request, target) {
+                    self.complete(request, Err(error));
                 }
                 return;
             }
@@ -482,7 +644,7 @@ impl State {
                     profile.fields.is_default = profile.id == id;
                 }
             }
-            Action::SetVisible(uuid, visible) => {
+            Action::SetVisible(uuid, visible, at) => {
                 let index = self.index(uuid)?;
                 if visible && !self.sessions[index].displaced {
                     self.queue_attach(index);
@@ -492,9 +654,11 @@ impl State {
                     self.runtime.visible(id, visible).map_err(Error::Runtime)?;
                 }
                 s.visible = visible;
+                if !visible {
+                    self.record_foreground(at);
+                }
             }
             Action::CloseSession(uuid) => self.close_session(uuid)?,
-            Action::ReopenSession(uuid) => return self.reopen_session(uuid).map(Outcome::Session),
             Action::RenameSession(uuid, title) => {
                 let index = self.index(uuid)?;
                 let s = &mut self.sessions[index];
@@ -510,23 +674,29 @@ impl State {
                 self.subcalls.alerts_since = enabled.then(model::now).transpose()?;
             }
             Action::SetAppActive(active, at) => {
-                if active && let Some(index) = self.focused.and_then(|id| self.index(id).ok()) {
-                    self.clear_unread(index, at)?;
-                }
                 self.app_active = active;
                 self.record_foreground(at);
             }
             Action::AddProject(_)
+            | Action::ValidateDirectory(..)
             | Action::RefreshGit(_)
             | Action::ListChanges(..)
-            | Action::ListHistory(..)
+            | Action::CheckChange(..)
+            | Action::PreviewChange(..)
+            | Action::Inspect(..)
+            | Action::ReopenSession(..)
             | Action::CreateSession(..)
+            | Action::ResolveLaunch(..)
             | Action::RestartDaemon { .. }
             | Action::Focus(..)
             | Action::FocusExisting(..)
+            | Action::VisitNotification(..)
+            | Action::WithdrawNotification(..)
             | Action::ConfirmRecovery(..)
             | Action::FinishExited(..)
             | Action::SetWindowVisible(..)
+            | Action::SetReader(..)
+            | Action::ReadSubcallWarning(..)
             | Action::SetSystemMetrics(..)
             | Action::SetAutoArchive(..)
             | Action::FollowSubcall(..)
@@ -584,6 +754,13 @@ impl State {
         self.store.delete_project(id)?;
         self.refresh_history();
         self.projects.retain(|p| p.id != id);
+        self.cancel_directory_checks(|check| check.project == id, || Error::NotFound);
+        self.directory_preview
+            .take_if(|(_, project, _)| *project == id);
+        if matches!(self.launch_review, Some((_, ReviewedLaunch::Create { project, .. })) if project == id)
+        {
+            self.launch_review = None;
+        }
         for request in self.git_changes.remove(id) {
             self.complete(request, Err(Error::NotFound));
         }
@@ -606,6 +783,164 @@ impl State {
         Ok(())
     }
 
+    // A running probe still owns its worker slot until ProjectResolved.
+    // Retire its command now, so a late result cannot authorize a new run.
+    fn cancel_directory_checks(
+        &mut self,
+        cancel: impl Fn(&DirectoryCheck) -> bool,
+        error: fn() -> Error,
+    ) -> bool {
+        let mut requests = Vec::new();
+        if let Some((job, _)) = &mut self.git_thread
+            && let GitJob::Directory(request, check) = job
+            && cancel(check)
+        {
+            requests.push(*request);
+            *job = GitJob::Discarded;
+        }
+        self.git_pending.retain(|(job, _)| {
+            if let GitJob::Directory(request, check) = job
+                && cancel(check)
+            {
+                requests.push(*request);
+                return false;
+            }
+            true
+        });
+        for &request in &requests {
+            self.complete(request, Err(error()));
+        }
+        !requests.is_empty()
+    }
+
+    pub(super) fn cancel_launch_checks_for_update(&mut self) {
+        self.launch_review = None;
+        self.directory_preview = None;
+        self.cancel_directory_checks(
+            |check| !matches!(check.action, DirectoryAction::Add),
+            || Error::DaemonUpdating,
+        );
+    }
+
+    fn resolve_directory(
+        &mut self,
+        request: CommandId,
+        project: i64,
+        mut cwd: PathBuf,
+        action: DirectoryAction,
+    ) -> Result<(), Error> {
+        let fields = if project == 0 {
+            None
+        } else {
+            Some(
+                &self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project)
+                    .ok_or(Error::NotFound)?
+                    .fields,
+            )
+        };
+        if cwd.as_os_str().is_empty() {
+            cwd = PathBuf::from(&fields.ok_or(Error::Invalid)?.root_path);
+        }
+        if !cwd.is_absolute() {
+            return Err(Error::Invalid);
+        }
+        if let DirectoryAction::Create(_, choice, _) = &action {
+            let token = match choice {
+                SessionProfile::Picked {
+                    directory_request, ..
+                } => *directory_request,
+                _ => 0,
+            };
+            if let Some((_, _, directory)) =
+                self.directory_preview.take_if(|(request, id, preview)| {
+                    *request == token && *id == project && preview.cwd == cwd
+                })
+            {
+                return self.complete_directory(request, project, action, directory);
+            }
+            if token != 0 {
+                return Err(Error::DirectoryUnverified);
+            }
+        }
+        let selected = git::DirectoryStamp::read(&cwd).map_err(|_| Error::DirectoryUnverified)?;
+        let created_at = fields.map(|p| p.created_at);
+        // A plain project's own root needs no external probe. It must
+        // still be the selected directory and must not have become a repo.
+        if fields.is_some_and(|p| {
+            p.git_common_dir.is_none()
+                && selected.plain_root()
+                && Path::new(&p.root_path) == selected.path()
+        }) {
+            let directory = git::LaunchDirectory::plain(cwd, selected)
+                .map_err(|_| Error::DirectoryUnverified)?;
+            return self.complete_directory(request, project, action, Box::new(directory));
+        }
+        let path = selected.path().to_owned();
+        let check = DirectoryCheck {
+            cwd,
+            selected,
+            project,
+            created_at,
+            action,
+        };
+        self.git_pending
+            .push_back((GitJob::Directory(request, Box::new(check)), path));
+        self.start_git();
+        Ok(())
+    }
+
+    fn complete_directory(
+        &mut self,
+        request: CommandId,
+        project: i64,
+        action: DirectoryAction,
+        directory: Box<git::LaunchDirectory>,
+    ) -> Result<(), Error> {
+        match action {
+            DirectoryAction::Add => {
+                let id = self.insert_project(directory.project.clone())?;
+                if self.focused.is_none() {
+                    self.select_git_directory(id, db_path(&directory.cwd)?);
+                }
+                if self
+                    .directory_preview
+                    .as_ref()
+                    .is_none_or(|(request, _, _)| *request == 0)
+                {
+                    self.directory_preview = Some((0, id, directory));
+                }
+                self.complete_user(request, Ok(Outcome::Project(id)));
+            }
+            DirectoryAction::Preview => {
+                let response = Outcome::Directory {
+                    worktree: directory
+                        .project
+                        .worktree
+                        .as_deref()
+                        .map(db_path)
+                        .transpose()?
+                        .map(str::to_owned),
+                    branch: directory.project.branch.clone(),
+                };
+                self.directory_preview = Some((request, project, directory));
+                self.complete(request, Ok(response));
+            }
+            DirectoryAction::Create(uuid, choice, revision) => {
+                if self.daemon_restart.is_some() {
+                    return Err(Error::DaemonUpdating);
+                }
+                if revision != self.profiles_revision {
+                    return Err(Error::Invalid);
+                }
+                return self.create(request, uuid, project, directory, choice, false);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn start_git(&mut self) {
         while self.git_thread.is_none()
             && self.git_changes.has_slot(false)
@@ -613,11 +948,12 @@ impl State {
         {
             let home = self.home.clone();
             let mailbox = Arc::clone(&self.mailbox);
+            let strict = matches!(job, GitJob::Directory(..));
             match thread::Builder::new()
                 .name("anyone-git".into())
                 .spawn(move || {
                     let result = io::utility_qos().map_err(Error::from).and_then(|()| {
-                        git::discover_project(&path, &env::launch_environment(&home, ""))
+                        git::discover(&path, &env::launch_environment(&home, ""), strict)
                             .map_err(Error::from)
                     });
                     let _ = mailbox.send(Message::ProjectResolved(result));
@@ -638,11 +974,40 @@ impl State {
 
     fn finish_git(&mut self, job: GitJob, result: Result<git::ProjectIdentity, Error>) {
         match job {
-            GitJob::Add(request) => {
+            GitJob::Discarded => (),
+            GitJob::Directory(request, check) => {
                 let result = result
-                    .and_then(|project| self.insert_project(project))
-                    .map(Outcome::Project);
-                self.complete_user(request, result);
+                    .map_err(|_| Error::DirectoryUnverified)
+                    .and_then(|identity| {
+                        let directory =
+                            git::LaunchDirectory::checked(check.cwd, check.selected, identity)
+                                .map_err(|_| Error::DirectoryUnverified)?;
+                        if check.project != 0 {
+                            let p = &self
+                                .projects
+                                .iter()
+                                .find(|p| p.id == check.project)
+                                .ok_or(Error::NotFound)?
+                                .fields;
+                            if Some(p.created_at) != check.created_at
+                                || !directory.belongs_to(
+                                    Path::new(&p.root_path),
+                                    p.git_common_dir.as_deref().map(Path::new),
+                                )
+                            {
+                                return Err(Error::DirectoryUnverified);
+                            }
+                        }
+                        self.complete_directory(
+                            request,
+                            check.project,
+                            check.action,
+                            Box::new(directory),
+                        )
+                    });
+                if let Err(error) = result {
+                    self.complete(request, Err(error));
+                }
             }
             GitJob::Adopt {
                 remote,
@@ -679,44 +1044,137 @@ impl State {
         Ok(id)
     }
 
-    fn create(
+    fn hold_creation(
         &mut self,
+        request: CommandId,
         uuid: Uuid,
-        project_id: i64,
-        cwd: PathBuf,
+        project: i64,
+        directory: Box<git::LaunchDirectory>,
         choice: SessionProfile,
-    ) -> Result<(), Error> {
-        let project = self
+    ) {
+        let created_at = self
             .projects
             .iter()
-            .find(|p| p.id == project_id)
-            .ok_or(Error::NotFound)?;
-        let cwd = if cwd.as_os_str().is_empty() {
-            PathBuf::from(&project.fields.root_path)
-        } else {
-            cwd
-        };
-        if !cwd.is_absolute() {
-            return Err(Error::Invalid);
+            .find(|p| p.id == project)
+            .map(|p| p.fields.created_at);
+        self.launch_review = Some((
+            request,
+            ReviewedLaunch::Create {
+                uuid,
+                project,
+                created_at,
+                directory,
+                choice,
+                revision: self.profiles_revision,
+            },
+        ));
+    }
+
+    fn resolve_launch(
+        &mut self,
+        request: CommandId,
+        proposal: CommandId,
+        accept: bool,
+    ) -> Result<(), Error> {
+        let (_, launch) = self
+            .launch_review
+            .take_if(|(id, _)| *id == proposal)
+            .ok_or(Error::Invalid)?;
+        if !accept {
+            self.complete(request, Ok(Outcome::Done));
+            return Ok(());
+        }
+        match launch {
+            ReviewedLaunch::Create {
+                uuid,
+                project,
+                created_at,
+                directory,
+                choice,
+                revision,
+            } => {
+                if (revision != self.profiles_revision
+                    && !matches!(choice, SessionProfile::DefaultShell))
+                    || (project != 0
+                        && !self
+                            .projects
+                            .iter()
+                            .any(|p| p.id == project && Some(p.fields.created_at) == created_at))
+                {
+                    return Err(Error::InvalidProfile(profile::FieldError {
+                        field: profile::Field::Name,
+                        reason: "项目或预设已更改，请重新选择。".into(),
+                    }));
+                }
+                self.create(request, uuid, project, directory, choice, true)
+            }
+            ReviewedLaunch::Recover {
+                uuid,
+                dispatched,
+                confirmed,
+            } => {
+                let session = &self.sessions[self.index(uuid)?];
+                if self.focused != Some(uuid)
+                    || session.lifecycle() != Lifecycle::Dormant
+                    || session.row.dispatched_at != dispatched
+                    || session.displaced
+                    || self.recovery.is_some()
+                {
+                    return Err(Error::Invalid);
+                }
+                self.queue_recovery(request, uuid, confirmed, true);
+                Ok(())
+            }
+        }
+    }
+
+    fn create(
+        &mut self,
+        request: CommandId,
+        uuid: Uuid,
+        project_id: i64,
+        directory: Box<git::LaunchDirectory>,
+        choice: SessionProfile,
+        approved: bool,
+    ) -> Result<(), Error> {
+        if !directory.current() {
+            return Err(Error::DirectoryUnverified);
+        }
+        if project_id != 0 {
+            let project = &self
+                .projects
+                .iter()
+                .find(|p| p.id == project_id)
+                .ok_or(Error::NotFound)?
+                .fields;
+            if !directory.belongs_to(
+                Path::new(&project.root_path),
+                project.git_common_dir.as_deref().map(Path::new),
+            ) {
+                return Err(Error::DirectoryUnverified);
+            }
         }
         // A deleted ID can be reused for an agent. Resolve the shell kind here,
         // including when the user confirms after another edit created a profile.
         let profile_id = match &choice {
             SessionProfile::Id(id) | SessionProfile::Picked { id, .. } => *id,
-            SessionProfile::DefaultShell { rebuild_if_missing } => {
+            SessionProfile::DefaultShell => {
                 match self
                     .profiles
                     .iter()
                     .find(|p| p.fields.agent_kind == "shell" && p.fields.is_default)
                 {
                     Some(profile) => profile.id,
-                    None if *rebuild_if_missing => {
+                    None if approved => {
                         let id = self.add_profile("shell")?;
                         // The preset is saved even if subsequent session creation fails.
                         self.push_snapshot();
                         id
                     }
-                    None => return Err(Error::MissingTerminalProfile),
+                    None => {
+                        self.hold_creation(request, uuid, project_id, directory, choice);
+                        return Err(Error::MissingTerminalProfile);
+                    }
                 }
             }
         };
@@ -731,44 +1189,70 @@ impl State {
             model,
             effort,
             ..
-        } = choice
+        } = &choice
         {
-            if revision != self.profiles_revision {
+            if *revision != self.profiles_revision {
                 return Err(Error::InvalidProfile(profile::FieldError {
                     field: profile::Field::Name,
                     reason: "预设已更改，请重新选择。".into(),
                 }));
             }
             customized =
-                profile::for_session(profile, &model, &effort).map_err(Error::InvalidProfile)?;
+                profile::for_session(profile, model, effort).map_err(Error::InvalidProfile)?;
             &customized
         } else {
             profile
+        };
+        let agent = AgentKind::parse(&profile.fields.agent_kind).ok_or(Error::Invalid)?;
+        let risks = agents::launch_risks(agent, &profile.fields.launch).map_err(Error::Launch)?;
+        if risks != 0 && !approved {
+            self.hold_creation(request, uuid, project_id, directory, choice);
+            self.complete(
+                request,
+                Ok(Outcome::LaunchReview {
+                    agent,
+                    risks,
+                    recovery: None,
+                }),
+            );
+            return Ok(());
+        }
+        // Folder-first and preset-first launches share this path. A cancelled
+        // review cannot leave a newly discovered project behind.
+        let profile = profile.clone();
+        let project_id = if project_id == 0 {
+            self.insert_project(directory.project.clone())?
+        } else {
+            project_id
         };
         let row = insert_session(
             &mut self.store,
             uuid,
             project_id,
-            &cwd,
-            store::SessionLaunch::Snapshot(profile),
+            &directory.cwd,
+            store::SessionLaunch::Snapshot(&profile),
             Lifecycle::Starting,
             None,
         )?;
         let mut session = Session::new(uuid, row);
-        session.queued_launch = true;
+        session.queued_launch = Some(directory);
         self.insert_ordered_session(session);
-        Ok(())
+        self.push_snapshot();
+        self.mailbox.send(Message::Launch(request, uuid))
     }
 
-    pub(super) fn launch(&mut self, uuid: Uuid) -> Result<Outcome, Error> {
+    pub(super) fn launch(&mut self, request: CommandId, uuid: Uuid) -> Result<(), Error> {
         let index = self.index(uuid)?;
         let s = &mut self.sessions[index];
-        s.queued_launch = false;
+        let directory = s.queued_launch.take().ok_or(Error::Invalid)?;
         if s.lifecycle() != Lifecycle::Starting {
             return Err(Error::Invalid);
         }
         let kind = AgentKind::parse(&s.row.agent_kind).ok_or(LaunchError::UnknownAgent);
         let spec = kind.and_then(|kind| {
+            if !directory.current() {
+                return Err(LaunchError::CwdUnavailable);
+            }
             let hydrated = self
                 .hydrated
                 .as_ref()
@@ -783,12 +1267,12 @@ impl State {
                 )),
             )
         });
-        self.dispatch_spawn(index, spec, false)
+        self.dispatch_spawn(request, index, spec, false)
     }
 
     pub(super) fn reject_launch_for_update(&mut self, request: CommandId, uuid: Uuid) {
         let result = self.index(uuid).and_then(|index| {
-            self.sessions[index].queued_launch = false;
+            self.sessions[index].queued_launch = None;
             self.fail_launch(index, "正在更新守护进程".into())?;
             Err(Error::DaemonUpdating)
         });
@@ -797,14 +1281,16 @@ impl State {
 
     pub(super) fn dispatch_spawn(
         &mut self,
+        request: CommandId,
         index: usize,
         spec: Result<agents::LaunchSpec, LaunchError>,
         recovering: bool,
-    ) -> Result<Outcome, Error> {
+    ) -> Result<(), Error> {
+        debug_assert!(self.spawning.is_none());
         let s = &self.sessions[index];
         let uuid = s.uuid;
         let option = s.row.launch.option_as_alt.as_str().into();
-        let spawned = spec.map_err(Error::Launch).and_then(|spec| {
+        let queued = spec.map_err(Error::Launch).and_then(|spec| {
             let s = &mut self.sessions[index];
             let time = dispatch_time()?;
             let directory = AgentKind::parse(&s.row.agent_kind)
@@ -814,22 +1300,61 @@ impl State {
             s.uuid_released = false;
             s.row.dispatched_at = Some(time);
             s.row.vendor_data_dir = directory;
-            match self
-                .runtime
-                .spawn_resolved(uuid, spec, INITIAL_SIZE, option)
-            {
-                Ok(spawned) => {
-                    self.connected_for_spawn();
-                    Ok(spawned)
-                }
-                Err(io::SpawnError::Rejected(error)) => {
-                    self.connected_for_spawn();
-                    Err(Error::Runtime(error))
-                }
-                Err(io::SpawnError::Runtime(error)) => Err(Error::Runtime(error)),
-                Err(io::SpawnError::Uncertain) => Err(Error::SpawnUncertain),
-            }
+            // IO enqueues this before the first output/exit of the new PTY.
+            let mailbox = self.mailbox.clone();
+            self.runtime
+                .spawn_workspace(uuid, spec, INITIAL_SIZE, option, move |result| {
+                    let _ = mailbox.send(Message::SpawnResult(request, result));
+                })
+                .map_err(Error::Runtime)
         });
+        if let Err(error) = queued {
+            return self
+                .record_spawn_result(index, recovering, Err(error))
+                .map(|_| ());
+        }
+        self.spawning = Some(Launch {
+            request,
+            uuid,
+            recovering,
+        });
+        Ok(())
+    }
+
+    pub(super) fn spawn_result(
+        &mut self,
+        request: CommandId,
+        result: Result<io::Spawned, io::SpawnError>,
+    ) {
+        let Some(job) = self.spawning.take_if(|job| job.request == request) else {
+            return;
+        };
+        let spawned = match result {
+            Ok(spawned) => {
+                self.connected_for_spawn();
+                Ok(spawned)
+            }
+            Err(io::SpawnError::Rejected(error)) => {
+                self.connected_for_spawn();
+                Err(Error::Runtime(error))
+            }
+            Err(io::SpawnError::Runtime(error)) => Err(Error::Runtime(error)),
+            Err(io::SpawnError::Uncertain) => Err(Error::SpawnUncertain),
+        };
+        // Another project or session can be inserted/removed during launch.
+        let result = self
+            .index(job.uuid)
+            .and_then(|index| self.record_spawn_result(index, job.recovering, spawned));
+        self.complete(request, result);
+    }
+
+    fn record_spawn_result(
+        &mut self,
+        index: usize,
+        recovering: bool,
+        spawned: Result<io::Spawned, Error>,
+    ) -> Result<Outcome, Error> {
+        let uuid = self.sessions[index].uuid;
         let spawned = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -870,6 +1395,7 @@ impl State {
         };
         let s = &mut self.sessions[index];
         s.core_id = Some(spawned.id);
+        s.replay_truncated = None;
         s.remote = Some(INITIAL_SIZE);
         self.push.pending = true;
         if s.visible {
@@ -885,7 +1411,11 @@ impl State {
         }
         self.sessions[index].schedule_vendor_lookup(spawned.at);
         self.push_snapshot();
-        Ok(Outcome::Session(uuid))
+        Ok(if recovering {
+            Outcome::Done
+        } else {
+            Outcome::Session(uuid)
+        })
     }
 
     pub(super) fn fail_launch(&mut self, index: usize, reason: String) -> Result<(), Error> {
@@ -978,6 +1508,14 @@ impl State {
     }
 
     fn close_session(&mut self, uuid: Uuid) -> Result<(), Error> {
+        if self.cancel_directory_checks(
+            |check| matches!(check.action, DirectoryAction::Create(target, ..) if target == uuid),
+            || Error::NotFound,
+        ) || self.launch_review.take_if(|(_, action)| {
+            matches!(action, ReviewedLaunch::Create { uuid: target, .. } if *target == uuid)
+        }).is_some() {
+            return Ok(());
+        }
         if self.closing.finishing(uuid) {
             return Err(Error::Invalid);
         }

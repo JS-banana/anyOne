@@ -81,6 +81,39 @@ struct WorkspaceSetupTests {
     }
   }
 
+  @Test @MainActor func activityTargetSurvivesIdleAndBusyTransitions() throws {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1080, height: 720),
+      styleMask: .titled, backing: .buffered, defer: false)
+    let main = MainWindow(size: native.frame.size, nativeWindow: native)
+    defer { main.window.close() }
+    let projects = (1...3).map {
+      WorkspaceSnapshot.Project(id: Int64($0), name: "Lab", root: "/tmp")
+    }
+    let ready = WorkspaceSnapshot.Session.make(projectID: 1, lifecycle: AnyoneReady.rawValue)
+    let pending = WorkspaceSnapshot.Session.make(
+      projectID: 2, lifecycle: AnyoneWaitingPermission.rawValue)
+    weak var current: NSView?
+    let register = main.sidebarHost.rootView.registerActivity
+    main.sidebarHost.rootView.registerActivity = {
+      current = $0
+      register($0)
+    }
+    main.updateWorkspace(.make(projects: projects, sessions: [ready]))
+    native.contentView?.layoutSubtreeIfNeeded()
+    let anchor = try #require(current)
+    for sessions in [[ready, pending], [ready], [ready, pending]] {
+      main.updateWorkspace(.make(projects: projects, sessions: sessions))
+      native.contentView?.layoutSubtreeIfNeeded()
+      #expect(current === anchor && anchor.window === native && !anchor.bounds.isEmpty)
+    }
+    main.sidebarHost.rootView.openActivity(.waiting)
+    let panel = try #require(main.panels.open[.activity] as? WorkspaceActivityPopover)
+    #expect(panel.item(pending.id) != nil && main.selection == nil)
+    panel.close()
+  }
+
   @Test @MainActor func panelReentryDismissalAndFocus() async throws {
     _ = NSApplication.shared
     let native = VisibleWorkspaceWindow(
@@ -102,10 +135,38 @@ struct WorkspaceSetupTests {
       let escape = try key(53, "\u{1b}", timestamp: 0, windowNumber: native.windowNumber)
 
       let sidebar = try #require(panel(NSHostingController<WorkspaceSidebar>.self, in: main))
-      sidebar.rootView.openActivity()
+      sidebar.rootView.openActivity(nil)
       try #require(panel(WorkspaceActivityPopover.self, in: main) != nil)
-      sidebar.rootView.openActivity()
+      sidebar.rootView.openActivity(nil)
       #expect(panel(WorkspaceActivityPopover.self, in: main) == nil)
+      sidebar.rootView.openActivity(.waiting)
+      #expect(panel(WorkspaceActivityPopover.self, in: main) == nil)
+      sidebar.rootView.openActivity(.working)
+      let working = try #require(panel(WorkspaceActivityPopover.self, in: main))
+      sidebar.rootView.openActivity(nil)
+      let combined = try #require(panel(WorkspaceActivityPopover.self, in: main))
+      #expect(working !== combined)
+      working.onDismiss()
+      #expect(panel(WorkspaceActivityPopover.self, in: main) === combined)
+      sidebar.rootView.openActivity(.working)
+      let filtered = try #require(panel(WorkspaceActivityPopover.self, in: main))
+      #expect(filtered.filter == .working)
+      let revision = main.selectionRevision
+      main.updateWorkspace(
+        .make(
+          projects: [git],
+          sessions: [
+            .make(
+              id: session.id, projectID: git.id, cwd: git.root,
+              lifecycle: AnyoneWaitingPermission.rawValue)
+          ], focused: session.id, appActive: true))
+      filtered.onVisit(session.id)
+      #expect(main.selectionRevision == revision)
+      #expect(panel(WorkspaceActivityPopover.self, in: main) === filtered)
+      main.updateWorkspace(snapshot)
+      sidebar.rootView.openActivity(.working)
+      #expect(panel(WorkspaceActivityPopover.self, in: main) == nil)
+      #expect(main.selection == session.id)
       main.showCompanion()
       try #require(panel(CompanionPopover.self, in: main) != nil)
       main.showCompanion()
@@ -114,7 +175,7 @@ struct WorkspaceSetupTests {
       #expect(native.handlePopoverKey?(escape) == true)
       #expect(panel(CompanionPopover.self, in: main) == nil)
 
-      main.openHistory()
+      sidebar.rootView.openHistory()
       let history = try #require(panel(WorkspaceHistoryPopover.self, in: main))
       let content = try #require(panel(WorkspaceHistoryContent.self, in: history))
       let searchWindow = try #require(content.window)
@@ -157,9 +218,17 @@ struct WorkspaceSetupTests {
       #expect(panel(WorkspaceChangesPopover.self, in: main) == nil)
       #expect(native.firstResponder === terminal)
       main.openChanges(git.id)
-      main.updateWorkspace(try #require(workspace.snapshot))
-      // The project still exists at the same root, even if its Git state changes.
+      main.updateWorkspace(.make(projects: [project], sessions: [session], focused: session.id))
+      // A Git refresh is allowed, but losing the opening run closes its list.
       #expect(panel(WorkspaceChangesPopover.self, in: main) != nil)
+      main.updateWorkspace(try #require(workspace.snapshot))
+      #expect(panel(WorkspaceChangesPopover.self, in: main) == nil)
+      main.showSnapshot(snapshot, selected: session.id, collapsed: [], now: Date(), preview: nil)
+      main.openChanges(git.id)
+      #expect(main.perform(.close))
+      #expect(panel(WorkspaceChangesPopover.self, in: main) == nil)
+      #expect(main.selection == session.id)
+      main.openChanges(git.id)
       main.updateWorkspace(
         .make(appActive: true))
       #expect(panel(WorkspaceChangesPopover.self, in: main) == nil)

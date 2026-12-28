@@ -3,13 +3,19 @@ mod descendants;
 mod spawn;
 
 use descendants::{Descendants, Group, GroupStatus, signal_process_group};
-use spawn::spawn_child;
 use std::ffi::{CStr, CString, OsString, c_int, c_ulong};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+thread_local! {
+    // Hold the parent's writer open for exactly one spawn on the service thread.
+    pub(crate) static EXEC_GATE: std::cell::Cell<Option<std::sync::mpsc::Sender<(libc::pid_t, OwnedFd)>>> =
+        const { std::cell::Cell::new(None) };
+}
 
 // Darwin SDK sys/ttycom.h: _IOC(IOC_OUT, 't', 83, 128).
 const TIOCPTYGNAME: c_ulong = 0x4080_7453;
@@ -142,12 +148,100 @@ fn apply_size(fd: RawFd, size: Size) -> io::Result<()> {
     cvt(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &size) }).map(|_| ())
 }
 
+/// Own the unreaped child and the slave seed until exec completes. Before
+/// setsid it is only safe to signal the child itself, never its group.
+pub(crate) struct PendingPty {
+    master: Option<OwnedFd>,
+    _seed: OwnedFd,
+    pid: libc::pid_t,
+    pipe: std::fs::File,
+    pub deadline: Instant,
+}
+
+impl PendingPty {
+    pub fn fd(&self) -> RawFd {
+        self.pipe.as_raw_fd()
+    }
+
+    pub fn ready(&mut self) -> io::Result<bool> {
+        spawn::exec_ready(&mut self.pipe, self.deadline)
+    }
+
+    pub fn waitable(&self) -> bool {
+        child_waitable(self.pid).unwrap_or(false)
+    }
+
+    pub fn abort(mut self, error: io::Error) -> SpawnError {
+        self.stop_pending(error)
+    }
+
+    fn stop_pending(&mut self, error: io::Error) -> SpawnError {
+        // Close or shutdown can race a successful exec. Only our unreaped
+        // child's own session is eligible for group and descendant cleanup.
+        // SAFETY: getsid only queries the positive PID returned by fork.
+        if unsafe { libc::getsid(self.pid) } == self.pid {
+            let mut pty = self.take_pty();
+            pty.kill_and_close();
+            // Hand the single wait responsibility to the caller below.
+            pty.cleanup_abandoned = true;
+        } else {
+            self.master.take();
+        }
+        spawn::terminate_unstarted_child(self.pid, error)
+    }
+
+    pub fn finish(mut self) -> Pty {
+        self.take_pty()
+    }
+
+    fn take_pty(&mut self) -> Pty {
+        Pty {
+            master: self.master.take(),
+            pid: self.pid,
+            exit: None,
+            group_gone: false,
+            root_group: Group::default(),
+            reap_limit: None,
+            descendants: None,
+            cleanup_abandoned: false,
+            notices: 0,
+            reported: 0,
+            #[cfg(test)]
+            failed_scans: 0,
+        }
+    }
+}
+
+impl Drop for PendingPty {
+    fn drop(&mut self) {
+        // A server dropped before serving still owns pending children.
+        if self.master.is_some()
+            && let SpawnError::PendingReap { pid, .. } =
+                self.stop_pending(io::ErrorKind::Interrupted.into())
+        {
+            reap_after_service(pid);
+        }
+    }
+}
+
 impl Pty {
     pub fn spawn(
         command: SpawnCommand,
         size: Size,
         vars: &[(OsString, OsString)],
     ) -> Result<Self, SpawnError> {
+        let mut pending = Self::begin_spawn(command, size, vars)?;
+        if let Err(error) = spawn::wait_for_exec(&mut pending.pipe, pending.deadline) {
+            return Err(pending.abort(error));
+        }
+        Ok(pending.finish())
+    }
+
+    pub(crate) fn begin_spawn(
+        command: SpawnCommand,
+        size: Size,
+        vars: &[(OsString, OsString)],
+    ) -> Result<PendingPty, SpawnError> {
         let invalid = || SpawnError::Invalid;
         let env: Vec<_> = vars
             .iter()
@@ -193,21 +287,13 @@ impl Pty {
             (path, OwnedFd::from_raw_fd(seed))
         };
         apply_size(master.as_raw_fd(), size)?;
-        let pid = spawn_child(path, &command, &env)?;
-        drop(seed);
-        Ok(Self {
+        let (pid, pipe) = spawn::start_child(path, &command, &env)?;
+        Ok(PendingPty {
             master: Some(master),
+            _seed: seed,
             pid,
-            exit: None,
-            group_gone: false,
-            root_group: Group::default(),
-            reap_limit: None,
-            descendants: None,
-            cleanup_abandoned: false,
-            notices: 0,
-            reported: 0,
-            #[cfg(test)]
-            failed_scans: 0,
+            pipe,
+            deadline: Instant::now() + spawn::EXEC_TIMEOUT,
         })
     }
 

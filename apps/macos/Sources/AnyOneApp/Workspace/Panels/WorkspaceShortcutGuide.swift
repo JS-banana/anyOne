@@ -55,22 +55,29 @@ struct WorkspaceShortcutGuide: View {
       if !inSettings {
         HStack(spacing: 9) {
           Image(systemName: "keyboard")
-            .font(.system(size: 16, weight: .medium))
-            .foregroundStyle(Theme.link.color)
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(DesignTokens.Text.accent.color)
           Text("键盘快捷键")
-            .font(.system(size: 15, weight: .semibold))
+            .font(.system(size: 14.5, weight: .semibold))
+            .foregroundStyle(DesignTokens.Text.primary.color)
             .accessibilityAddTraits(.isHeader)
           Spacer()
           keycap(Shortcut.guide.keyLabel)
         }
-        Divider()
+        Rectangle()
+          .fill(DesignTokens.Stroke.subtle.color)
+          .frame(height: 0.5)
+          .accessibilityHidden(true)
       }
       HStack(alignment: .top, spacing: 21) {
         VStack(alignment: .leading, spacing: 18) {
           section("会话", sessionRows)
           section("切换", switchRows)
         }
-        Divider()
+        Rectangle()
+          .fill(DesignTokens.Stroke.subtle.color)
+          .frame(width: 0.5)
+          .accessibilityHidden(true)
         VStack(alignment: .leading, spacing: 18) {
           section(
             "项目与窗口",
@@ -87,18 +94,21 @@ struct WorkspaceShortcutGuide: View {
     .padding(.horizontal, 20)
     .padding(.vertical, 18)
     .frame(width: 498)
-    .background { if !inSettings { WorkspaceBackdrop(area: .welcome) } }
+    .background { if !inSettings { DesignTokens.Surface.elevated.color } }
   }
 
   private func section(_ name: String, _ rows: [Entry]) -> some View {
     VStack(alignment: .leading, spacing: 7) {
       Text(name)
         .font(.system(size: 11, weight: .semibold))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(DesignTokens.Text.secondary.color)
         .accessibilityAddTraits(.isHeader)
       ForEach(rows) { item in
         HStack(spacing: 8) {
-          Text(item.title).font(.system(size: 12)).lineLimit(1)
+          Text(item.title)
+            .font(.system(size: 12))
+            .foregroundStyle(DesignTokens.Text.primary.color)
+            .lineLimit(1)
           Spacer(minLength: 4)
           keycap(item.keys)
         }
@@ -110,14 +120,15 @@ struct WorkspaceShortcutGuide: View {
   }
 
   private func keycap(_ keys: String) -> some View {
-    let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+    let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.chip, style: .continuous)
     return Text(verbatim: keys)
       .font(.system(size: 11, weight: .medium, design: .rounded))
-      .tracking(1)
+      .tracking(0.8)
+      .foregroundStyle(DesignTokens.Text.primary.color)
       .padding(.horizontal, 6)
       .frame(minWidth: 35, minHeight: 20)
-      .background(.primary.opacity(0.06), in: shape)
-      .overlay(shape.strokeBorder(.primary.opacity(0.11)))
+      .background(DesignTokens.Surface.field.color, in: shape)
+      .overlay(shape.strokeBorder(DesignTokens.Stroke.hairline.color, lineWidth: 0.5))
       .fixedSize()
   }
 }
@@ -125,18 +136,27 @@ struct WorkspaceShortcutGuide: View {
 @MainActor
 final class WorkspaceShortcutPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   private let popover = NSPopover()
+  private var lastEdge: NSRectEdge = .maxY
   var onDismiss: () -> Void = {}
 
   func show(from anchor: NSView, edge: NSRectEdge) {
+    lastEdge = edge
     let host = NSHostingController(rootView: WorkspaceShortcutGuide())
     popover.contentViewController = host
     popover.behavior = .transient
-    popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    popover.animates = false
     popover.delegate = self
     popover.contentSize = host.view.fittingSize
     popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: edge)
   }
 
   func close() { popover.close() }
+
+  func popoverDidShow(_ notification: Notification) {
+    if let view = popover.contentViewController?.view {
+      MotionTokens.animatePopoverEntry(view, edge: lastEdge)
+    }
+  }
+
   func popoverDidClose(_ notification: Notification) { onDismiss() }
 }

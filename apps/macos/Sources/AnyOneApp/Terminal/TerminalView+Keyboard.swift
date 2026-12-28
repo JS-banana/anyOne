@@ -101,7 +101,7 @@ extension TerminalView {
       reportTerminalFocus()
     } else {
       releaseTerminalFocus(reportBlur: true)
-      pressedKeys.removeAll(keepingCapacity: true)
+      clearPressedKeys()
       discardComposition()
     }
     wake()
@@ -111,8 +111,20 @@ extension TerminalView {
     handleKeyDown(event) { interpretKeyEvents([$0]) }
   }
 
+  func clearPressedKeys() {
+    heldKeys.removeAll(keepingCapacity: true)
+    pressedKeys.removeAll(keepingCapacity: true)
+  }
+
   func handleKeyDown(_ event: NSEvent, interpret: (NSEvent) -> Void) {
     guard acceptsWrites, !event.modifierFlags.contains(.command) else { return }
+    // The IME can consume a press without producing an encoded key. Its
+    // physical repeats still belong to the same input binding.
+    if event.isARepeat {
+      guard heldKeys.contains(event.keyCode) else { return }
+    } else {
+      heldKeys.insert(event.keyCode)
+    }
     let hasPreedit = hasMarkedText()
     noteInteraction(
       submitted: !hasPreedit && (event.keyCode == 36 || event.keyCode == 76)
@@ -143,7 +155,7 @@ extension TerminalView {
   private func forwardKeyDown(
     _ event: NSEvent, insertedText: String? = nil, mapsToAlt: Bool
   ) {
-    // A repeat after focus/composition changes can be the first event we see.
+    // A repeat after composition can be the first key sent to the PTY.
     let repeated = event.isARepeat && pressedKeys[event.keyCode] != nil
     let action = repeated ? UInt32(ANYONE_KEY_REPEAT) : UInt32(ANYONE_KEY_PRESS)
     let key = TerminalKey(event, action: action, insertedText: insertedText, optionAsAlt: mapsToAlt)
@@ -154,6 +166,7 @@ extension TerminalView {
   override func keyUp(with event: NSEvent) { releaseKey(with: event) }
 
   private func releaseKey(with event: NSEvent) {
+    heldKeys.remove(event.keyCode)
     guard let key = pressedKeys.removeValue(forKey: event.keyCode) else { return }
     // The encoder sees the current Kitty event-reporting flag on the IO thread.
     sendInput(.key(key.released(with: event)))

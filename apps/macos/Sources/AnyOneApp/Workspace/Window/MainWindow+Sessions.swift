@@ -2,13 +2,42 @@ import AppKit
 import CAnyoneCore
 
 extension MainWindow {
+  static func storeRebuiltAlert(instance: WorkspaceInstance) -> NSAlert {
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = instance.title("工作区数据库已重建")
+    alert.informativeText = """
+      原数据库损坏，已在数据目录保留以 anyone.db.corrupt. 开头的备份。
+
+      仍在运行的终端会尝试接回。原预设和历史记录可能不完整，重新启动时需要选择预设。
+      """
+    alert.addButton(withTitle: "知道了")
+    return alert
+  }
+
   @objc func closeSelectedSession(_ sender: Any?) {
     if let selection { closeSession(selection) }
   }
 
   @objc func recoverSelectedSession(_ sender: Any?) {
-    if let selection, selectedSession?.lifecycle == AnyoneDormant.rawValue {
-      selectSession(selection, confirmRecovery: selectedSession?.recoveryConfirmation == true)
+    if let session = selectedSession, session.lifecycle == AnyoneDormant.rawValue {
+      let banner = WorkspacePresentation.banner(for: session, failure: focusFailure)
+      switch banner?.recovery {
+      case .choosePreset:
+        showProfiles(for: session.projectID, cwd: session.cwd)
+      case .inspect:
+        showRecoveryOptions(
+          banner?.text ?? "无法核实原对话。", project: session.projectID, cwd: session.cwd
+        ) { [weak self] in
+          guard let self, selectedSession?.id == session.id,
+            selectedSession?.lifecycle == AnyoneDormant.rawValue
+          else { return }
+          selectSession(session.id)
+        }
+      case .resume, .retry, .confirm:
+        selectSession(session.id, from: banner?.recovery == .confirm ? .confirmedRecovery : .direct)
+      case nil: return
+      }
     }
   }
 
@@ -37,9 +66,10 @@ extension MainWindow {
         close()
       }
     case .confirm(let running):
+      advanceSelectionRevision()
       let alert = Self.closeAlert(
         for: session, instance: window.instance, running: running, context: closeContext(for: id))
-      alert.beginSheetModal(for: window) { [weak self] response in
+      alert.beginCancelFirstSheet(for: window) { [weak self] response in
         guard response == .alertSecondButtonReturn else { return }
         if let run = session.finishedRun,
           self?.snapshotValue?.sessions.first(where: { $0.id == id })?.finishedRun != run
@@ -61,8 +91,21 @@ extension MainWindow {
     case .archive: closeSession(run.id)
     case .resume:
       guard end.canResume else { return }
+      if end.recovery == .choosePreset {
+        showProfiles(for: session.projectID, cwd: session.cwd)
+        return
+      }
+      if case .unavailable(let reason) = end.recovery {
+        showRecoveryOptions(reason, project: session.projectID, cwd: session.cwd) { [weak self] in
+          guard let self, self.selectedSession?.finishedRun == run else { return }
+          self.endReview = nil
+          self.updateSessionBanner()
+        }
+        return
+      }
       pendingContinuations.insert(run)
       let revision = advanceSelectionRevision()
+      // The core rechecks the transcript after reserving the retained screen.
       workspace.submit(.finishExited([run], reopen: true)) { [weak self] result in
         guard let self else { return }
         self.pendingContinuations.remove(run)
@@ -71,9 +114,45 @@ extension MainWindow {
         case .success(.session(let id)) where id == run.id:
           self.revealProject(session.projectID)
           self.selectSession(id)
+        case .failure(let error)
+        where error.status == AnyoneLaunchError.rawValue
+          || error.status == AnyoneRecoveryCwdUnavailable.rawValue:
+          if self.selectedSession?.finishedRun == run {
+            self.endReview = nil
+            self.updateSessionBanner()
+          }
         case .failure(let error):
           self.showCommandError("无法继续对话", Self.finishedError(error))
         default: break
+        }
+      }
+    }
+  }
+
+  func showRecoveryOptions(
+    _ reason: String, project: Int64, cwd: String, retry: @escaping @MainActor () -> Void
+  ) {
+    guard canOpenDirectoryPanel else { return }
+    let revision = selectionRevision
+    let history = snapshotValue?.historyRevision
+    let alert = NSAlert()
+    alert.messageText = window.instance.title("暂时无法继续原对话")
+    alert.informativeText = "\(reason)\n\n\(WorkspaceDirectory.display(cwd))\n原记录会保留。另开会话需要重新选择预设。"
+    alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+    alert.addButton(withTitle: "重新检查")
+    alert.addButton(withTitle: "另开会话…")
+    alert.beginCancelFirstSheet(for: window) { [weak self] response in
+      // AppKit still reports the outgoing sheet as attached in this callback.
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.window.isVisible, self.canOpenDirectoryPanel,
+          self.selectionRevision == revision
+        else { return }
+        if response == .alertSecondButtonReturn {
+          retry()
+        } else if response == .alertThirdButtonReturn
+          && self.snapshotValue?.historyRevision == history
+        {
+          self.showProfiles(for: project, cwd: cwd)
         }
       }
     }
@@ -83,7 +162,7 @@ extension MainWindow {
     let runs = group.finishedRuns
     guard !runs.isEmpty, workspace != nil, window.attachedSheet == nil else { return }
     let alert = Self.archiveAlert(group.name, count: runs.count, instance: window.instance)
-    alert.beginSheetModal(for: window) { [weak self] response in
+    alert.beginCancelFirstSheet(for: window) { [weak self] response in
       if response == .alertSecondButtonReturn { self?.archive(runs) }
     }
   }
@@ -152,7 +231,7 @@ extension MainWindow {
     alert.accessoryView = name
     alert.window.initialFirstResponder = name
     alert.addButton(withTitle: "保存")
-    alert.addButton(withTitle: "取消")
+    alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
     alert.beginSheetModal(for: window) { [weak self] response in
       guard response == .alertFirstButtonReturn else { return }
       workspace.submit(.renameSession(id, name.stringValue)) { [weak self] result in

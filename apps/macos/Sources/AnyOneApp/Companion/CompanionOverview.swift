@@ -27,52 +27,68 @@ struct CompanionOverviewView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 13) {
       HStack {
-        Text("此刻").font(.system(size: 16, weight: .semibold)).accessibilityAddTraits(.isHeader)
+        Text("此刻")
+          .font(.system(size: 15.5, weight: .semibold))
+          .foregroundStyle(DesignTokens.Text.primary.color)
+          .accessibilityAddTraits(.isHeader)
         Spacer()
         if content.activity.selected != nil {
           Button {
             open(.locate)
           } label: {
             Label("定位当前会话", systemImage: "scope")
-              .font(.system(size: 12))
-              .foregroundStyle(Theme.link.color)
-              .padding(.horizontal, 5).frame(height: 24)
+              .font(.system(size: 12, weight: .medium))
+              .foregroundStyle(DesignTokens.Text.accent.color)
+              .padding(.horizontal, 6).frame(height: 24)
+              .contentShape(Rectangle())
           }
-          .buttonStyle(SidebarRowStyle(radius: 6))
+          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
           .help("指向光标行或当前会话")
         }
       }
       HStack(spacing: 8) {
-        count("待处理", content.activity.waiting.count, Theme.amber.color, .waiting)
-        count("运行中", content.activity.working.count, Theme.highlight.color, .running)
-        count("今日完成", Int(content.today), Theme.success.color, nil)
+        count("待处理", content.activity.waiting.count, DesignTokens.Semantic.waiting.color, .waiting)
+        count("运行中", content.activity.working.count, DesignTokens.Semantic.running.color, .running)
+        count("今日完成", Int(content.today), DesignTokens.Semantic.success.color, nil)
       }
       if let yesterday = content.yesterday {
         Text("昨日完成 \(yesterday) 轮")
-          .font(.system(size: 12)).foregroundStyle(.secondary)
+          .font(.system(size: 11.5))
+          .foregroundStyle(DesignTokens.Text.secondary.color)
       }
-      Divider()
+      Rectangle()
+        .fill(DesignTokens.Stroke.subtle.color)
+        .frame(height: 0.5)
+        .accessibilityHidden(true)
       Button {
         open(.quotas)
       } label: {
         VStack(alignment: .leading, spacing: 9) {
           HStack {
-            Text("订阅额度").fontWeight(.semibold)
+            Text("订阅额度")
+              .fontWeight(.semibold)
+              .foregroundStyle(DesignTokens.Text.primary.color)
             Spacer()
             if let limit = content.pools.first?.limits.first {
-              Text(limit.display.value.rawValue).foregroundStyle(.secondary)
+              Text(limit.display.value.rawValue)
+                .foregroundStyle(DesignTokens.Text.tertiary.color)
             }
-            Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(.secondary)
+            Image(systemName: "chevron.right")
+              .font(.system(size: 10.5, weight: .semibold))
+              .foregroundStyle(DesignTokens.Text.tertiary.color)
           }
           if content.pools.isEmpty {
-            Text("暂无额度数据").foregroundStyle(.secondary)
+            Text("暂无额度数据").foregroundStyle(DesignTokens.Text.secondary.color)
           }
           ForEach(content.pools) { pool in
             if let limit = pool.limits.first {
               HStack(spacing: 8) {
                 AgentIcon(agent: pool.agent, size: 15).accessibilityHidden(true)
                 Text(AgentAppearance.name(pool.agent))
-                if pool.partner { Text("第三方").foregroundStyle(.secondary) }
+                  .foregroundStyle(DesignTokens.Text.primary.color)
+                if pool.partner {
+                  Text("第三方").foregroundStyle(DesignTokens.Text.secondary.color)
+                }
                 Spacer()
                 QuotaReading(limit: limit, style: limit.display.style)
               }
@@ -81,36 +97,46 @@ struct CompanionOverviewView: View {
             }
           }
         }
-        .padding(6)
+        .padding(7)
         .contentShape(Rectangle())
       }
-      .buttonStyle(SidebarRowStyle(radius: 8))
+      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row))
       .help("查看全部额度与重置时间")
     }
     .font(.system(size: 12).monospacedDigit())
     .padding(16)
     .frame(width: 306)
-    .background(Theme.surface.color)
+    .background(DesignTokens.Surface.elevated.color)
   }
 
   @ViewBuilder private func count(_ title: String, _ number: Int, _ tint: Color, _ action: Action?)
     -> some View
   {
+    let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.strip, style: .continuous)
     let value = VStack(alignment: .leading, spacing: 5) {
       HStack(spacing: 4) {
         Text(title)
+          .font(.system(size: 11.5, weight: .medium))
         if action != nil && number > 0 {
-          Image(systemName: "chevron.right").font(.system(size: 11))
+          Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
         }
-      }.foregroundStyle(.secondary)
+      }
+      .foregroundStyle(DesignTokens.Text.secondary.color)
       Text(String(number))
-        .font(.system(size: 22, weight: .semibold).monospacedDigit())
-        .foregroundStyle(number == 0 ? Theme.muted.color : tint)
+        .font(.system(size: 20, weight: .semibold).monospacedDigit())
+        .foregroundStyle(number == 0 ? DesignTokens.Text.tertiary.color : tint)
         .lineLimit(1).minimumScaleFactor(0.6)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .padding(.vertical, 10).padding(.horizontal, 9)
-    .background(tint.opacity(0.085), in: RoundedRectangle(cornerRadius: 9))
+    .background(
+      number == 0 ? DesignTokens.Fill.chip.color : tint.opacity(0.09),
+      in: shape
+    )
+    .overlay(
+      shape.strokeBorder(
+        number == 0 ? DesignTokens.Stroke.hairline.color : tint.opacity(0.22), lineWidth: 0.5)
+    )
     .contentShape(Rectangle())
     .accessibilityElement(children: .ignore)
     .accessibilityLabel("\(title) \(number)" + (action == nil ? " 轮" : " 个会话"))
@@ -120,7 +146,7 @@ struct CompanionOverviewView: View {
       } label: {
         value
       }
-      .buttonStyle(SidebarRowStyle(radius: 9))
+      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.strip))
       .help("前往下一个\(title)的会话")
     } else {
       value.accessibilityAddTraits(.isStaticText)
@@ -158,5 +184,8 @@ final class CompanionPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   }
 
   func close() { popover.close() }
+  func popoverDidShow(_ notification: Notification) {
+    MotionTokens.animatePopoverEntry(hosting, edge: .maxX)
+  }
   func popoverDidClose(_ notification: Notification) { onDismiss() }
 }

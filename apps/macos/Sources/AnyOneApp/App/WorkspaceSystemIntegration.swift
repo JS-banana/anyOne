@@ -2,46 +2,36 @@ import Foundation
 import IOKit.pwr_mgt
 import UserNotifications
 
-struct WorkspaceNotificationTarget: Equatable, Sendable {
-  let session: UUID
-  let subcall: UInt64?
-  let isSubcall: Bool
-
-  init(session: UUID, subcall: UInt64?) {
-    self.session = session
-    self.subcall = subcall
-    isSubcall = subcall != nil
-  }
-
-  // Subcall numbers start over on launch. A stale notification can still
-  // reveal its parent, but it must not open a different invocation.
+extension WorkspaceNotificationTarget {
   init?(userInfo: [AnyHashable: Any], launch: UUID) {
-    guard let text = userInfo["session"] as? String, let id = UUID(uuidString: text) else {
-      return nil
-    }
-    session = id
-    isSubcall = userInfo["subcall"] != nil
-    if userInfo["launch"] as? String == launch.uuidString,
-      let value = userInfo["subcall"] as? String, let number = UInt64(value), number > 0
-    {
-      subcall = number
-    } else {
-      subcall = nil
-    }
+    guard let info = userInfo as? [String: String],
+      let text = info["session"], let session = UUID(uuidString: text),
+      let run = info["runUS"], let runUS = Int64(run), runUS > 0
+    else { return nil }
+    let subcall = info["subcall"].flatMap { UInt64($0) }
+    self.init(session: session, runUS: runUS, subcall: subcall)
+    // Only accept an exact payload we could have sent. In particular, a broken
+    // or previous-launch subcall must never fall back to a session visit.
+    guard subcall != 0, info == self.userInfo(launch: launch) else { return nil }
   }
 
   func userInfo(launch: UUID) -> [String: String] {
-    var result = ["session": session.uuidString]
+    var result = ["session": session.uuidString, "runUS": String(runUS)]
     if let subcall {
       result["subcall"] = String(subcall)
       result["launch"] = launch.uuidString
     }
     return result
   }
+}
 
-  func call(in snapshot: WorkspaceSnapshot) -> WorkspaceSnapshot.Subcall? {
-    guard let subcall else { return nil }
-    return snapshot.subcallsBySession[session]?.first { $0.id == subcall && $0.session == session }
+extension WorkspaceNotification {
+  func content(launch: UUID) -> UNMutableNotificationContent {
+    let content = UNMutableNotificationContent()
+    content.title = title
+    content.body = body
+    content.userInfo = target.userInfo(launch: launch)
+    return content
   }
 }
 
@@ -76,14 +66,8 @@ final class WorkspaceNotifications: NSObject, UNUserNotificationCenterDelegate {
     guard let authorization else { return }
     Task { [center, launch] in
       guard await authorization.value else { return }
-      let content = UNMutableNotificationContent()
-      content.title = notification.title
-      content.body = notification.body
-      content.userInfo = WorkspaceNotificationTarget(
-        session: notification.session, subcall: notification.subcall
-      ).userInfo(launch: launch)
       let request = UNNotificationRequest(
-        identifier: UUID().uuidString, content: content, trigger: nil)
+        identifier: UUID().uuidString, content: notification.content(launch: launch), trigger: nil)
       try? await center.add(request)
     }
   }

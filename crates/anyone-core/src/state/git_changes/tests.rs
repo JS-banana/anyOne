@@ -80,6 +80,40 @@ fn only_live_running_boundaries_request_summary_work() {
 }
 
 #[test]
+fn changing_checkouts_retires_both_queues_without_resetting_the_cooldown() {
+    let mut jobs = Changes::default();
+    let now = Instant::now();
+    assert!(jobs.select(5, "/repo").is_empty());
+    jobs.request(5, Some(101), now);
+    assert_eq!(jobs.begin(now, false), Some(5));
+    jobs.request(5, Some(102), now);
+    assert_eq!(jobs.select(5, "/topic/src"), [102, 101]);
+    assert!(matches!(jobs.snapshot(5), ProjectGitSnapshot::Unknown));
+    jobs.request(5, Some(103), now);
+    assert_eq!(jobs.select(5, "/repo"), [103]);
+    jobs.request(5, Some(104), now);
+    assert_eq!(jobs.finish(5, Ok(None)), (false, vec![]));
+    assert!(matches!(jobs.snapshot(5), ProjectGitSnapshot::Unknown));
+    assert_eq!(jobs.begin(now, false), None);
+    assert_eq!(jobs.begin(now + COOLDOWN, false), Some(5));
+    assert_eq!(jobs.finish(5, Ok(None)), (true, vec![104]));
+}
+
+#[test]
+fn explicit_lists_and_the_visible_checkout_run_before_background_work() {
+    let mut jobs = Changes::default();
+    let now = Instant::now();
+    jobs.select(3, "/other");
+    jobs.request(1, None, now);
+    jobs.request(2, Some(42), now);
+    jobs.request(3, None, now);
+    assert_eq!(jobs.begin(now, false), Some(2));
+    assert_eq!(jobs.begin(now, false), Some(3));
+    assert_eq!(jobs.begin(now, false), None);
+    assert_eq!(jobs.deadline(false), None);
+}
+
+#[test]
 fn removed_worker_cannot_publish_to_reused_project_id() {
     let now = Instant::now();
     let mut jobs = Changes::default();

@@ -8,16 +8,16 @@
 
 ## Highlights
 
-- **Native terminal.** Agents run in their own interface inside a Metal terminal. No WebView, no replacement chat UI.
-- **No config changes.** Never writes to `~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`, or your repositories. Launch presets live inside anyOne.
-- **Hosts, doesn't orchestrate.** Session status comes from terminal protocols, process events, and read-only transcripts. anyOne doesn't read the screen or answer approval prompts for you.
-- **Sessions survive quitting.** A background daemon keeps sessions running; reopen the app to reconnect.
+- **Native terminal.** Press ⌘T for a login shell in your project or ⇧⌘N to choose an agent, model, and reasoning level. Agents run their own interface in a Metal terminal.
+- **Launch presets.** anyOne stores presets locally and leaves your CLI settings and project files alone.
+- **Session status.** anyOne uses terminal protocols, process events, and read-only transcripts without reading your screen. You handle approval prompts in the CLI.
+- **Quitting and closing.** Quit with ⌘Q and the daemon keeps sessions running. Reopen the app to reconnect. To end a session, press ⌘W and confirm. Use ⌘Y to see history. Reopening an ended shell starts a new process in its original directory.
 
 ## Install
 
 Requires an Apple Silicon Mac with macOS 14 or later. Download the DMG from [Releases](https://github.com/JS-banana/anyOne/releases/latest) and drag anyOne into Applications. Builds aren't notarized by Apple; if macOS blocks the first launch, see [Apple's guide](https://support.apple.com/en-us/102445). Checksums and updates: [Install & Release](docs/releasing.md) (in Chinese).
 
-> The built-in agy preset includes `--dangerously-skip-permissions`. To keep permission prompts, remove it in **Settings → Launch Presets** first.
+> Fresh installs from this source keep agy's permission prompts. Upgrades preserve existing presets. If you used an earlier version, check agy in **Settings → Launch Presets (设置 → 启动预设)** and remove `--dangerously-skip-permissions` to keep prompts enabled.
 
 To build from source, see [Contributing](CONTRIBUTING.md) (in Chinese).
 

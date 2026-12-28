@@ -15,6 +15,17 @@ pub(super) struct VendorLookup {
     due: BTreeSet<Instant>,
 }
 
+fn claimed(peers: &[store::VendorPeer], binding: &VendorSession) -> bool {
+    peers.iter().any(|peer| {
+        peer.vendor_id.as_deref() == Some(binding.id.as_str())
+            || peer
+                .path
+                .as_deref()
+                .zip(binding.transcript_path.as_deref())
+                .is_some_and(|(path, candidate)| Path::new(path) == candidate)
+    })
+}
+
 impl Session {
     pub(super) fn display_title(&self) -> Option<&str> {
         self.row.title.as_deref().or_else(|| {
@@ -142,6 +153,11 @@ impl State {
             Some(AgentKind::Claude | AgentKind::Pi)
         );
         let found = if exiting {
+            // An unrelated CLI or shell command can leave the only new
+            // rollout in this directory. Exit alone cannot prove ownership.
+            if row.agent_kind == "codex" {
+                return Ok(());
+            }
             let Some(since) = row.dispatched_at else {
                 return Ok(());
             };
@@ -159,14 +175,7 @@ impl State {
                     return Ok(());
                 }
                 agents::scan_vendor_in_directory(row, directory, |binding| {
-                    !peers.iter().any(|peer| {
-                        peer.vendor_id.as_deref() == Some(binding.id.as_str())
-                            || peer
-                                .path
-                                .as_deref()
-                                .zip(binding.transcript_path.as_deref())
-                                .is_some_and(|(path, candidate)| Path::new(path) == candidate)
-                    })
+                    !claimed(&peers, binding)
                 })
             }
         } else if known_id {
@@ -183,6 +192,11 @@ impl State {
             None
         };
         if let Some(found) = found {
+            if row.agent_kind == "codex"
+                && claimed(&self.store.vendor_peers(&row.id, &row.agent_kind)?, &found)
+            {
+                return Ok(());
+            }
             self.bind_vendor(index, found)?;
         }
         Ok(())

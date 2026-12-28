@@ -6,34 +6,29 @@ struct WorkspaceBackdrop: View {
   enum Area { case sidebar, toolbar, welcome }
   let area: Area
   var highContrast = false
+  @Environment(\.colorScheme) private var colorScheme
   @Environment(\.colorSchemeContrast) private var contrast
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
   var body: some View {
+    let flat = highContrast || Theme.contrast(contrast) == .increased || reduceTransparency
     ZStack {
-      if highContrast || Theme.contrast(contrast) == .increased || reduceTransparency {
-        (area == .sidebar ? Theme.flatSidebar : Theme.flatContent).color
-      } else {
-        switch area {
-        case .toolbar:
-          LinearGradient(
-            colors: Theme.toolbar,
-            startPoint: .leading, endPoint: .trailing)
-        case .sidebar:
-          LinearGradient(
-            colors: Theme.sidebar,
-            startPoint: .top, endPoint: .bottom)
+      switch area {
+      case .toolbar:
+        DesignTokens.Surface.chrome.color
+      case .sidebar:
+        DesignTokens.Surface.chrome.color
+        if !flat && colorScheme == .dark {
           RadialGradient(
-            colors: [Theme.sidebarGlow.color.opacity(0.085), .clear],
-            center: .topLeading, startRadius: 0, endRadius: 320)
-        case .welcome:
-          Theme.welcome.color
+            colors: [DesignTokens.Semantic.accent.color.opacity(0.055), .clear],
+            center: UnitPoint(x: 0.5, y: 0.0), startRadius: 0, endRadius: 128)
+        }
+      case .welcome:
+        DesignTokens.Surface.canvas.color
+        if !flat && colorScheme == .dark {
           RadialGradient(
-            colors: [Theme.welcomeGlow.color.opacity(0.14), .clear],
-            center: UnitPoint(x: 0.45, y: 0.12), startRadius: 0, endRadius: 430)
-          RadialGradient(
-            colors: [Theme.cornerGlow.color.opacity(0.07), .clear],
-            center: .bottomTrailing, startRadius: 0, endRadius: 410)
+            colors: [DesignTokens.Semantic.accent.color.opacity(0.035), .clear],
+            center: UnitPoint(x: 0.5, y: 0.12), startRadius: 0, endRadius: 360)
         }
       }
     }

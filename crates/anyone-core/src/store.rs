@@ -139,6 +139,18 @@ pub struct LaunchOptions {
     pub option_as_alt: String,
 }
 
+impl LaunchOptions {
+    pub(crate) fn unverified() -> Self {
+        Self {
+            model: None,
+            effort: None,
+            extra_args_json: "[]".into(),
+            extra_env_json: "{}".into(),
+            option_as_alt: "true".into(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ProfileFields {
     pub agent_kind: String,
@@ -161,6 +173,7 @@ pub struct Session {
     pub cwd: String,
     pub agent_kind: String,
     pub profile_id: Option<i64>,
+    pub(crate) adopted: bool,
     pub launch: LaunchOptions,
     pub vendor_session_id: Option<String>,
     pub transcript_path: Option<String>,
@@ -345,7 +358,15 @@ impl Store {
     }
 
     pub fn delete_project(&mut self, id: i64) -> Result<(), Error> {
-        self.change("DELETE FROM projects WHERE id = ?1", [id])
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM meta WHERE key IN
+             (SELECT 'adopted.' || id FROM sessions WHERE project_id = ?1)",
+            [id],
+        )?;
+        require_record(tx.execute("DELETE FROM projects WHERE id = ?1", [id])?)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn insert_profile(&mut self, profile: &ProfileFields) -> Result<i64, Error> {
@@ -441,6 +462,10 @@ impl Store {
         fingerprint: Option<(u32, i64)>,
     ) -> Result<Session, Error> {
         let (pid, started_at) = fingerprint.unzip();
+        // A deleted profile also leaves a NULL profile_id. Only an observed
+        // live process inserted without a launch snapshot needs reselection.
+        let adopted =
+            fingerprint.is_some() && matches!(session.launch, SessionLaunch::WithoutProfile { .. });
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -489,6 +514,12 @@ impl Store {
                 started_at
             ],
         )?;
+        if adopted {
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES('adopted.' || ?1, '1')",
+                [session.id],
+            )?;
+        }
         tx.commit()?;
         Ok(Session {
             id: session.id.into(),
@@ -496,6 +527,7 @@ impl Store {
             cwd: session.cwd.into(),
             agent_kind: agent_kind.into(),
             profile_id,
+            adopted,
             launch: launch.clone(),
             vendor_session_id: None,
             transcript_path: None,
@@ -822,6 +854,14 @@ impl Store {
         Ok(sessions)
     }
 
+    pub(crate) fn archived_session(&self, id: &str) -> Result<Session, Error> {
+        Ok(self.conn.query_row(
+            &format!("{SELECT_SESSION} WHERE id = ?1 AND archived_at IS NOT NULL"),
+            [id],
+            read_session,
+        )?)
+    }
+
     pub(crate) fn latest_archived(
         &self,
         project: Option<i64>,
@@ -915,7 +955,8 @@ const SELECT_SESSION: &str = "SELECT id, project_id, cwd, agent_kind, profile_id
     created_at, last_active_at, archived_at, last_error, spawn_uncertain, reset_vendor_on_spawn,
     seen_program_status, dispatched_at, vendor_data_dir, observed_model, context_tokens,
     retired_input, retired_cache_read, retired_cache_write, retired_output, retired_reasoning,
-    cost_usd, observed_effort, tap_observed_at, observed_model_at_ms, tap_model, tap_model_at_ms FROM sessions";
+    cost_usd, observed_effort, tap_observed_at, observed_model_at_ms, tap_model, tap_model_at_ms,
+    EXISTS(SELECT 1 FROM meta WHERE key = 'adopted.' || sessions.id) AS adopted FROM sessions";
 
 fn read_project(row: &Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
@@ -974,13 +1015,18 @@ fn history_matches(row: &Row<'_>, filter: &str) -> rusqlite::Result<bool> {
 }
 
 fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
+    let adopted = row.get::<_, bool>(43)?;
     Ok(Session {
         id: row.get(0)?,
         project_id: row.get(1)?,
         cwd: row.get(2)?,
         agent_kind: row.get(3)?,
-        profile_id: row.get(4)?,
-        launch: read_launch(row, 5)?,
+        profile_id: if adopted { None } else { row.get(4)? },
+        launch: if adopted {
+            LaunchOptions::unverified()
+        } else {
+            read_launch(row, 5)?
+        },
         vendor_session_id: row.get(10)?,
         transcript_path: row.get(11)?,
         title: row.get(12)?,
@@ -1015,6 +1061,7 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         observed_model_at_ms: row.get(40)?,
         tap_model: row.get(41)?,
         tap_model_at_ms: row.get(42)?,
+        adopted,
     })
 }
 
@@ -1100,25 +1147,38 @@ fn open_database(home: &Path, uid: u32) -> Result<Connection, Error> {
     {
         return Err(Error::ForeignKeyViolation);
     }
-    seed_defaults(&mut conn)?;
+    initialize_workspace(&mut conn)?;
     conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok(conn)
 }
 
-fn seed_defaults(conn: &mut Connection) -> Result<(), Error> {
+fn initialize_workspace(conn: &mut Connection) -> Result<(), Error> {
     let tx = conn.transaction()?;
-    let seeded: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'defaults_seeded')",
+    let (seeded, checked): (bool, bool) = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'defaults_seeded'),
+                EXISTS (SELECT 1 FROM meta WHERE key = 'adoption_checked')",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    if !checked {
+        // Old adoption copied the current default without a dispatch. A
+        // normal history reopen may also clear dispatched_at, but it retains
+        // an exit status instead of a live process fingerprint.
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO meta(key, value)
+             SELECT 'adopted.' || id, '1' FROM sessions
+             WHERE dispatched_at IS NULL AND pid > 1 AND pid_started_at IS NOT NULL
+               AND last_exit_code IS NULL AND last_exit_signal IS NULL;
+             INSERT INTO meta(key, value) VALUES('adoption_checked', '1');",
+        )?;
+    }
     if !seeded {
         tx.execute_batch(
             "INSERT INTO launch_profiles (agent_kind, name, model, effort, extra_args_json,
                 is_default, sort_order) VALUES
                 ('claude', 'claude', NULL, NULL, '[]', 1, 0),
                 ('codex', 'codex', 'gpt-6.2-sol', 'high', '[\"--no-daemon\"]', 1, 1),
-                ('agy', 'agy', 'gemini-4-neon-high', NULL, '[\"--dangerously-skip-permissions\"]', 1, 2),
+                ('agy', 'agy', 'gemini-4-neon-high', NULL, '[]', 1, 2),
                 ('pi', 'pi', 'openai-codex/gpt-6.2-sol', 'high', '[]', 1, 3),
                 ('shell', '终端', NULL, NULL, '[]', 1, 4);
              INSERT INTO meta (key, value) VALUES ('defaults_seeded', '1');",

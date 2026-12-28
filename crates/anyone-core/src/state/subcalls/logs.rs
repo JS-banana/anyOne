@@ -134,7 +134,7 @@ impl WarningLog {
         source: Option<LogSource<'_>>,
         budget: usize,
         ended: bool,
-    ) -> (usize, Option<String>) {
+    ) -> (usize, Option<(&'static str, String)>) {
         let mut used = 0;
         if let Some((mut file, stamp)) =
             source.and_then(|source| open_regular(source).ok().flatten())
@@ -188,20 +188,20 @@ impl WarningLog {
         )
     }
 
-    fn finish_line(&mut self) -> Option<String> {
+    fn finish_line(&mut self) -> Option<(&'static str, String)> {
         let mut line = String::new();
         self.sanitize.decode(&self.line, true, &mut line);
         self.line.clear();
         let lower = line.to_ascii_lowercase();
-        KEYWORDS
-            .iter()
-            .any(|keyword| lower.contains(keyword))
-            .then(|| {
-                line.chars()
-                    .filter(|&c| is_display_char(c))
-                    .take(200)
-                    .collect()
-            })
+        // The matched keyword can lie past the abbreviated line. Keep a
+        // separate static label for views that may not show any log text.
+        let keyword = KEYWORDS.into_iter().find(|key| lower.contains(key))?;
+        let excerpt = line
+            .chars()
+            .filter(|&c| is_display_char(c))
+            .take(200)
+            .collect();
+        Some((keyword, excerpt))
     }
 }
 
@@ -214,7 +214,7 @@ impl WarningLogs {
         stdout: Option<&OutputFile>,
         stderr: Option<&OutputFile>,
         ended: bool,
-    ) -> Option<String> {
+    ) -> Option<(&'static str, String)> {
         let stderr = stderr
             .filter(|file| {
                 stdout.is_none_or(|out| {
@@ -427,8 +427,8 @@ mod tests {
         let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
         writer.write_all(b"PORTED\n").unwrap();
         assert_eq!(
-            log.update(source, WARNING_LIMIT, false).1.as_deref(),
-            Some("NOT SUPPORTED")
+            log.update(source, WARNING_LIMIT, false).1,
+            Some(("not supported", "NOT SUPPORTED".into()))
         );
 
         let replacement = dir.path().join("replacement");
@@ -436,7 +436,8 @@ mod tests {
         fs::write(&replacement, line).unwrap();
         fs::rename(replacement, &path).unwrap();
         assert_eq!(log.update(source, WARNING_LIMIT, false).1, None);
-        let line = log.update(source, WARNING_LIMIT, true).1.unwrap();
+        let (keyword, line) = log.update(source, WARNING_LIMIT, true).1.unwrap();
+        assert_eq!(keyword, "unauthorized");
         assert_eq!(line, format!("unauthorized{}", "文".repeat(188)));
 
         let mut content = vec![b'\n'; WARNING_LIMIT];
@@ -449,8 +450,14 @@ mod tests {
             (WARNING_LIMIT, None)
         );
         assert_eq!(
-            log.update(source, WARNING_LIMIT, false).1.as_deref(),
-            Some("usage limit")
+            log.update(source, WARNING_LIMIT, false).1,
+            Some(("usage limit", "usage limit".into()))
+        );
+        let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(writer, "{}NOT LOGGED IN", "文".repeat(320)).unwrap();
+        assert_eq!(
+            log.update(source, WARNING_LIMIT, false).1,
+            Some(("not logged in", "文".repeat(200)))
         );
     }
 

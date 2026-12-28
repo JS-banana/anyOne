@@ -4,10 +4,13 @@ import SwiftUI
 struct CompanionNotice: Equatable {
   let event: CompanionEvent
   let pose: CompanionArtwork.Pose
-  let headline: String
+  let lines: [String]
+  var headline: String { lines.joined(separator: " ") }
   let detail: String
   private(set) var cue: CompanionCue?
+  private(set) var quotaExpiresAt: Date?
   private var attachment: UInt64?
+  private(set) var target: WorkspaceNotificationTarget?
   var message: String { detail.isEmpty ? headline : headline + " · " + detail }
 
   // Only known product names and local status strings belong on the bubble.
@@ -21,45 +24,47 @@ struct CompanionNotice: Equatable {
         AgentAppearance.kinds.contains(session.displayedAgent)
       else { return nil }
       attachment = core
+      var subcall: UInt64?
       let name = AgentAppearance.name(session.displayedAgent)
       switch event {
       case .waiting:
         let status = WorkspaceSessionStatus(session.displayedStatus)
         guard status.needsInput else { return nil }
         pose = .waiting
-        headline = "\(name) \(status.text)"
+        lines = [name, status.text]
         detail = ""
       case .finished(_, let seconds):
         guard session.unread, session.lifecycle == AnyoneReady.rawValue, snapshot.focused != id
         else { return nil }
         pose = .finished
-        headline = "\(name) 已完成"
+        lines = ["\(name) 已完成"]
         detail =
           seconds < 3600 ? "\(seconds / 60) 分钟" : "\(seconds / 3600) 小时 \(seconds / 60 % 60) 分钟"
       case .stalled(_, let callID):
         guard let call = snapshot.subcallsBySession[id]?.first(where: { $0.id == callID }),
-          call.isRunning, call.warning == AnyoneSubcallWarningWaitingStdin.rawValue,
+          call.isRunning, WorkspacePresentation.pendingSubcallWarning(call) == .waitingStdin,
           AgentAppearance.kinds.contains(call.agentKind)
         else { return nil }
+        subcall = call.id
         pose = .waiting
-        headline = AgentAppearance.name(call.agentKind) + " 子调用"
-        detail = "可能在等待标准输入"
+        lines = [AgentAppearance.name(call.agentKind) + " 子调用"]
+        detail = "可能在等输入"
       default: return nil
       }
+      target = .init(session: id, runUS: session.runUS, subcall: subcall)
       cue = CompanionCue(id: id, project: session.projectID, mood: pose)
     case .low(let quota):
-      guard WorkspaceQuotaContent.providers.contains(quota.agentKind),
-        snapshot.quotas.contains(quota),
-        let window = WorkspaceTitleBarContent.QuotaWindow(
-          rawValue: quota.window.hasPrefix("3p-") ? String(quota.window.dropFirst(3)) : quota.window
-        )
+      guard snapshot.quotas.contains(quota), let window = WorkspaceQuotaContent.window(for: quota)
       else { return nil }
       let limit = WorkspaceTitleBarContent.Quota(window: window, quota: quota, now: now)
       guard limit.remaining != nil else { return nil }
+      quotaExpiresAt = limit.expiresAt
       pose = .low
       let group = quota.window.hasPrefix("3p-") ? " 第三方" : ""
-      headline =
-        "\(AgentAppearance.name(quota.agentKind))\(group) \(window.rawValue) 剩 \(limit.remainingText)"
+      lines = [
+        "\(AgentAppearance.name(quota.agentKind))\(group) \(window.rawValue)",
+        "剩 \(limit.remainingText)",
+      ]
       if let reset = limit.resetsAt {
         let clock = WorkspacePresentation.localTime(reset)
         let calendar = Calendar.current
@@ -73,12 +78,12 @@ struct CompanionNotice: Equatable {
       }
     case .rest:
       pose = .sleeping
-      headline = "已连续工作 3 小时"
+      lines = ["已连续工作 3 小时"]
       detail = "休息一下吧"
     case .recap:
       guard snapshot.completedYesterday > 0 else { return nil }
       pose = .finished
-      headline = "昨日完成 \(snapshot.completedYesterday) 轮"
+      lines = ["昨日完成 \(snapshot.completedYesterday) 轮"]
       detail = ""
     }
   }
@@ -86,42 +91,43 @@ struct CompanionNotice: Equatable {
 
 struct CompanionBubble: View {
   let notice: CompanionNotice
-  let tip: CGFloat
   let open: () -> Void
 
   var body: some View {
     Button(action: open) {
-      ViewThatFits(in: .horizontal) {
+      ViewThatFits {
         Text(notice.message).fixedSize()
-        VStack(spacing: 0) {
-          Text(notice.headline)
-          if !notice.detail.isEmpty { Text(notice.detail).fontWeight(.regular) }
-        }
+        Text((notice.lines + [notice.detail]).filter { !$0.isEmpty }.joined(separator: "\n"))
+          .fixedSize(horizontal: false, vertical: true)
+        Text(notice.lines.joined(separator: "\n")).lineLimit(2)
       }
       .font(.system(size: 11, weight: .medium).monospacedDigit())
-      .lineLimit(1)
-      .frame(minWidth: max(0, tip), minHeight: 24)
-      .padding(.horizontal, 9)
+      .multilineTextAlignment(.leading)
+      .padding(.horizontal, 6)
+      .padding(.vertical, 4)
+      .frame(minHeight: 24)
       .background {
         GeometryReader { geometry in
           let w = geometry.size.width
-          let x = min(max(12, tip), w - 12)
           let h = geometry.size.height
           Path { path in
             path.addRoundedRect(
               in: CGRect(x: 0, y: 0, width: w, height: h), cornerSize: CGSize(width: 8, height: 8))
-            path.move(to: CGPoint(x: x - 5, y: h))
-            path.addLine(to: CGPoint(x: x, y: h + 5))
-            path.addLine(to: CGPoint(x: x + 5, y: h))
+            path.move(to: CGPoint(x: 0, y: h / 2 - 4))
+            path.addLine(to: CGPoint(x: -4, y: h / 2))
+            path.addLine(to: CGPoint(x: 0, y: h / 2 + 4))
             path.closeSubpath()
           }
-          .fill(Color.primary.opacity(0.1))
+          .fill(DesignTokens.Surface.elevated.color)
+          .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+              .strokeBorder(DesignTokens.Stroke.hairline.color, lineWidth: 0.5)
+          }
         }
       }
       .contentShape(Rectangle())
-      .padding(.bottom, 3)
     }
-    .buttonStyle(.plain)
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row))
     .accessibilityLabel(notice.message)
     .accessibilityHint(notice.cue == nil ? "查看详情" : "定位会话")
     .help(notice.message)

@@ -16,10 +16,23 @@ final class TerminalView: NSView {
   var onBecomeFirstResponder: (() -> Void)?
   var onWorkspaceStatusChanged: (() -> Void)?
   private(set) var sessionNotice: TerminalNotice?
+  private var inputNoticeReset: Task<Void, Never>?
   private(set) var workspaceFailure: String?
   private var workspaceVisible: UUID?
   private var boundCoreID: UInt64?
   private(set) var bindingRevision: UInt64 = 0
+  private struct ReadingFrame {
+    let coreID: UInt64
+    let version: UInt64
+    let binding: UInt64
+    // Keep the acknowledged identity until cancellation so a repeated
+    // workspace snapshot cannot request another presentation of this event.
+    var presented: (@MainActor @Sendable () -> Void)?
+    // A retry of this same event must never accept its old drawable.
+    var attempt: UUID?
+    var retried = false
+  }
+  private var readingFrame: ReadingFrame?
   private var surfaceAttached = false
   private let daemonURL: URL?
   private let home: URL?
@@ -65,6 +78,7 @@ final class TerminalView: NSView {
   }
   var interpreting: KeyInterpretation?
   var pressedKeys: [UInt16: TerminalKey] = [:]
+  var heldKeys = Set<UInt16>()
   var optionAsAlt = UInt32(AnyoneAltBoth.rawValue)
   var marked = NSAttributedString(string: "")
   var markedSelection = NSRange(location: 0, length: 0)
@@ -74,16 +88,23 @@ final class TerminalView: NSView {
   var mouseShiftHeld = false
   var motionTracking: NSTrackingArea?
   var queuedMousePresses: [UInt32: QueuedMousePress] = [:]
-  var inputFocused = false
+  var heldButtons: [UInt32: AnyoneMouseEvent] = [:]
+  var onReadingFocusChanged: (() -> Void)?
+  var inputFocused = false {
+    didSet {
+      if !inputFocused { cancelReadingFrame() }
+      if oldValue != inputFocused { onReadingFocusChanged?() }
+    }
+  }
   var inputSession: TerminalInputSession?
   weak var findBar: TerminalFindBar?
-  private var retainedAgentOutput = false
+  private var readOnlyOutput = false
   var acceptsWrites: Bool {
-    !retainedAgentOutput && !disconnected && !stopped && !failed
+    !readOnlyOutput && !disconnected && !stopped && !failed
       && (workspace == nil || inputSession != nil)
   }
   var hasUsableWorkspaceBinding: Bool {
-    inputSession != nil && !disconnected && !stopped && !failed
+    ready && inputSession != nil && !disconnected && !stopped && !failed
   }
   private let pasteQueue = DispatchQueue(
     label: "anyone.paste", qos: .utility, autoreleaseFrequency: .workItem)
@@ -289,6 +310,13 @@ final class TerminalView: NSView {
     var size = viewport
     size.fontSize = fontSize
     guard surface != size || visible != showing || surfaceAttached != attached else { return }
+    if !showing || !attached {
+      cancelReadingFrame()
+    } else {
+      // Resizing invalidates the drawable, even if the view later returns
+      // to its old dimensions. The regular resize draw can take over.
+      readingFrame?.attempt = nil
+    }
     surfaceAttached = attached
     surface = size
     visible = showing
@@ -318,10 +346,7 @@ final class TerminalView: NSView {
     worker.start(
       launch, size: size, visible: visible, style: terminalStyle ?? TerminalStyle(),
       events: TerminalEvents(
-        dirty: { [weak self] in
-          self?.findBar?.outputChanged()
-          self?.wake()
-        },
+        dirty: { [weak self] in self?.outputChanged() },
         mouseMode: { [weak self] _, mode in
           guard let self, !self.stopped, !self.failed, !self.disconnected else { return }
           self.setMouseMode(mode)
@@ -333,14 +358,15 @@ final class TerminalView: NSView {
       switch started {
       case .success(let (device, input)):
         self.metalLayer.device = device
-        self.finishBinding(input, revision: revision)
+        if self.workspace == nil { self.bindInput(input) }
+        self.finishBinding(revision: revision)
       case .failure(let error):
         self.showError((error as? TerminalSessionError)?.attachMessage ?? "无法启动或渲染终端")
       }
     }
   }
 
-  enum Recovery { case never, ifNeeded, confirmed }
+  enum Recovery { case never, ifNeeded, confirmed, alreadyFocused }
 
   /// Select a workspace session. Focus requests attachment; do not bind until
   /// a snapshot supplies a core ID. This view owns the one visible terminal.
@@ -351,6 +377,7 @@ final class TerminalView: NSView {
       bindSignpost = Log.terminalSignposter.beginInterval("BindToFirstFrame")
     }
     if workspaceSelection != uuid {
+      cancelReadingFrame()
       selectedSnapshotCoreID = nil
       setSessionNotice(nil)
     } else if focusFailed {
@@ -360,8 +387,8 @@ final class TerminalView: NSView {
     focusFailed = false
     focusRevision &+= 1
     let attempt = focusRevision
-    updateWorkspaceBinding()
-    guard let uuid else { return }
+    updateWorkspaceBinding(switching: true)
+    guard let uuid, recovery != .alreadyFocused else { return }
     let command: WorkspaceRuntime.Command =
       recovery == .confirmed
       ? .confirmRecovery(uuid) : .focus(uuid, recoverIfDormant: recovery == .ifNeeded)
@@ -442,7 +469,7 @@ final class TerminalView: NSView {
     }
   }
 
-  private func updateWorkspaceBinding() {
+  private func updateWorkspaceBinding(switching: Bool = false) {
     guard let workspace, !stopped, !failed else { return }
     updateBackgroundGrids(workspace)
     let session = workspace.snapshot?.sessions.first { $0.id == workspaceSelection }
@@ -461,23 +488,31 @@ final class TerminalView: NSView {
       if let shown { workspace.submit(.setVisible(shown, true)) }
       workspaceVisible = shown
     }
-    let retained = session.map { $0.agentKind != "shell" && $0.finishedRunUS > 0 } ?? false
+    let retained = session.map { !WorkspacePresentation.isLive($0) } ?? false
     guard coreID != boundCoreID else {
       // Already showing this session: no rebind, so no first frame to wait for.
       // A snapshot refresh while an armed binding awaits its frame keeps it.
       if coreID != nil, bindSignpostRevision == nil { endBindSignpost("already bound") }
-      if retainedAgentOutput != retained {
-        retainedAgentOutput = retained
+      if readOnlyOutput != retained {
+        readOnlyOutput = retained
         if retained { resetInputState() }
         // Restore the primary grid once. Scrolling and selection stay local.
         wake(force: true)
       }
       return
     }
+    // When both sessions are resident and the worker is idle, enqueue
+    // rebind and paint together. Both run in order on the same render
+    // queue. Cold starts and asynchronous attachment still wait for ready.
+    let queueFrame =
+      switching && ready && !rendering && visible && window != nil
+      && !disconnected && !readOnlyOutput && !retained && !focusFailed && coreID != nil
+      && session?.displaced == false
+    cancelReadingFrame()
     frameCover?.isHidden = false
     releaseTerminalFocus(reportBlur: inputFocused)
     stopInput()
-    retainedAgentOutput = retained
+    readOnlyOutput = retained
     cursor = nil
     let displaced = session?.displaced == true
     disconnected = displaced || (coreID == nil && sessionNotice == .disconnected)
@@ -488,10 +523,21 @@ final class TerminalView: NSView {
     if bindSignpost != nil, coreID != nil { bindSignpostRevision = bindingRevision }
     ready = false
     link?.isPaused = true
+    // A resident core ID already identifies the input endpoint. Queue focus
+    // behind the old releases now, independently of the render queue.
+    if let coreID, let runtime = workspace.terminalRuntime, !disconnected {
+      bindInput(TerminalInputSession(runtime: runtime, id: coreID))
+      setMouseMode(workspace.mouseModes[coreID] ?? TerminalMouseMode())
+    }
     if let worker {
       let revision = bindingRevision
-      worker.rebind(to: coreID) { [weak self] input in
-        self?.finishBinding(input, revision: revision)
+      if queueFrame {
+        worker.rebind(to: coreID)
+        finishBinding(revision: revision)
+      } else {
+        worker.rebind(to: coreID) { [weak self] in
+          self?.finishBinding(revision: revision)
+        }
       }
     } else if let coreID, let surface, let runtime = workspace.terminalRuntime {
       start(.workspace(runtime, coreID), size: surface)
@@ -505,14 +551,12 @@ final class TerminalView: NSView {
     bindSignpostRevision = nil
   }
 
-  private func finishBinding(_ input: TerminalInputSession?, revision: UInt64) {
-    guard !stopped, !failed, revision == bindingRevision, let input else { return }
-    bindInput(input)
-    if let workspace, !disconnected {
-      setMouseMode(workspace.mouseModes[input.id] ?? TerminalMouseMode())
-    }
+  private func finishBinding(revision: UInt64) {
+    guard !stopped, !failed, revision == bindingRevision else { return }
     ready = true
-    if !disconnected { setSessionNotice(nil) }
+    if !disconnected, sessionNotice == .disconnected || sessionNotice == .detached {
+      setSessionNotice(nil)
+    }
     onWorkspaceStatusChanged?()
     wake(force: true)
     drawWorkspaceFirstFrame()
@@ -531,13 +575,26 @@ final class TerminalView: NSView {
     guard !stopped, !failed else { return }
     switch event {
     case .dirty:
-      findBar?.outputChanged()
-      wake()
+      outputChanged()
     case .mouseMode(let id, let mode):
       if id == boundCoreID && !disconnected { setMouseMode(mode) }
     case .notice(let id, let notice):
       if id == boundCoreID || notice == .runtimeFailed { showNotice(notice) }
     }
+  }
+
+  private func outputChanged() {
+    findBar?.outputChanged()
+    // Submit the first frame after idle without waiting for a display tick.
+    // The existing follow-up probe coalesces a burst on the display link.
+    guard ready, visible, !rendering, !wantsFrame, !retriedMissingSurface, let link else {
+      wake()
+      return
+    }
+    timer?.invalidate()
+    timer = nil
+    link.isPaused = true
+    requestFrame()
   }
 
   func wake(force: Bool = false) {
@@ -573,6 +630,101 @@ final class TerminalView: NSView {
     requestFrame()
   }
 
+  func requestReadingFrame(
+    coreID: UInt64, version: UInt64, presented: @escaping @MainActor @Sendable () -> Void
+  ) {
+    guard canRead(coreID) else { return }
+    if let frame = readingFrame, frame.coreID == coreID, frame.version == version,
+      frame.binding == bindingRevision
+    {
+      return
+    }
+    readingFrame = ReadingFrame(
+      coreID: coreID, version: version, binding: bindingRevision, presented: presented)
+    wake()
+  }
+
+  func cancelReadingFrame() { readingFrame = nil }
+
+  private func canRead(_ coreID: UInt64) -> Bool {
+    boundCoreID == coreID && inputSession?.id == coreID && inputFocused
+      && visible && surfaceAttached && !coveredByDetails && !isHiddenOrHasHiddenAncestor
+      && !failed && !stopped && !disconnected && !focusFailed && cursor?.atLiveEdge != false
+  }
+
+  private func beginReadingFrame() -> LiveTerminal.Reading? {
+    // The first submission removes the binding cover. Its normal follow-up
+    // draw can prove visibility without delaying the first frame or input.
+    guard let frame = readingFrame, frame.presented != nil, frame.attempt == nil,
+      frame.binding == bindingRevision, canRead(frame.coreID), !isWorkspaceFrameCovered
+    else { return nil }
+    let attempt = UUID()
+    readingFrame?.attempt = attempt
+    return (
+      frame.coreID,
+      { [weak self] time in
+        DispatchQueue.main.async { [weak self] in
+          guard let self, let current = self.readingFrame, current.attempt == attempt else {
+            return
+          }
+          guard current.binding == self.bindingRevision,
+            self.canRead(current.coreID), self.ready, !self.isWorkspaceFrameCovered
+          else {
+            self.cancelReadingFrame()
+            return
+          }
+          self.readingFrame?.attempt = nil
+          guard time.isFinite && time > 0 else {
+            // A skipped drawable may be the last one before the PTY goes
+            // idle. Make one more attempt, never spin on a hidden surface.
+            if current.retried {
+              self.cancelReadingFrame()
+            } else {
+              self.readingFrame?.retried = true
+              self.wake()
+            }
+            return
+          }
+          self.readingFrame?.presented = nil
+          current.presented?()
+        }
+      }
+    )
+  }
+
+  // WindowServer can drop the first drawable even when the command buffer
+  // completes. A quiet shell may have no further output to wake the renderer.
+  // Observe only the covered submission. Its retry is already uncovered,
+  // so a second drop or a missing callback cannot start a redraw loop.
+  private func observingFirstFrame(
+    _ acquire: @escaping @Sendable () -> TerminalRenderer.Surface?
+  ) -> @Sendable () -> TerminalRenderer.Surface? {
+    guard isWorkspaceFrameCovered else { return acquire }
+    let binding = bindingRevision
+    let size = surface
+    let report: TerminalRenderer.Presentation = { [weak self] time in
+      guard !time.isFinite || time <= 0 else { return }
+      // A second immediate submission can be skipped by the same window
+      // activation. Only delay recovery, never the first draw or real input.
+      DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+        guard let self, self.bindingRevision == binding, self.surface == size,
+          self.ready, self.visible, !self.stopped, !self.failed
+        else { return }
+        self.wake(force: true)
+      }
+    }
+    return {
+      guard let target = acquire() else { return nil }
+      guard let present = target.present else { return target }
+      return TerminalRenderer.Surface(texture: target.texture) { command, receipt in
+        present(command) { time in
+          receipt?(time)
+          report(time)
+        }
+      }
+    }
+  }
+
   func requestFrame(
     completed: (@MainActor @Sendable (TerminalRenderer.Outcome?) -> Void)? = nil,
     surface: (@Sendable () -> TerminalRenderer.Surface?)? = nil
@@ -589,15 +741,22 @@ final class TerminalView: NSView {
     let source = DrawableSource(layer: metalLayer)
     let revision = bindingRevision
     let submittedSurface = self.surface
+    let reading = beginReadingFrame()
+    let attempt = reading == nil ? nil : readingFrame?.attempt
     worker.draw(
-      surface: surface ?? { source.acquire() }, focused: inputFocused,
-      blinkPhase: phase % 2 == 0, suppressCursor: retainedAgentOutput || hasMarkedText(),
-      force: force
+      surface: observingFirstFrame(surface ?? { source.acquire() }), focused: inputFocused,
+      blinkPhase: phase % 2 == 0, suppressCursor: readOnlyOutput || hasMarkedText(),
+      force: force, reading: reading
     ) {
-      [weak self] result in
+      [weak self] result, registered in
       guard let self else {
         completed?(nil)
         return
+      }
+      if !registered, let attempt, self.readingFrame?.attempt == attempt {
+        // A missing drawable or a cached repaint during a VT hold can retry
+        // on the next regular wake. Submission alone never confirms reading.
+        self.readingFrame?.attempt = nil
       }
       if revision == self.bindingRevision, submittedSurface == self.surface {
         self.didDraw(result, phase: phase)
@@ -629,7 +788,12 @@ final class TerminalView: NSView {
       // scanout, so uncover here without waiting for a presentation report.
       frameCover?.isHidden = true
       retriedMissingSurface = false
+      let followedOutput = self.cursor?.atLiveEdge ?? true
       updateInputGeometry(cursor)
+      if cursor.atLiveEdge != followedOutput {
+        if !cursor.atLiveEdge { cancelReadingFrame() }
+        onReadingFocusChanged?()
+      }
     }
     if wantsFrame {
       wake()
@@ -669,6 +833,8 @@ final class TerminalView: NSView {
   @objc private func timerFired(_ timer: Timer) { wake() }
 
   private func stopCallbacks() {
+    cancelReadingFrame()
+    inputNoticeReset?.cancel()
     zoomTask?.cancel()
     reflowTask?.cancel()
     link?.invalidate()
@@ -682,6 +848,7 @@ final class TerminalView: NSView {
     guard !stopped, !failed else { return }
     switch notice {
     case .disconnected, .detached:
+      cancelReadingFrame()
       disconnected = true
       resetInputState()
       setSessionNotice(notice)
@@ -689,10 +856,20 @@ final class TerminalView: NSView {
       showError(workspace != nil ? "终端引擎出错" : notice.rawValue)
     case .daemonIncompatible:
       showError(notice.rawValue)
+    case .inputFull, .inputRejected, .pasteUnavailable:
+      guard !disconnected else { return }
+      setSessionNotice(notice)
+      inputNoticeReset = Task { [weak self] in
+        try? await Task.sleep(for: .seconds(5))
+        guard !Task.isCancelled else { return }
+        self?.setSessionNotice(nil)
+      }
     }
   }
 
   private func setSessionNotice(_ notice: TerminalNotice?) {
+    inputNoticeReset?.cancel()
+    inputNoticeReset = nil
     let changed = sessionNotice != notice
     sessionNotice = notice
     if let onWorkspaceStatusChanged {
@@ -769,7 +946,16 @@ final class TerminalView: NSView {
     worker = nil
   }
 
-  func bindInput(_ input: TerminalInputSession) {
+  func bindInput(_ endpoint: TerminalInputSession) {
+    let revision = bindingRevision
+    var session = endpoint
+    session.rejection = { [weak self] status in
+      DispatchQueue.main.async {
+        guard let self, self.bindingRevision == revision else { return }
+        self.showNotice(status == AnyoneQueueFull.rawValue ? .inputFull : .inputRejected)
+      }
+    }
+    let input = session
     inputSession = input
     sendInput = { [weak self] event in
       guard let self, self.acceptsWrites || event == .selectAll else { return }
@@ -792,12 +978,22 @@ final class TerminalView: NSView {
   }
 
   func releaseTerminalFocus(reportBlur: Bool) {
-    guard !pressedKeys.isEmpty || reportBlur else { return }
+    guard !pressedKeys.isEmpty || !heldButtons.isEmpty || reportBlur else { return }
     let releases = pressedKeys.values.map { TerminalInputEvent.key($0.released()) }
     if workspace != nil {
-      guard acceptsWrites, let input = inputSession else { return }
+      guard let input = inputSession else { return }
+      let buttons = heldButtons.values.map { event in
+        var up = event
+        up.action = UInt32(ANYONE_MOUSE_RELEASE)
+        up.click_count = 0
+        return up
+      }
+      heldButtons.removeAll(keepingCapacity: true)
+      let writable = acceptsWrites
       // Capture the outgoing handle before rebinding installs the new one.
       enqueueInput {
+        for up in buttons { input.mouse(up) }
+        guard writable else { return }
         for event in releases { input.send(event) }
         if reportBlur { input.send(.focus(false)) }
       }
@@ -815,8 +1011,9 @@ final class TerminalView: NSView {
   }
 
   private func resetInputState() {
-    pressedKeys.removeAll(keepingCapacity: true)
+    clearPressedKeys()
     interpreting = nil
+    heldButtons.removeAll(keepingCapacity: true)
     queuedMousePresses.removeAll()
     setMouseMode(TerminalMouseMode())
     discardComposition()

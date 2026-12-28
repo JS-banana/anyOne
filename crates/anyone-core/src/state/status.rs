@@ -93,9 +93,74 @@ fn session_notification(agent: &str, status: &str) -> Notification {
     }
 }
 
+impl model::Session {
+    pub(super) fn notification<'a>(
+        &self,
+        note: &'a Notification,
+        subcall: Option<u64>,
+    ) -> Event<'a> {
+        Event::Notification {
+            uuid: self.uuid,
+            run_us: self.run_us(),
+            note,
+            subcall,
+        }
+    }
+}
+
 impl State {
+    pub(super) fn set_reading_window(&mut self, visible: bool, at: Instant) {
+        self.reading_window_visible = visible;
+        if !visible {
+            self.record_foreground(at);
+        }
+    }
+
+    fn reading_index(&self, target: Reading) -> Option<usize> {
+        if !self.app_active || !self.reading_window_visible || self.focused != Some(target.uuid) {
+            return None;
+        }
+        let index = self.index(target.uuid).ok()?;
+        let s = &self.sessions[index];
+        (s.readable() && s.core_id == target.core_id && s.run_us() == target.run_us)
+            .then_some(index)
+    }
+
+    pub(super) fn set_reader(&mut self, reader: Option<Reading>, at: Instant) -> Result<(), Error> {
+        if let Some(target) = reader {
+            let index = self.reading_index(target).ok_or(Error::Invalid)?;
+            let s = &mut self.sessions[index];
+            if s.read_version != target.version {
+                return Err(Error::Invalid);
+            }
+            if s.row.unread {
+                self.store.update_session_status(
+                    &s.row.id,
+                    store::SessionStatus {
+                        state: &s.row.state,
+                        unread: false,
+                        last_active_at: s.row.last_active_at,
+                    },
+                )?;
+                s.row.unread = false;
+                self.push.pending = true;
+            }
+        }
+        self.reader = reader;
+        self.record_foreground(at);
+        Ok(())
+    }
+
     pub(super) fn record_foreground(&mut self, at: Instant) {
-        let focused = if self.app_active { self.focused } else { None };
+        // This history suppresses redundant notifications while a terminal
+        // remains on screen. Only a receipt for the exact new event clears it.
+        if self
+            .reader
+            .is_some_and(|target| self.reading_index(target).is_none())
+        {
+            self.reader = None;
+        }
+        let focused = self.reader.map(|target| target.uuid);
         if self.foreground.last().and_then(|&(_, uuid)| uuid) != focused {
             let at = self
                 .foreground
@@ -187,11 +252,9 @@ impl State {
                 if notification.has_user_input
                     && foreground_at(&self.foreground, notification.at) != Some(s.uuid)
                 {
-                    (self.events)(Event::Notification(
-                        s.uuid,
-                        &session_notification(&s.row.agent_kind, "有新通知"),
-                        None,
-                    ));
+                    (self.events)(
+                        s.notification(&session_notification(&s.row.agent_kind, "有新通知"), None),
+                    );
                 }
             }
         }
@@ -210,6 +273,7 @@ impl State {
         }
         let mut reason = s.row.last_error.as_deref();
         let mut unread = s.row.unread;
+        let mut version = s.read_version;
         let mut notifications = Vec::new();
         let mut changed = false;
         let mut running_since = Vec::new();
@@ -233,6 +297,7 @@ impl State {
                 s.pending_auth = Some((change.clone(), summary.replay_baseline));
                 continue;
             }
+            let previous_reason = reason;
             reason = (next == Lifecycle::Error).then(|| {
                 if status.message.is_empty() {
                     "Agent 报告错误"
@@ -240,6 +305,15 @@ impl State {
                     &status.message
                 }
             });
+            if !summary.replay_baseline
+                && ((next == Lifecycle::Error && (lifecycle != next || previous_reason != reason))
+                    || (change.has_user_input
+                        && lifecycle != next
+                        && matches!(next, Lifecycle::Ready | Lifecycle::WaitingInput(_))))
+            {
+                version += 1;
+                unread = true;
+            }
             // done and idle are distinct reports but both display as Ready.
             read_title |= lifecycle != next || next == Lifecycle::Ready;
             if lifecycle != next {
@@ -268,21 +342,16 @@ impl State {
                     && change.has_user_input
                     && foreground_at(&self.foreground, change.at) != Some(s.uuid)
                 {
-                    let still_unread = s.last_viewed.is_none_or(|viewed| viewed < change.at);
                     match next {
                         Lifecycle::WaitingInput(kind) => {
-                            unread |= still_unread;
                             notifications.push(match kind {
                                 WaitingKind::Permission => "等你确认权限",
                                 WaitingKind::Question => "等你回答提问",
                                 WaitingKind::Auth => "等你登录",
                             });
                         }
-                        Lifecycle::Ready => {
-                            unread |= still_unread;
-                            if lifecycle == Lifecycle::Running {
-                                notifications.push("已完成");
-                            }
+                        Lifecycle::Ready if lifecycle == Lifecycle::Running => {
+                            notifications.push("已完成")
                         }
                         _ => (),
                     }
@@ -290,7 +359,7 @@ impl State {
             }
             lifecycle = next;
         }
-        if changed || reason != s.row.last_error.as_deref() {
+        if changed || reason != s.row.last_error.as_deref() || version != s.read_version {
             let time = if changed {
                 model::now()?
             } else {
@@ -307,6 +376,7 @@ impl State {
             )?;
             s.row.state = lifecycle.as_str().into();
             s.row.unread = unread;
+            s.read_version = version;
             s.row.last_error = reason.map(str::to_owned);
             s.row.last_active_at = time;
             self.push.pending = true;
@@ -341,29 +411,8 @@ impl State {
         }
         let s = &self.sessions[index];
         for body in notifications {
-            (self.events)(Event::Notification(
-                s.uuid,
-                &session_notification(&s.row.agent_kind, body),
-                None,
-            ));
+            (self.events)(s.notification(&session_notification(&s.row.agent_kind, body), None));
         }
-        Ok(())
-    }
-
-    pub(super) fn clear_unread(&mut self, index: usize, at: Instant) -> Result<(), Error> {
-        let s = &mut self.sessions[index];
-        if s.row.unread {
-            self.store.update_session_status(
-                &s.row.id,
-                store::SessionStatus {
-                    state: &s.row.state,
-                    unread: false,
-                    last_active_at: s.row.last_active_at,
-                },
-            )?;
-            s.row.unread = false;
-        }
-        s.last_viewed = Some(s.last_viewed.map_or(at, |previous| at.max(previous)));
         Ok(())
     }
 }

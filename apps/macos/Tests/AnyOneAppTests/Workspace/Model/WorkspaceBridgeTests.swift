@@ -1,6 +1,7 @@
 import CAnyoneCore
 import Foundation
 import Testing
+import UserNotifications
 
 @testable import AnyOneApp
 
@@ -67,13 +68,20 @@ import Testing
     return [
       .init(
         id: 11, name: "one", root: "/projects/one",
-        git: .init(state: ready, branch: "main", changedFiles: 12, added: 13, removed: 14)),
+        git: .init(
+          state: ready, branch: "main", changedFiles: 12, added: 13, removed: 14,
+          worktree: "/projects/one", revision: 1)),
       .init(
         id: .max, name: long("name"), root: long("/root"),
         git: .init(
           state: ready, branch: long("branch"), changedFiles: -1, added: .max,
-          removed: .max - 1)),
-      .init(id: .min, name: "", root: "", git: .init(state: AnyoneGitNotRepository.rawValue)),
+          removed: .max - 1, cwd: long("/checkout/sub"), worktree: long("/checkout"),
+          revision: .max, refreshing: true)),
+      .init(
+        id: .min, name: "", root: "",
+        git: .init(
+          state: AnyoneGitNotRepository.rawValue,
+          revision: .max)),
     ]
   }()
 
@@ -81,11 +89,12 @@ import Testing
     .init(
       id: 21, agentKind: "codex", name: "profile-0", model: "model-0", effort: "effort-0",
       optionAsAlt: AnyoneAltLeft.rawValue, isDefault: true, extraArgs: "args-0",
-      extraEnv: "env-0", sortOrder: 23, revision: 22),
+      extraEnv: "env-0", sortOrder: 23, revision: 22, launchRisks: 3),
     .init(
       id: .max, agentKind: "claude", name: long("profile"), model: long("model"),
       effort: long("effort"), optionAsAlt: AnyoneAltRight.rawValue, isDefault: false,
-      extraArgs: long("args"), extraEnv: long("env"), sortOrder: .max, revision: .max),
+      extraArgs: long("args"), extraEnv: long("env"), sortOrder: .max, revision: .max,
+      launchRisks: 1),
     .init(
       id: .min, agentKind: "", name: "", model: nil, effort: nil,
       optionAsAlt: AnyoneAltNone.rawValue, isDefault: false, sortOrder: .min, revision: 0),
@@ -96,9 +105,12 @@ import Testing
       id: uuid(1), projectID: 31, cwd: "cwd-0", agentKind: "shell", profileID: 32,
       model: "model-0", effort: "effort-0", optionAsAlt: AnyoneAltRight.rawValue,
       title: "title-0", lifecycle: AnyoneRunning.rawValue, unread: true, coreID: 33,
+      replay: AnyoneReplayComplete.rawValue,
       exitCode: 35, exitSignal: nil, lastError: "error-0", recoveryConfirmation: false,
+      adopted: true,
       visible: false, displaced: true, createdAt: date(1_700_000_000_036),
-      lastActiveAt: date(1_700_000_000_037), finishedRunUS: 34, exitScreenEmpty: true,
+      lastActiveAt: date(1_700_000_000_037), runUS: 34, readVersion: 42,
+      finishedRunUS: 34, exitScreenEmpty: true,
       remainingProcesses: false, verifyingExit: true, extraRunningSubcalls: 38,
       usage: .init(
         observedModel: "observed-model-0", observedEffort: "observed-effort-0",
@@ -114,13 +126,15 @@ import Testing
       tokens: extremeTokens, outputTokensPerSecond: Double.greatestFiniteMagnitude,
       quotaAccountID: UInt32.max, costUSD: 0)
     let extreme = WorkspaceSnapshot.Session(
-      id: uuid(2), projectID: Int64.max, cwd: long("cwd"), agentKind: "codex",
+      id: uuid(2), projectID: Int64.max, cwd: long("cwd"), agentKind: "agy",
       profileID: Int64.max, model: long("model"), effort: long("effort"),
       optionAsAlt: AnyoneAltLeft.rawValue, title: long("title"),
-      lifecycle: AnyoneWaitingAuth.rawValue, unread: false, coreID: UInt64.max, exitCode: nil,
+      lifecycle: AnyoneWaitingAuth.rawValue, unread: false, coreID: UInt64.max,
+      replay: AnyoneReplayTruncated.rawValue, exitCode: nil,
       exitSignal: Int32.max, lastError: long("error"), recoveryConfirmation: true,
       visible: false, displaced: true, createdAt: date(Int64.max),
-      lastActiveAt: date(Int64.max - 1), finishedRunUS: Int64.max, exitScreenEmpty: false,
+      lastActiveAt: date(Int64.max - 1), runUS: .max, readVersion: .max,
+      finishedRunUS: Int64.max, exitScreenEmpty: false,
       remainingProcesses: true, verifyingExit: true, extraRunningSubcalls: -1,
       usage: extremeUsage, shellAgent: nil)
     // An empty title stays apart from an absent model.
@@ -129,7 +143,8 @@ import Testing
       effort: nil, optionAsAlt: AnyoneAltBoth.rawValue, title: "",
       lifecycle: AnyoneClosing.rawValue, unread: false, coreID: nil, exitCode: nil,
       exitSignal: nil, lastError: nil, recoveryConfirmation: false, visible: true,
-      displaced: false, createdAt: date(.min), lastActiveAt: date(0), exitScreenEmpty: true,
+      displaced: false, createdAt: date(.min), lastActiveAt: date(0), runUS: 1,
+      exitScreenEmpty: true,
       remainingProcesses: true, verifyingExit: true)
     return [ordinary, extreme, absent]
   }()
@@ -141,7 +156,9 @@ import Testing
       endedAt: date(1_700_000_000_055), cpuNS: 56,
       stdinKind: AnyoneSubcallStdinPipeClosed.rawValue, stdoutPath: "stdout-0",
       stderrPath: "stderr-0", resultPath: "result-0",
-      warning: AnyoneSubcallWarningLog.rawValue, warningLine: "warning-0", parentID: 52,
+      warning: AnyoneSubcallWarningLog.rawValue, warningLine: "warning-0",
+      warningKeyword: "usage limit", pendingWarning: 57,
+      parentID: 52,
       eventLog: true, timelineCandidate: false, automaticLog: .result),
     .init(
       id: .max, session: uuid(2), pid: .max, agentKind: "agy", model: long("model"),
@@ -149,7 +166,8 @@ import Testing
       cpuNS: .max, stdinKind: AnyoneSubcallStdinDevNull.rawValue, stdoutPath: long("stdout"),
       stderrPath: long("stderr"), resultPath: long("result"),
       warning: AnyoneSubcallWarningNoFinalOutput.rawValue, warningLine: nil,
-      parentID: .max - 1, eventLog: false, timelineCandidate: true, automaticLog: .stderr),
+      pendingWarning: .max, parentID: .max - 1, eventLog: false, timelineCandidate: true,
+      automaticLog: .stderr),
     .init(
       id: 1, session: uuid(3), pid: .min, agentKind: "pi", model: nil, effort: nil, cwd: "",
       startedAt: date(.min), endedAt: nil, cpuNS: 0,
@@ -160,19 +178,104 @@ import Testing
   private static let quotas: [WorkspaceSnapshot.Quota] = [
     .init(
       agentKind: "claude", accountID: 61, window: "5h", usedPercent: 62.5,
-      resetsAt: date(1_700_000_000_063), observedAt: date(1_700_000_000_064)),
+      resetsAt: date(1_700_000_000_063), observedAt: date(1_700_000_000_064),
+      validUntil: date(1_700_000_000_063)),
     .init(
       agentKind: "agy", accountID: .max, window: "3p-7d", usedPercent: .greatestFiniteMagnitude,
-      resetsAt: date(.max), observedAt: date(.max - 1)),
+      resetsAt: date(.max), observedAt: date(.max - 1), validUntil: date(.max)),
     .init(
       agentKind: "", accountID: 0, window: "", usedPercent: 0, resetsAt: nil,
-      observedAt: date(.min)),
+      observedAt: date(.min), validUntil: date(0)),
   ]
 
   @Test func rejectsAMissingCallbackOrAnUnknownVariant() {
     let invalid = UInt32(AnyoneInvalidArgument.rawValue)
     #expect(anyone_workspace_sample(0, nil, nil) == invalid)
-    #expect(anyone_workspace_sample(4, { _, _ in Issue.record("called back") }, nil) == invalid)
+    #expect(anyone_workspace_sample(8, { _, _ in Issue.record("called back") }, nil) == invalid)
+  }
+
+  @Test @MainActor func previewIsCopiedBeforeTheBorrowedCallbackReturns() async throws {
+    var received: [UInt64: Result<WorkspaceFileDocument, WorkspaceFileIssue>] = [:]
+    let commands = DispatchQueue(label: "preview.samples")
+    let callbacks = WorkspaceCallbacks(io: TerminalEvents(), commands: commands) { update in
+      if case .result(let token, .success(.filePreview(let result))) = update {
+        received[token] = result
+      }
+    }
+    let ctx = Unmanaged.passUnretained(callbacks).toOpaque()
+    for variant: UInt32 in [6, 7] {
+      #expect(anyone_workspace_sample(variant, onWorkspaceEvent, ctx) == AnyoneOk.rawValue)
+    }
+    withExtendedLifetime(callbacks) {}
+    // Both callbacks enqueue through this serial queue first. Fence both hops
+    // without treating a busy AppKit run loop as a failed decode.
+    await withCheckedContinuation { done in
+      commands.async { DispatchQueue.main.async { done.resume() } }
+    }
+    #expect(received.count == 2)
+    let doc = try #require(received[UInt64.max - 7]).get()
+    #expect(doc.token == UInt64.max - 7 && doc.mode == .diff)
+    #expect(doc.head == "1a2b3c4" && doc.allowsDiff && !doc.truncated)
+    #expect(doc.previousPath == Array("src/old".utf8) + [0xff])
+    #expect(doc.lines.map(\.kind) == [.hunk, .context, .removed, .added, .note])
+    #expect(doc.lines[1] == .init(kind: .context, old: 3, new: 8, text: "中文 🧭"))
+    #expect(doc.lines[2] == .init(kind: .removed, old: 4, new: 0, text: ""))
+    #expect(doc.lines[3] == .init(kind: .added, old: 0, new: 9, text: "新增"))
+    #expect(received[81] == .failure(.changed))
+  }
+
+  @Test @MainActor func notificationsKeepTheEmittingRunThroughTheNativeCallbackAndContent()
+    async throws
+  {
+    var received: [WorkspaceNotification] = []
+    let callbacks = WorkspaceCallbacks(io: TerminalEvents(), commands: .main) { update in
+      if case .notification(let note) = update { received.append(note) }
+    }
+    let context = Unmanaged.passUnretained(callbacks).toOpaque()
+    let invalid = anyone_workspace_sample(
+      4,
+      { context, event in
+        guard var damaged = event?.pointee else { return }
+        damaged.notification_run_us = 0
+        onWorkspaceEvent(context, &damaged)
+      }, context)
+    #expect(invalid == AnyoneOk.rawValue)
+    // All borrowed events are gone before the main queue sees the first one.
+    // No snapshot is available to supply or overwrite their run identities.
+    for variant: UInt32 in [4, 5] {
+      let status = anyone_workspace_sample(variant, onWorkspaceEvent, context)
+      #expect(status == AnyoneOk.rawValue)
+    }
+    withExtendedLifetime(callbacks) {}
+    await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+    try #require(received.count == 2)
+    let launch = UUID()
+    let id = Self.uuid(1)
+    let session = received[0].content(launch: launch)
+    let subcall = received[1].content(launch: launch)
+    #expect(session.title == "会话提醒" && session.body == "claude · 等你确认权限")
+    #expect(subcall.title == "子调用提醒" && subcall.body == "codex · 日志中有告警")
+    #expect(
+      session.userInfo as? [String: String] == [
+        "session": id.uuidString, "runUS": "9007199254740993",
+      ])
+    #expect(
+      subcall.userInfo as? [String: String] == [
+        "session": id.uuidString, "runUS": String(Int64.max),
+        "subcall": String(UInt64.max), "launch": launch.uuidString,
+      ])
+    #expect(
+      WorkspaceNotificationTarget(userInfo: session.userInfo, launch: UUID()) == received[0].target)
+    #expect(
+      WorkspaceNotificationTarget(userInfo: subcall.userInfo, launch: launch) == received[1].target)
+    #expect(WorkspaceNotificationTarget(userInfo: subcall.userInfo, launch: UUID()) == nil)
+  }
+
+  @Test func directoryTrustIsDistinctFromSkippingAllToolApprovals() {
+    let trust = UInt32(ANYONE_LAUNCH_TRUST_PROJECT)
+    #expect(LaunchReview.effects(trust, for: "claude") == "跳过工作区信任确认")
+    #expect(LaunchReview.effects(trust, for: "pi") == "信任项目本地文件")
+    #expect(LaunchReview.effects(UInt32(ANYONE_LAUNCH_BYPASS), for: "claude") == "跳过工具权限确认")
   }
 
   @Test(arguments: 0..<4) func rowsSurviveTheBridge(variant: Int) throws {
@@ -182,7 +285,11 @@ import Testing
     #expect(snapshot.profiles == Array(Self.profiles.prefix(count(1))))
     var sessions = Array(Self.sessions.prefix(count(2)))
     // The core flips this otherwise constant flag on one row of variant 2.
-    if variant == 2 { sessions[1].verifyingExit = false }
+    if variant == 2 {
+      sessions[1].verifyingExit = false
+      sessions[1].usage.observedModel = "3p-sample"
+      sessions[1].usage.quotaPartner = true
+    }
     #expect(snapshot.sessions.count == sessions.count)
     for (decoded, expected) in zip(snapshot.sessions, sessions) {
       #expect(decoded == expected)

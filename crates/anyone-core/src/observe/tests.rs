@@ -286,6 +286,8 @@ fn session_marker_distinguishes_hidden_environment_from_a_complete_miss() {
 
 #[test]
 fn empty_darwin_argv_zero_does_not_shift_into_the_environment() {
+    let uuid = crate::test_support::uuid();
+    let id = std::str::from_utf8(uuid.as_bytes()).unwrap();
     let child = Sleeper(
         Command::new(std::env::current_exe().unwrap())
             .arg0("")
@@ -295,7 +297,7 @@ fn empty_darwin_argv_zero_does_not_shift_into_the_environment() {
                 "--ignored",
             ])
             .env_clear()
-            .env("ANYONE_SESSION_ID", "fixture")
+            .env("ANYONE_SESSION_ID", id)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
@@ -308,14 +310,23 @@ fn empty_darwin_argv_zero_does_not_shift_into_the_environment() {
     assert_eq!(&bytes[..4], &4i32.to_ne_bytes());
     let path_end = bytes[4..].iter().position(|&byte| byte == 0).unwrap();
     let offset = 4 + (path_end + 1).next_multiple_of(8);
-    assert!(bytes[offset..].starts_with(
-        b"\0--exact\0observe::tests::session_marker_child_fixture\0--ignored\0ANYONE_SESSION_ID=fixture\0"
-    ));
-    let mut skipped = bytes[offset + 1..].split_inclusive(|&b| b == 0);
-    assert_eq!(skipped.nth(3), Some(&b"ANYONE_SESSION_ID=fixture\0"[..]));
-    assert!(parse_arguments(bytes).is_none());
-    assert_eq!(
-        session_marker(bytes, b"fixture"),
-        SessionProcess::Incomplete
+    let marker = format!("ANYONE_SESSION_ID={id}\0");
+    assert!(
+        bytes[offset..]
+            .starts_with(b"\0--exact\0observe::tests::session_marker_child_fixture\0--ignored\0")
     );
+    let mut skipped = bytes[offset + 1..].split_inclusive(|&b| b == 0);
+    assert_eq!(skipped.nth(3), Some(marker.as_bytes()));
+    assert!(parse_arguments(bytes).is_none());
+    // argv[0] is not a usable command, but the environment still starts
+    // after exactly argc strings, including the empty one.
+    assert_eq!(
+        session_marker(bytes, uuid.as_bytes()),
+        SessionProcess::Running
+    );
+    let found = session_workers(&HashSet::from([uuid]), &HashMap::new()).unwrap();
+    assert_eq!(found[&uuid][0].pid, child.0.id() as i32);
+    let mut args = 2i32.to_ne_bytes().to_vec();
+    args.extend_from_slice(b"/bin/sh\0\0ANYONE_SESSION_ID=fixture\0HOME=/fixture\0");
+    assert_eq!(session_marker(&args, b"fixture"), SessionProcess::Gone);
 }

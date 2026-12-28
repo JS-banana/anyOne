@@ -477,13 +477,13 @@ fn restart_binds_the_open_codex_rollout_before_dormancy() {
     let recovery = |session: &store::Session| {
         let mut vars = hydrated.for_session(&session.id);
         vars.push(("CODEX_HOME".into(), directory.as_os_str().into()));
-        agents::recover_in_environment(session, &hydrated.detection, vars, None, None).unwrap()
+        agents::recover_in_environment(session, &hydrated.detection, vars, None, None)
     };
     let before = saved_session();
     assert!(before.vendor_session_id.is_none());
     assert_eq!(
-        recovery(&before).mode,
-        RecoveryMode::New(agents::NewReason::MissingVendorId)
+        recovery(&before).err(),
+        Some(agents::LaunchError::TranscriptUnverified)
     );
 
     let request = restart(&client, &shown);
@@ -491,7 +491,7 @@ fn restart_binds_the_open_codex_rollout_before_dormancy() {
     let saved = saved_session();
     assert_eq!(saved.state, "Dormant");
     assert_eq!(saved.vendor_session_id.as_deref(), Some(VENDOR));
-    assert_eq!(recovery(&saved).mode, RecoveryMode::Resume);
+    assert_eq!(recovery(&saved).unwrap().mode, RecoveryMode::Resume);
 }
 
 #[test]

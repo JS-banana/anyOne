@@ -46,12 +46,24 @@ use std::{
 
 const IO_BUDGET: usize = 64 * 1024;
 const REDRAW_DELAY: Duration = Duration::from_millis(25);
+// Longer than the daemon's two-second exec confirmation deadline.
+const SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 // Like fire-and-forget ID 0, but reserved for Restore so its errors can be counted.
 const RESTORE_REQUEST: u32 = 2;
+
+// A rejected click needs feedback, but only typing or pasting starts
+// the user-input boundary for terminal notifications.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputSource {
+    Passive,
+    Keyboard,
+    Pointer,
+}
 
 use crate::ffi::AnyoneOptionAsAlt;
 
 struct PendingSpawn {
+    deadline: Instant,
     uuid: Uuid,
     screen: Screen,
     size: Size,
@@ -379,7 +391,7 @@ impl<'a> Driver<'a> {
         // peer in case its sessions have since ended; the hello/shutdown guard
         // still prevents replacing a daemon with live sessions.
         if self.incompatible && resolved.is_none() {
-            let _ = reply.send(Err(Error::DaemonIncompatible.into()));
+            reply(Err(Error::DaemonIncompatible.into()));
             return;
         }
         let size = spec.size;
@@ -389,9 +401,11 @@ impl<'a> Driver<'a> {
         match self.prepare_spawn(spec, resolved) {
             Ok((id, uuid, screen, frame)) => {
                 self.incompatible = false;
+                let deadline = Instant::now() + SPAWN_TIMEOUT;
                 self.spawning.insert(
                     id,
                     PendingSpawn {
+                        deadline,
                         uuid,
                         screen,
                         size,
@@ -402,14 +416,14 @@ impl<'a> Driver<'a> {
                 self.socket
                     .as_mut()
                     .expect("spawn prepared a socket")
-                    .control(frame);
+                    .spawn(id, frame, deadline);
             }
             Err(error) => {
                 if error == Error::DaemonIncompatible {
                     self.incompatible = true;
                     callback(0, Event::DaemonIncompatible);
                 }
-                let _ = reply.send(Err(error.into()));
+                reply(Err(error.into()));
             }
         }
     }
@@ -523,6 +537,7 @@ impl<'a> Driver<'a> {
             session.stream_offset = start;
             session.catchup = Some(Catchup {
                 end,
+                truncated,
                 size,
                 inputs: Vec::new(),
             });
@@ -636,6 +651,7 @@ impl<'a> Driver<'a> {
             .get_mut(&id)
             .expect("remote session registered")
             .reset_for_attach(screen);
+        self.report_remote(RemoteEvent::ReplayReset(id));
         self.attaching.insert(
             request_id,
             PendingAttach {
@@ -669,7 +685,7 @@ impl<'a> Driver<'a> {
         let s = self.sessions.get_mut(&id).expect("replaying session");
         let catchup = s.catchup.take().expect("replay boundary reached");
         s.advance_user_input_boundary();
-        s.publish_replay_end(id, callback);
+        s.publish_replay_end(id, catchup.truncated, callback);
         for input in catchup.inputs {
             match input {
                 DeferredInput::Write(bytes, user) => self.write(id, bytes, user),
@@ -830,19 +846,19 @@ impl<'a> Driver<'a> {
             } => {
                 if let Some(pending) = self.spawning.remove(&request_id) {
                     let id = u64::from(request_id);
-                    if uuid == pending.uuid && pid > 1 {
+                    if uuid == pending.uuid && pid > 1 && Instant::now() < pending.deadline {
                         let mut session = Session::new(Some(uuid), pending.screen, pending.size);
                         session.option_as_alt = pending.option_as_alt;
                         self.register(id, session);
                         self.remote.insert(uuid, id);
-                        let _ = pending.reply.send(Ok(Spawned {
+                        (pending.reply)(Ok(Spawned {
                             id,
                             uuid: *uuid.as_bytes(),
                             pid,
                             at: Instant::now(),
                         }));
                     } else {
-                        let _ = pending.reply.send(Err(SpawnError::Uncertain));
+                        (pending.reply)(Err(SpawnError::Uncertain));
                     }
                 }
             }
@@ -892,12 +908,18 @@ impl<'a> Driver<'a> {
                     return;
                 }
                 if request_id >= FIRST_INPUT_REQUEST {
-                    if let Some((uuid, released)) = self
+                    if let Some((uuid, released, user)) = self
                         .socket
                         .as_mut()
                         .and_then(|s| s.reject_input(request_id))
                     {
                         self.release_input(uuid, released);
+                        if user
+                            && let Some(id) = self.remote.get(&uuid)
+                            && let Some(session) = self.sessions.get_mut(id)
+                        {
+                            session.reject_input();
+                        }
                     }
                     return;
                 }
@@ -918,9 +940,7 @@ impl<'a> Driver<'a> {
                     s.allow_input_fallback();
                 }
                 if let Some(pending) = self.spawning.remove(&request_id) {
-                    let _ = pending
-                        .reply
-                        .send(Err(SpawnError::Rejected(spawn_error(code))));
+                    (pending.reply)(Err(SpawnError::Rejected(spawn_error(code))));
                 }
                 if let Some(pending) = self.attaching.remove(&request_id) {
                     let error = request_error(code);
@@ -950,6 +970,7 @@ impl<'a> Driver<'a> {
                             .remote
                             .get(&uuid)
                             .and_then(|id| self.sessions.get_mut(id))
+                        && !session.summary.has_user_input
                     {
                         session
                             .first_user_write_ack
@@ -1016,6 +1037,23 @@ impl<'a> Driver<'a> {
         Some(s)
     }
 
+    fn expire_spawns(&mut self, callback: &Callback) {
+        if self.spawning.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut partial = false;
+        for (request, pending) in self.spawning.extract_if(|_, p| p.deadline <= now) {
+            if let Some(socket) = &mut self.socket {
+                partial |= !socket.cancel_spawn(request);
+            }
+            (pending.reply)(Err(SpawnError::Uncertain));
+        }
+        if partial {
+            self.disconnect(callback);
+        }
+    }
+
     fn disconnect(&mut self, callback: &Callback) {
         self.reservation = None;
         if self.socket.take().is_some() {
@@ -1032,7 +1070,7 @@ impl<'a> Driver<'a> {
         }
         self.closing.clear();
         for (_, pending) in self.spawning.drain() {
-            let _ = pending.reply.send(Err(SpawnError::Uncertain));
+            (pending.reply)(Err(SpawnError::Uncertain));
         }
         for pending in mem::take(&mut self.attaching).into_values() {
             self.attach_failed(pending.kind, AttachFailure::Connection(Error::System));
@@ -1202,6 +1240,8 @@ impl<'a> Driver<'a> {
                 }
                 return Ok(());
             }
+            // Expire before accepting a late reply or writing a queued Spawn.
+            self.expire_spawns(callback);
             self.read_socket(read, callback);
             for cmd in commands.drain(..) {
                 self.command(cmd, callback);
@@ -1231,6 +1271,7 @@ impl<'a> Driver<'a> {
                 .listing
                 .values()
                 .map(|pending| pending.deadline)
+                .chain(self.spawning.values().map(|pending| pending.deadline))
                 .chain(self.closing.values().map(|(_, _, deadline)| *deadline))
                 .min();
             let mut precise = false;
@@ -1365,7 +1406,12 @@ impl<'a> Driver<'a> {
             if let Some(catchup) = &mut s.catchup {
                 catchup.inputs.push(DeferredInput::Write(bytes, user));
             } else {
-                self.queue_input(id, bytes, user, false);
+                let source = if user {
+                    InputSource::Keyboard
+                } else {
+                    InputSource::Passive
+                };
+                self.queue_input(id, bytes, source, false);
             }
         }
     }
@@ -1409,9 +1455,14 @@ impl<'a> Driver<'a> {
                 }
                 s.encoded_write(self.shared, id, reserved, bytes)
             });
-            let _ = reply.send(result.map(|bytes| self.queue_input(id, bytes, true, false)));
+            let _ = reply.send(
+                result.map(|bytes| self.queue_input(id, bytes, InputSource::Keyboard, false)),
+            );
         } else if let Ok(s) = session {
-            let user = matches!(&input, Input::Key(_) | Input::Text(_));
+            let source = match &input {
+                Input::Focus(_) => InputSource::Passive,
+                _ => InputSource::Keyboard,
+            };
             let submitted = matches!(
                 &input, Input::Key(key)
                     if key.action != 0 && !key.composing && matches!(key.key_code, 36 | 76)
@@ -1444,7 +1495,9 @@ impl<'a> Driver<'a> {
             if let Ok(bytes) =
                 s.encoded_write(self.shared, id, reserved, bytes.ok_or(Error::System))
             {
-                self.queue_input(id, bytes, user, submitted);
+                self.queue_input(id, bytes, source, submitted);
+            } else if source == InputSource::Keyboard {
+                s.reject_input();
             }
         }
     }
@@ -1456,6 +1509,12 @@ impl<'a> Driver<'a> {
         // Selection and local scrolling are still usable, but don't report
         // pointer events using partly restored modes.
         let writable = !s.write_closed && s.catchup.is_none();
+        let source = match &pointer {
+            Pointer::Mouse(mouse) if mouse.action == crate::ffi::ANYONE_MOUSE_MOTION => {
+                InputSource::Passive
+            }
+            _ => InputSource::Pointer,
+        };
         let (bytes, changed) = {
             let mut terminal = s.screen.lock().unwrap();
             match pointer {
@@ -1469,10 +1528,12 @@ impl<'a> Driver<'a> {
         }
         // EOF resets pending reservations. Local selection still works on
         // replay and retained screens after the child exits.
-        if !s.write_closed
-            && let Ok(bytes) = s.encoded_write(self.shared, id, reserved, Ok(bytes))
-        {
-            self.queue_input(id, bytes, false, false);
+        if !s.write_closed {
+            match s.encoded_write(self.shared, id, reserved, Ok(bytes)) {
+                Ok(bytes) => self.queue_input(id, bytes, source, false),
+                Err(_) if source == InputSource::Pointer => s.reject_input(),
+                Err(_) => {}
+            }
         }
     }
 
@@ -1658,10 +1719,11 @@ impl<'a> Driver<'a> {
         queue_control(&mut self.socket, request);
     }
 
-    fn queue_input(&mut self, id: u64, bytes: Vec<u8>, user: bool, enter: bool) {
+    fn queue_input(&mut self, id: u64, bytes: Vec<u8>, source: InputSource, enter: bool) {
         if bytes.is_empty() {
             return;
         }
+        let user = source == InputSource::Keyboard;
         // Keep this workspace-only hint off the 4Hz summary clock. An
         // input must never delay the next status, title or exit callback.
         if user
@@ -1699,7 +1761,7 @@ impl<'a> Driver<'a> {
             }
         }
         if let Some(socket) = &mut self.socket {
-            socket.input(uuid, bytes, first_user);
+            socket.input(uuid, bytes, source);
         }
     }
 }

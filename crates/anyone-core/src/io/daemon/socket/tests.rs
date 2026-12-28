@@ -81,9 +81,9 @@ fn shutdown_finishes_a_partially_written_input_before_explicit_close() {
     let queue = Queue::new().unwrap();
     let (mut socket, mut peer) = pair(&queue);
     let uuid = uuid(b'1');
-    socket.input(uuid, b"in-flight".to_vec(), true);
+    socket.input(uuid, b"in-flight".to_vec(), InputSource::Keyboard);
     assert!(socket.stage().unwrap());
-    socket.input(uuid, b"unsent".to_vec(), true);
+    socket.input(uuid, b"unsent".to_vec(), InputSource::Keyboard);
     // Force a partial write without relying on platform socket buffer sizes.
     socket.stream.write_all(&socket.sending[..11]).unwrap();
     socket.sent = 11;
@@ -109,14 +109,56 @@ fn shutdown_finishes_a_partially_written_input_before_explicit_close() {
 }
 
 #[test]
+fn spawn_expiry_drops_only_unsent_frames_and_requires_disconnect_after_a_prefix() {
+    let queue = Queue::new().unwrap();
+    let (mut socket, mut peer) = pair(&queue);
+    let frame = |request_id| {
+        Request::Spawn {
+            request_id,
+            uuid: uuid(b'1'),
+            argv: vec!["/bin/sh".into()],
+            cwd: "/tmp".into(),
+            env: vec![],
+            size: crate::test_support::SIZE,
+        }
+        .encode()
+        .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    socket.spawn(13, frame(13), deadline);
+    assert!(socket.stage().unwrap());
+    socket.spawn(14, frame(14), deadline);
+    socket.spawn(12, frame(12), Instant::now());
+    let keep = Request::List { request_id: 15 };
+    socket.control(keep.encode().unwrap());
+    assert!(socket.cancel_spawn(13));
+    assert!(socket.cancel_spawn(14));
+    socket.send_round(&queue, true).unwrap();
+    assert_eq!(recv_request(&mut peer), keep);
+
+    socket.spawn(16, frame(16), Instant::now());
+    assert!(socket.stage().unwrap());
+    socket.stream.write_all(&socket.sending[..3]).unwrap();
+    socket.sent = 3;
+    assert_eq!(socket.flush().unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(!socket.cancel_spawn(16));
+    socket.close(uuid(b'2'), 17);
+    socket.finish_closes(&queue);
+    drop(socket);
+    let mut bytes = Vec::new();
+    peer.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, frame(16)[..3]);
+}
+
+#[test]
 fn discarding_input_drops_a_staged_frame_without_a_written_prefix() {
     let queue = Queue::new().unwrap();
     let (mut socket, mut peer) = pair(&queue);
     let old = uuid(b'1');
     let survivor = uuid(b'2');
-    socket.input(old, b"unsent".to_vec(), true);
+    socket.input(old, b"unsent".to_vec(), InputSource::Keyboard);
     assert!(socket.stage().unwrap());
-    socket.input(survivor, b"keep".to_vec(), true);
+    socket.input(survivor, b"keep".to_vec(), InputSource::Keyboard);
     socket.discard_input(old);
     socket.send_round(&queue, true).unwrap();
     assert_eq!(
@@ -134,11 +176,14 @@ fn only_written_user_bytes_mark_input() {
     let queue = Queue::new().unwrap();
     let (mut socket, mut peer) = pair(&queue);
     let uuid = uuid(b'1');
-    socket.input(uuid, b"reply".to_vec(), false);
-    socket.input(uuid, b"key".to_vec(), true);
+    socket.input(uuid, b"reply".to_vec(), InputSource::Passive);
+    socket.input(uuid, b"click".to_vec(), InputSource::Pointer);
+    socket.input(uuid, b"key".to_vec(), InputSource::Keyboard);
     socket.send_round(&queue, true).unwrap();
     assert!(matches!(recv_request(&mut peer), Request::Input { bytes, .. } if bytes == b"reply"));
+    assert!(matches!(recv_request(&mut peer), Request::Input { bytes, .. } if bytes == b"click"));
     assert!(matches!(recv_request(&mut peer), Request::Input { bytes, .. } if bytes == b"key"));
+    assert_eq!(socket.acknowledge_input(uuid, 5), (5, false));
     assert_eq!(socket.acknowledge_input(uuid, 5), (5, false));
     assert_eq!(socket.acknowledge_input(uuid, 1), (1, true));
     socket.discard_input(uuid);

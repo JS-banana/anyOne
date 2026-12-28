@@ -30,16 +30,21 @@ struct SubcallDrawerControllerTests {
     replies[1](.failure(.stopped))
     #expect(stops() == 1)
 
+    // Enqueue a marker after the 100 ms retry on the same queue. Other suites
+    // can keep the main actor busy past a wall-clock polling deadline.
+    func waitPastRetry() async {
+      await withCheckedContinuation { done in
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) { done.resume() }
+      }
+    }
+
     // A busy queue retries the stop for the current subscription only.
     replies[2](.failure(busy))
-    // Other suites can hold the main thread for seconds; this only waits for the retry.
-    try await poll(until: { stops() == 2 }, timeout: .seconds(10))
+    await waitPastRetry()
+    try #require(stops() == 2 && replies.count == 4)
     replies[3](.failure(busy))
     controller.followLog(.stderr)
-    // The main queue runs the dropped retry before this later marker.
-    var observed = false
-    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) { observed = true }
-    try await poll(until: { observed }, timeout: .seconds(10))
+    await waitPastRetry()
     withExtendedLifetime(controller) {
       #expect(stops() == 2 && commands.count == 5)
     }

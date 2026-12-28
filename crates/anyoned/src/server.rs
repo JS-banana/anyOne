@@ -21,7 +21,9 @@ use self::{
 };
 use crate::{
     protocol::{self, ErrorCode, MAX_DATA, MAX_RESTORE, Message, Request, Uuid},
-    pty::{CLOSE_GRACE, Pty, SpawnCommand, SpawnError, child_reaped, reap_after_service},
+    pty::{
+        CLOSE_GRACE, PendingPty, Pty, SpawnCommand, SpawnError, child_reaped, reap_after_service,
+    },
     ring::CAPACITY,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -92,6 +94,17 @@ pub fn run(config: Config<'_>, stop: Option<&Stop>) -> io::Result<()> {
     Server::open(config)?.serve(stop)
 }
 
+struct PendingSpawn {
+    id: usize,
+    owner: usize,
+    request_id: u32,
+    size: protocol::Size,
+    pty: PendingPty,
+    ready: bool,
+    failed: Option<io::Error>,
+    cancelled: bool,
+}
+
 /// A bound endpoint that has not yet started serving clients.
 pub struct Server {
     queue: Arc<Queue>,
@@ -100,6 +113,7 @@ pub struct Server {
     close_grace: Duration,
     ring_capacity: usize,
     clients: HashMap<usize, Client>,
+    spawning: HashMap<Uuid, PendingSpawn>,
     sessions: BTreeMap<Uuid, Session>,
     session_ids: HashMap<usize, Uuid>,
     // Uncommitted retirements retain their entire PTY ring. A lost reply
@@ -150,6 +164,7 @@ impl Server {
             close_grace: config.close_grace,
             ring_capacity: config.ring_capacity,
             clients: HashMap::new(),
+            spawning: HashMap::new(),
             sessions: BTreeMap::new(),
             session_ids: HashMap::new(),
             reservations: HashMap::new(),
@@ -238,16 +253,16 @@ impl Server {
                         libc::EVFILT_WRITE => writes.push(id),
                         _ => (),
                     }
-                } else if let Some(s) = self
-                    .session_ids
-                    .get(&id)
-                    .and_then(|uuid| self.sessions.get_mut(uuid))
-                {
-                    match ev.filter {
-                        libc::EVFILT_READ => s.read_ready = true,
-                        libc::EVFILT_WRITE => s.write_ready = true,
-                        libc::EVFILT_PROC => s.note_exit(Instant::now()),
-                        _ => (),
+                } else if let Some(uuid) = self.session_ids.get(&id) {
+                    if let Some(s) = self.sessions.get_mut(uuid) {
+                        match ev.filter {
+                            libc::EVFILT_READ => s.read_ready = true,
+                            libc::EVFILT_WRITE => s.write_ready = true,
+                            libc::EVFILT_PROC => s.note_exit(Instant::now()),
+                            _ => (),
+                        }
+                    } else if let Some(pending) = self.spawning.get_mut(uuid) {
+                        pending.ready = true;
                     }
                 }
             }
@@ -264,7 +279,8 @@ impl Server {
             if self.stopping {
                 self.begin_stop(now);
             }
-            deadline = self.service_sessions(&mut buf, now);
+            deadline = self.service_spawns(now);
+            deadline = earlier(deadline, self.service_sessions(&mut buf, now));
             let send_now = Instant::now();
             for (&id, client) in &mut self.clients {
                 // Try newly queued output in this round. Only wait for
@@ -303,7 +319,10 @@ impl Server {
                     return;
                 }
                 deadline = earlier(deadline, self.shutdown_reply.map(|(_, due)| due));
-            } else if !self.clients.is_empty() || self.sessions.values().any(|s| !s.root_reaped()) {
+            } else if !self.clients.is_empty()
+                || !self.spawning.is_empty()
+                || self.sessions.values().any(|s| !s.root_reaped())
+            {
                 // Clients or a live root already keep us alive. Wait for a
                 // disconnect or NOTE_EXIT instead of probing orphan groups.
                 idle_since = None;
@@ -468,6 +487,101 @@ impl Server {
                 s.owner = None;
             }
         }
+    }
+
+    fn spawn_error(&mut self, error: SpawnError) -> ErrorCode {
+        match error {
+            SpawnError::Invalid => ErrorCode::InvalidArgument,
+            SpawnError::System(_) => ErrorCode::System,
+            SpawnError::PendingReap { pid, .. } => {
+                self.reap_only.push(pid);
+                ErrorCode::System
+            }
+        }
+    }
+
+    fn service_spawns(&mut self, now: Instant) -> Option<Instant> {
+        let mut deadline = None;
+        let mut completed = Vec::new();
+        for (&uuid, start) in &mut self.spawning {
+            if self.stopping || start.cancelled {
+                completed.push((uuid, Err(io::ErrorKind::Interrupted.into())));
+                continue;
+            }
+            if let Some(error) = start.failed.take() {
+                if start.pty.waitable() || now >= start.pty.deadline {
+                    completed.push((uuid, Err(error)));
+                    continue;
+                }
+                start.failed = Some(error);
+            } else if std::mem::take(&mut start.ready) || now >= start.pty.deadline {
+                match start.pty.ready() {
+                    Ok(false) => (),
+                    // The child writes errno just before _exit. Keep the UUID
+                    // reserved until it can be reaped, without sleeping here.
+                    Err(error) if now < start.pty.deadline && !start.pty.waitable() => {
+                        start.failed = Some(error);
+                    }
+                    result => {
+                        completed.push((uuid, result));
+                        continue;
+                    }
+                }
+            }
+            if start.failed.is_some() {
+                deadline = earlier(deadline, Some(now + Duration::from_millis(1)));
+            }
+            deadline = earlier(deadline, Some(start.pty.deadline));
+        }
+        for (uuid, result) in completed {
+            // Only the service thread owns these records. The pipe watch
+            // goes away with the fd before the PTY master takes over.
+            let Some(start) = self.spawning.remove(&uuid) else {
+                continue;
+            };
+            let request_id = start.request_id;
+            let session = match result {
+                Ok(_) => Session::new(
+                    start.id,
+                    start.pty.finish(),
+                    start.size,
+                    &self.queue,
+                    self.close_grace,
+                    self.ring_capacity,
+                    &mut self.reap_only,
+                )
+                .map_err(|_| ErrorCode::System),
+                Err(error) => Err(self.spawn_error(start.pty.abort(error))),
+            };
+            // A successful launch survives a lost acknowledgement. A new
+            // client can discover it by UUID without inheriting ownership.
+            let owner = self.clients.get_mut(&start.owner);
+            match session {
+                Ok(mut session) => {
+                    if let Some(client) = owner {
+                        session.owner = Some(start.owner);
+                        client.attach(uuid, 0);
+                        client.enqueue(Message::Spawned {
+                            request_id,
+                            uuid,
+                            pid: session.pty.pid(),
+                        });
+                    }
+                    self.sessions.insert(uuid, session);
+                }
+                Err(code) => {
+                    self.session_ids.remove(&start.id);
+                    if let Some(client) = owner {
+                        client.enqueue(Message::Error {
+                            request_id,
+                            code,
+                            message: error_text(code).into(),
+                        });
+                    }
+                }
+            }
+        }
+        deadline
     }
 
     fn service_sessions(&mut self, buf: &mut [u8], now: Instant) -> Option<Instant> {
@@ -642,7 +756,8 @@ impl Server {
                     .sessions
                     .values_mut()
                     .filter_map(|s| s.alive().then_some(()))
-                    .count() as u32;
+                    .count() as u32
+                    + self.spawning.len() as u32;
                 Ok(Some(Message::Hello {
                     request_id,
                     protocol: protocol::VERSION,
@@ -660,7 +775,10 @@ impl Server {
                 return;
             }
             (Request::Shutdown { .. }, _) => {
-                if !self.reservations.is_empty() || self.sessions.values_mut().any(Session::alive) {
+                if !self.spawning.is_empty()
+                    || !self.reservations.is_empty()
+                    || self.sessions.values_mut().any(Session::alive)
+                {
                     Err(ErrorCode::Busy)
                 } else {
                     self.stopping = true;
@@ -698,7 +816,7 @@ impl Server {
                 size,
                 ..
             } => {
-                if self.sessions.contains_key(&uuid) {
+                if self.sessions.contains_key(&uuid) || self.spawning.contains_key(&uuid) {
                     return Err(ErrorCode::AlreadyExists);
                 }
                 if !pty_size(size).valid() {
@@ -709,42 +827,39 @@ impl Server {
                 let command = SpawnCommand::prepare(&argv, Path::new(&cwd))
                     .ok_or(ErrorCode::InvalidArgument)?;
                 let session_id = self.allocate_id().map_err(|_| ErrorCode::System)?;
-                let spawn = || Pty::spawn(command, pty_size(size), &vars);
+                let spawn = || Pty::begin_spawn(command, pty_size(size), &vars);
                 #[cfg(test)]
                 let pty = self.spawn_fault.take().map_or_else(spawn, Err);
                 #[cfg(not(test))]
                 let pty = spawn();
-                let pty = pty.map_err(|error| match error {
-                    SpawnError::Invalid => ErrorCode::InvalidArgument,
-                    SpawnError::System(_) => ErrorCode::System,
-                    SpawnError::PendingReap { pid, .. } => {
-                        self.reap_only.push(pid);
-                        ErrorCode::System
-                    }
-                })?;
-                let pid = pty.pid();
-                let mut s = Session::new(
+                let pty = pty.map_err(|error| self.spawn_error(error))?;
+                if let Err(error) = self.queue.watch(
+                    pty.fd() as usize,
                     session_id,
-                    pty,
-                    size,
-                    &self.queue,
-                    self.close_grace,
-                    self.ring_capacity,
-                    &mut self.reap_only,
-                )
-                .map_err(|_| ErrorCode::System)?;
-                s.owner = Some(id);
+                    libc::EVFILT_READ,
+                    libc::EV_ADD | libc::EV_CLEAR,
+                    0,
+                ) {
+                    return Err(self.spawn_error(pty.abort(error)));
+                }
                 self.session_ids.insert(session_id, uuid);
-                self.sessions.insert(uuid, s);
-                client.attach(uuid, 0);
-                return Ok(Some(Message::Spawned {
-                    request_id,
+                self.spawning.insert(
                     uuid,
-                    pid,
-                }));
+                    PendingSpawn {
+                        id: session_id,
+                        owner: id,
+                        request_id,
+                        size,
+                        pty,
+                        ready: true,
+                        failed: None,
+                        cancelled: false,
+                    },
+                );
+                return Ok(None);
             }
             Request::Attach { uuid, from, .. } => {
-                if self.reservations.contains_key(&uuid) {
+                if self.spawning.contains_key(&uuid) || self.reservations.contains_key(&uuid) {
                     return Err(ErrorCode::Busy);
                 }
                 let s = self
@@ -832,7 +947,11 @@ impl Server {
                 if self.reservations.contains_key(&uuid) {
                     return Err(ErrorCode::Busy);
                 }
-                self.session(uuid)?.start_close(Instant::now());
+                if let Some(start) = self.spawning.get_mut(&uuid) {
+                    start.cancelled = true;
+                } else {
+                    self.session(uuid)?.start_close(Instant::now());
+                }
             }
             Request::ResolveExited {
                 reservation,
@@ -851,6 +970,11 @@ impl Server {
                 });
             }
             Request::List { .. } | Request::ReserveExited { .. } => {
+                // Protocol v1 has no pending row. Never let a partial List
+                // authorize another spawn, adoption or archive.
+                if !self.spawning.is_empty() {
+                    return Err(ErrorCode::Busy);
+                }
                 // Validate the entire batch on the PTY owner thread. A busy
                 // target leaves *all* rings intact. Missing UUIDs are already
                 // released and make retry after a lost reply idempotent.

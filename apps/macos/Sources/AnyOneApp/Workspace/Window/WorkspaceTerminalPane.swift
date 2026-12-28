@@ -1,13 +1,23 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 @MainActor
 final class WorkspaceTerminalPane: ThemePane {
   private let content = TerminalContent()
+  var onTerminalFocus: (() -> Void)?
   private let stack = NSStackView()
   private var endHost: NSHostingView<AgentEndView>?
   var onEndAction: ((WorkspaceSnapshot.FinishedRun, AgentEnd.Action) -> Void)?
   var agentEnd: AgentEnd? { endHost?.rootView.end }
+
+  var exitMessageVisible: Bool {
+    // An exited shell whose screen is no longer retained shows its reason
+    // in the banner. Only agent sessions have a dedicated end page.
+    let message: NSView = endHost ?? banner
+    return message.window != nil && !message.isHiddenOrHasHiddenAncestor
+      && !message.visibleRect.isEmpty
+  }
 
   func containsEndControl(_ responder: NSResponder?) -> Bool {
     guard let endHost, let view = responder as? NSView else { return false }
@@ -17,11 +27,14 @@ final class WorkspaceTerminalPane: ThemePane {
   private let message = NSTextField(wrappingLabelWithString: "")
   private let close = NSButton(title: "", target: nil, action: nil)
   private let recover = NSButton(title: "恢复", target: nil, action: nil)
+  private let dismiss = NSButton(title: "知道了", target: nil, action: nil)
+  private var dismissedReplays: [UInt64: String] = [:]
   private let banner = NSStackView()
+  private let bannerLine = ThemePane(DesignTokens.Stroke.hairline)
   private var currentNotice: WorkspacePresentation.Banner?
 
   init() {
-    super.init(Theme.surface)
+    super.init(DesignTokens.Surface.canvas)
 
     let icon = NSImageView(
       image: NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)!)
@@ -35,13 +48,25 @@ final class WorkspaceTerminalPane: ThemePane {
     close.controlSize = .small
     recover.bezelStyle = .rounded
     recover.controlSize = .small
+    dismiss.controlSize = .small
+    dismiss.bezelStyle = .rounded
+    dismiss.target = self
+    dismiss.action = #selector(dismissReplay)
     banner.orientation = .horizontal
     banner.spacing = 8
     banner.alignment = .centerY
     banner.edgeInsets = NSEdgeInsets(top: 4, left: 12, bottom: 4, right: 12)
     banner.wantsLayer = true
     refreshBanner()
-    for view in [icon, message, close, recover] { banner.addArrangedSubview(view) }
+    for view in [icon, message, close, recover, dismiss] { banner.addArrangedSubview(view) }
+    bannerLine.translatesAutoresizingMaskIntoConstraints = false
+    banner.addSubview(bannerLine)
+    NSLayoutConstraint.activate([
+      bannerLine.leadingAnchor.constraint(equalTo: banner.leadingAnchor),
+      bannerLine.trailingAnchor.constraint(equalTo: banner.trailingAnchor),
+      bannerLine.bottomAnchor.constraint(equalTo: banner.bottomAnchor),
+      bannerLine.heightAnchor.constraint(equalToConstant: 0.5),
+    ])
     banner.isHidden = true
 
     stack.addArrangedSubview(banner)
@@ -83,7 +108,10 @@ final class WorkspaceTerminalPane: ThemePane {
     }
     if let terminal = view as? TerminalView {
       content.terminal = terminal
-      terminal.onBecomeFirstResponder = { [weak content] in content?.revealCoveredInput() }
+      terminal.onBecomeFirstResponder = { [weak self] in
+        self?.onTerminalFocus?()
+        self?.content.revealCoveredInput()
+      }
     }
     NSLayoutConstraint.activate([
       view.leadingAnchor.constraint(equalTo: content.leadingAnchor),
@@ -109,8 +137,8 @@ final class WorkspaceTerminalPane: ThemePane {
     host.translatesAutoresizingMaskIntoConstraints = false
     if end.showsPage {
       host.sizingOptions = []
-      content.addSubview(
-        host, positioned: content.drawer == nil ? .above : .below, relativeTo: content.drawer)
+      let cover: NSView? = content.filePreview ?? content.drawer
+      content.addSubview(host, positioned: cover == nil ? .above : .below, relativeTo: cover)
       NSLayoutConstraint.activate([
         host.topAnchor.constraint(equalTo: content.topAnchor),
         host.bottomAnchor.constraint(equalTo: content.bottomAnchor),
@@ -126,26 +154,55 @@ final class WorkspaceTerminalPane: ThemePane {
     }
   }
 
-  func showDrawer(_ drawer: WorkspaceSubcallDrawer?) {
+  func showDrawer(_ drawer: WorkspaceSubcallDrawer?, animated: Bool = false) {
     let opening = content.drawer == nil
+    // Input resumes immediately. Even beside the terminal, a snapshot could
+    // cover the next cursor position as soon as the PTY produces output.
+    content.drawer?.layer?.removeAnimation(forKey: "subcall.arrival")
     content.drawer?.removeFromSuperview()
     content.drawer = drawer
     if let drawer { content.addSubview(drawer, positioned: .above, relativeTo: nil) }
     content.needsLayout = true
     layoutSubtreeIfNeeded()
-    guard opening, let layer = drawer?.layer, window?.isVisible == true,
-      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+    if animated && opening { animateArrival(of: drawer, key: "subcall.arrival") }
+  }
+
+  private func animateArrival(of view: NSView?, key: String) {
+    guard let layer = view?.layer, window?.isVisible == true, !MotionTokens.reduceMotion
     else { return }
     // Only animate the overlay. Leave the terminal surface and PTY size alone.
-    let arrival = CABasicAnimation(keyPath: "transform.translation.x")
-    arrival.fromValue = 12
-    arrival.toValue = 0
-    arrival.duration = 0.18
-    arrival.timingFunction = CAMediaTimingFunction(name: .easeOut)
-    layer.add(arrival, forKey: "subcall.arrival")
+    let slide = CABasicAnimation(keyPath: "transform.translation.x")
+    slide.fromValue = 16
+    slide.toValue = 0
+    let fade = CABasicAnimation(keyPath: "opacity")
+    fade.fromValue = 0.0
+    fade.toValue = 1.0
+    let arrival = CAAnimationGroup()
+    arrival.animations = [slide, fade]
+    arrival.duration = MotionTokens.duration(.panel)
+    arrival.timingFunction = MotionTokens.timingFunction(.panel)
+    arrival.preferredFrameRateRange = MotionTokens.interactiveFrameRate
+    layer.add(arrival, forKey: key)
+  }
+
+  func showFile(_ view: WorkspaceFilePreviewView?, expanded: Bool = false, animated: Bool = false) {
+    let opening = content.filePreview == nil
+    if content.filePreview !== view {
+      content.filePreview?.layer?.removeAnimation(forKey: "file.arrival")
+      content.filePreview?.removeFromSuperview()
+      content.filePreview = view
+      if let view { content.addSubview(view, positioned: .above, relativeTo: nil) }
+    }
+    content.expanded = expanded
+    view?.setExpanded(expanded)
+    content.needsLayout = true
+    layoutSubtreeIfNeeded()
+    if animated && opening { animateArrival(of: view, key: "file.arrival") }
   }
 
   func canShowAutomatically(cursor: CGRect?) -> Bool {
+    guard content.filePreview == nil else { return false }
     let remaining = content.bounds.width - content.drawerWidth
     guard remaining >= WorkspaceSubcallDrawer.minimumWidth else { return false }
     return cursor.map { $0.maxX + 8 <= remaining } ?? true
@@ -161,7 +218,20 @@ final class WorkspaceTerminalPane: ThemePane {
     recover.action = action
   }
 
-  func show(_ notice: WorkspacePresentation.Banner?) {
+  @objc private func dismissReplay() {
+    guard let notice = currentNotice, let id = notice.replayCoreID else { return }
+    dismissedReplays[id] = notice.text
+    show(nil)
+  }
+
+  func retainReplayDismissals(in sessions: [WorkspaceSnapshot.Session]) {
+    guard !dismissedReplays.isEmpty else { return }
+    dismissedReplays = dismissedReplays.filter { id, _ in sessions.contains { $0.coreID == id } }
+  }
+
+  func show(_ bannerNotice: WorkspacePresentation.Banner?) {
+    var notice = bannerNotice
+    if let id = notice?.replayCoreID, dismissedReplays[id] == notice?.text { notice = nil }
     guard currentNotice != notice else { return }
     currentNotice = notice
     message.stringValue = notice?.text ?? ""
@@ -175,8 +245,9 @@ final class WorkspaceTerminalPane: ThemePane {
       case .confirm(let running): close.toolTip = "仍有 \(running) 个子调用在运行，关闭前需要确认"
       }
     }
-    recover.isHidden = notice?.canRecover != true
-    recover.title = notice?.recoveryConfirmation == true ? "仍然恢复" : "恢复"
+    recover.isHidden = notice?.recovery == nil
+    dismiss.isHidden = notice?.replayCoreID == nil
+    recover.title = notice?.recovery?.rawValue ?? ""
     banner.isHidden = notice == nil
   }
 }
@@ -185,6 +256,8 @@ final class WorkspaceTerminalPane: ThemePane {
 // Position the overlay in the content view, using its current bounds.
 private final class TerminalContent: NSView {
   var drawer: WorkspaceSubcallDrawer?
+  var filePreview: WorkspaceFilePreviewView?
+  var expanded = false
   weak var terminal: TerminalView?
 
   var drawerWidth: CGFloat {
@@ -195,6 +268,15 @@ private final class TerminalContent: NSView {
 
   override func layout() {
     super.layout()
+    if let filePreview, !bounds.isEmpty {
+      // A temporary reader covers the PTY instead of changing its grid.
+      let side = max(380, (bounds.width * 0.48).rounded())
+      let width = expanded || bounds.width - side < 240 ? bounds.width : side
+      filePreview.frame = NSRect(
+        x: bounds.maxX - width, y: bounds.minY, width: width, height: bounds.height)
+      terminal?.coveredByDetails = width == bounds.width
+      return
+    }
     guard let drawer, !bounds.isEmpty else {
       drawer?.isHidden = true
       terminal?.coveredByDetails = false

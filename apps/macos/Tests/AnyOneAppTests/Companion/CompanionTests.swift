@@ -30,7 +30,8 @@ struct CompanionTests {
 
   @Test func noticesShowOnlyAllowedLabelsAndAreBoundToTheOriginalAttachment() throws {
     let done = row(a, AnyoneReady.rawValue, unread: true)
-    let waiting = row(b, AnyoneWaitingPermission.rawValue, core: 20)
+    var waiting = row(b, AnyoneWaitingPermission.rawValue, core: 20)
+    waiting.runUS = 101
     let batch = snapshot([done, waiting])
     let now = Date()
     let notice = try #require(CompanionNotice(.waiting(b), in: batch, now: now))
@@ -39,8 +40,18 @@ struct CompanionTests {
     let finished = try #require(CompanionNotice(.finished(a, 720), in: batch, now: now))
     #expect(finished.message == "pi 已完成 · 12 分钟" && finished.pose == .finished)
     #expect(CompanionNotice(.finished(a, 720), in: snapshot([done], focused: a), now: now) == nil)
-    let replaced = row(b, AnyoneWaitingPermission.rawValue, core: 21)
+    #expect(notice.target == .init(session: b, runUS: 101, subcall: nil))
+    var stalled = batch
+    stalled.subcallsBySession[b] = [
+      .make(id: 7, session: b, warning: AnyoneSubcallWarningWaitingStdin.rawValue)
+    ]
+    let child = try #require(CompanionNotice(.stalled(b, 7), in: stalled, now: now))
+    #expect(child.target == .init(session: b, runUS: 101, subcall: 7))
+    var replaced = row(b, AnyoneWaitingPermission.rawValue, core: 21)
+    replaced.runUS = waiting.runUS
     #expect(CompanionNotice(.waiting(b), in: snapshot([replaced]), now: now) != notice)
+    waiting.runUS += 1
+    #expect(CompanionNotice(.waiting(b), in: snapshot([waiting]), now: now) != notice)
     let invalid = row(b, AnyoneWaitingAuth.rawValue, agent: "do not display /path")
     #expect(CompanionNotice(.waiting(b), in: snapshot([invalid]), now: now) == nil)
     let pending = WorkspaceSidebarContent(snapshot: snapshot([done]))
@@ -70,13 +81,44 @@ struct CompanionTests {
     #expect(main.selection == b)
   }
 
+  @Test(arguments: [true, false])
+  func projectPointExpandsWithoutChangingInputOrLaunchTarget(selected: Bool) throws {
+    _ = NSApplication.shared
+    let input = TerminalView(argv: [])
+    let main = MainWindow(
+      size: .init(width: 800, height: 560), terminal: input, instance: .isolated(42))
+    defer { main.window.close() }
+    let source = WorkspaceSnapshot.make(
+      projects: [.init(id: 1, name: "A", root: "/tmp/A"), .init(id: 2, name: "B", root: "/tmp/B")],
+      sessions: [
+        row(a, AnyoneRunning.rawValue),
+        .make(
+          id: b, projectID: 2, cwd: "/tmp/B", lifecycle: AnyoneReady.rawValue,
+          unread: true, coreID: 20),
+      ], focused: selected ? a : nil)
+    main.showSnapshot(source, selected: source.focused, collapsed: [2], now: Date(), preview: nil)
+    main.projectContext = 1
+    try #require(main.window.makeFirstResponder(input))
+    try #require(main.visibleSessionIDs == [a])
+    let revision = main.selectionRevision
+    let point = try #require(main.sidebarState.content.bridge.last)
+    main.visitBridge(point)
+    #expect(main.visibleSessionIDs == [a, b])
+    #expect(main.window.firstResponder === input)
+    #expect(main.selection == source.focused && main.selectionRevision == revision)
+    #expect(main.currentProject?.id == 1 && main.projectContext == 1)
+    #expect(main.sidebarState.content.activity.completed == [b])
+    #expect(main.returnSession == nil)
+  }
+
   @Test func jumpLeavesAnInProgressCompositionAndSelectionAlone() throws {
     _ = NSApplication.shared
     let input = TerminalView(argv: [])
     let main = MainWindow(size: NSSize(width: 800, height: 540), terminal: input)
     defer { main.window.close() }
-    let source = snapshot(
-      [row(a, AnyoneReady.rawValue), row(b, AnyoneWaitingQuestion.rawValue, core: 20)], focused: a)
+    var waiting = row(b, AnyoneWaitingQuestion.rawValue, core: 20)
+    waiting.runUS = 101
+    let source = snapshot([row(a, AnyoneReady.rawValue), waiting], focused: a)
     main.showSnapshot(source, selected: a, collapsed: [], now: Date(), preview: nil)
     #expect(main.nextActivity == b)
     input.setMarkedText(
@@ -84,10 +126,11 @@ struct CompanionTests {
     try #require(input.hasMarkedText())
     let revision = main.selectionRevision
     let members = WorkspaceSidebarContent(snapshot: source).bridge
-    let other = try #require(BridgePoint.group(members, capacity: 12).last)
+    let other = try #require(members.last)
     main.visitBridge(other)
     main.jumpToActivity(.waiting)
     main.visitActivity(b)
+    #expect(!main.revealNotification(.init(session: b, runUS: waiting.runUS, subcall: nil)))
     main.performCompanionAction(.waiting)
     main.performCompanionAction(.locate)
     #expect(main.selection == a && input.hasMarkedText())
@@ -108,11 +151,11 @@ struct CompanionTests {
     #expect(activity.completed == [a])
     #expect(activity.badges.map(\.label) == ["1 未读", "1 运行中"] && activity.next == a)
     let sidebar = WorkspaceSidebarContent(snapshot: result, collapsed: [1])
-    #expect(sidebar.groups[0].foldedActivity?.label == "1 未读")
-    #expect(sidebar.activityItems.map(\.id) == [a])
-    #expect(sidebar.activityItems.first?.detail == "已完成 · 未读")
+    #expect(BridgePoint(sidebar.groups[0]).status == .completed)
+    #expect(sidebar.activityItems().map(\.id) == [a])
+    #expect(sidebar.activityItems().first?.detail == "本轮结束 · 1 个子调用运行中")
     #expect(sidebar.groups.first?.sessions.first?.status.text == "已完成 · 未读")
-    #expect(sidebar.bridge.first?.name.contains("已完成 · 未读") == true)
+    #expect(sidebar.bridge.first?.detail == "1 个结果未读")
     let cue = CompanionNotice(.finished(a, 130), in: result, now: Date())?.cue
     #expect(cue?.id == a && cue?.mood == .finished)
   }
@@ -137,6 +180,8 @@ struct CompanionTests {
     main.jumpToActivity(.completed)
     #expect(main.selection == unread.id)
     main.jumpToActivity()
+    #expect(main.selection == b)
+    main.jumpToActivity(.waiting)
     #expect(main.selection == a)
     main.updateWorkspace(snapshot([waiting, row(b, AnyoneReady.rawValue, core: 20)]))
     let revision = main.selectionRevision
@@ -145,42 +190,250 @@ struct CompanionTests {
     #expect(main.selection == a && main.selectionRevision == revision)
   }
 
+  @Test func activityCyclesAcrossKindsAndManualSidebarSelectionForgetsTheOrigin() throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 900, height: 600), instance: .isolated(52))
+    defer { main.window.close() }
+    let log = row(a, AnyoneReady.rawValue, agent: "shell")
+    let request = row(b, AnyoneWaitingPermission.rawValue, core: 11)
+    let unread = row(UUID(), AnyoneReady.rawValue, core: 12, unread: true)
+    let running = row(UUID(), AnyoneRunning.rawValue, core: 13)
+    let source = snapshot([log, running, request, unread], focused: a)
+    main.showSnapshot(source, selected: a, collapsed: [1], now: Date(), preview: nil)
+    for expected in [request.id, unread.id, running.id, request.id] {
+      main.jumpToActivity()
+      #expect(main.selection == expected)
+      #expect(main.returnSession?.id == a)
+    }
+    main.sidebarHost.rootView.selectSession(running.id)
+    #expect(main.selection == running.id)
+    #expect(main.returnSession == nil)
+    main.updateWorkspace(snapshot([running]))
+    let revision = main.selectionRevision
+    main.jumpToActivity()
+    #expect(main.selectionRevision == revision)
+  }
+
+  @Test func openActivityListPinsMembershipAndRejectsAnotherRunWithTheSameID() throws {
+    _ = NSApplication.shared
+    let first = row(a, AnyoneWaitingPermission.rawValue, core: 3)
+    let second = row(b, AnyoneRunning.rawValue, core: 4)
+    let incoming = row(UUID(), AnyoneWaitingQuestion.rawValue, core: 5)
+    let initial = WorkspaceSidebarContent(snapshot: snapshot([first, second]))
+    var view = WorkspaceActivityView(initial)
+    let changed = WorkspaceSidebarContent(
+      snapshot: snapshot([
+        incoming, row(b, AnyoneWaitingAuth.rawValue, core: 4),
+        row(a, AnyoneRunning.rawValue, core: 3),
+      ]))
+    view.receive(changed.activityItems(), selected: nil)
+    #expect(view.items.map(\.id) == [a, b])
+    #expect(view.items.first?.detail == "运行中")
+    #expect(view.cursor == a)
+    let replacement = WorkspaceSidebarContent(
+      snapshot: snapshot([
+        row(a, AnyoneWaitingPermission.rawValue, core: 33), second,
+      ]))
+    view.receive(replacement.activityItems(), selected: nil)
+    #expect(view.cursor == nil)
+    #expect(view.items.map(\.available) == [false, true])
+    view.receive(initial.activityItems(), selected: nil)
+    #expect(view.items.map(\.available) == [false, true])
+    view.move(by: 1)
+    #expect(view.cursor == b)
+    let owner = WorkspaceWindow(
+      contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+    owner.isReleasedWhenClosed = false
+    defer { owner.close() }
+    var pending = row(a, AnyoneWaitingPermission.rawValue, core: nil)
+    pending.runUS = 101
+    var reconnecting = WorkspaceActivityView(WorkspaceSidebarContent(snapshot: snapshot([pending])))
+    pending.runUS += 1
+    reconnecting.receive(
+      WorkspaceSidebarContent(snapshot: snapshot([pending])).activityItems(), selected: nil)
+    #expect(reconnecting.items.first?.available == false)
+
+    let panel = WorkspaceActivityPopover(content: initial, owner: owner)
+    var visited: [UUID] = []
+    panel.onVisit = { visited.append($0) }
+    panel.receive(replacement)
+    #expect(try panel.handle(key(36)))
+    #expect(visited.isEmpty)
+  }
+
+  @Test func activityCombinesExplicitErrorsWarningsAndOverlappingWorkOncePerParent() {
+    let request = row(a, AnyoneWaitingQuestion.rawValue)
+    let warning = row(b, AnyoneRunning.rawValue, core: 20)
+    let running = row(UUID(), AnyoneRunning.rawValue, core: 30)
+    let error = row(UUID(), AnyoneError.rawValue, core: 40, unread: true)
+    var exited = WorkspaceSnapshot.Session.make(
+      lifecycle: AnyoneError.rawValue, unread: true, exitCode: 7)
+    exited.finishedRunUS = 123
+    var unread = row(UUID(), AnyoneReady.rawValue, core: 50, unread: true)
+    unread.extraRunningSubcalls = 1
+    let anotherUnread = row(UUID(), AnyoneReady.rawValue, core: 60, unread: true)
+    var source = snapshot([running, warning, exited, unread, error, request, anotherUnread])
+    source.subcallsBySession[b] = (1...3).map { id in
+      .make(id: UInt64(id), session: b, warning: AnyoneSubcallWarningWaitingStdin.rawValue)
+    }
+    let content = WorkspaceSidebarContent(snapshot: source, collapsed: [1])
+    #expect(content.activity.waiting == [a, exited.id, error.id, b])
+    #expect(content.activity.completed == [unread.id, anotherUnread.id])
+    #expect(content.activity.working == [running.id, b, unread.id])
+    let items = content.activityItems()
+    #expect(
+      items.map(\.id) == [a, exited.id, error.id, b, unread.id, anotherUnread.id, running.id])
+    #expect(items.first { $0.id == exited.id }?.detail.contains("已退出") == true)
+    #expect(items.first { $0.id == error.id }?.detail.contains("运行中报错") == true)
+    #expect(items.first { $0.id == b }?.detail.contains("3 条") == true)
+    #expect(items.first { $0.id == unread.id }?.detail.contains("1 个子调用运行中") == true)
+  }
+
+  @Test func readErrorsKeepTheirReasonButOnlyCliSignalsCanClearARequest() throws {
+    let viewed = WorkspaceSnapshot.Session.make(
+      id: a, lifecycle: AnyoneError.rawValue, unread: false, exitCode: 7)
+    let waiting = row(b, AnyoneWaitingPermission.rawValue, unread: false)
+    let errors = WorkspaceSidebarContent(snapshot: snapshot([viewed]), collapsed: [1])
+    #expect(errors.activity.waiting.isEmpty && errors.bridge.first?.status == .quiet)
+    let detail = try #require(errors.groups.first?.sessions.first?.errorDetail)
+    #expect(detail.contains("退出码 7"))
+    let combined = WorkspaceSidebarContent(snapshot: snapshot([viewed, waiting]), collapsed: [1])
+    #expect(combined.activity.waiting == [b] && combined.bridge.first?.status == .waiting)
+  }
+
+  @Test func staleWarningCannotRedirectTheListOrWelcomePageToANewChild() throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 820, height: 560), instance: .isolated(51))
+    defer { main.window.close() }
+    main.projectContext = 1
+    var source = snapshot([row(a, AnyoneRunning.rawValue)])
+    source.subcallsBySession[a] = [
+      .make(id: 1, session: a, warning: AnyoneSubcallWarningWaitingStdin.rawValue)
+    ]
+    main.showSnapshot(source, selected: nil, collapsed: [1], now: Date(), preview: nil)
+    let welcome = try #require(panel(NSHostingView<WorkspaceWelcome>.self, in: main))
+    let old = try #require(welcome.rootView.project?.attention.first)
+    let list = WorkspaceActivityPopover(content: main.sidebarState.content, owner: main.window)
+    source.subcallsBySession[a] = [
+      .make(id: 2, session: a, warning: AnyoneSubcallWarningWaitingStdin.rawValue)
+    ]
+    main.updateWorkspace(source)
+    list.receive(main.sidebarState.content)
+    #expect(list.item(a) == nil)
+    welcome.rootView.openSession(old)
+    #expect(main.subcallDrawer == nil && main.selection == nil)
+    let current = try #require(welcome.rootView.project?.attention.first)
+    welcome.rootView.openSession(current)
+    #expect(main.subcallDrawer?.call.id == 2 && main.selection == nil)
+  }
+
+  @Test func retainedExitIdentityCannotBeReplacedWhileReturnOrActivityListIsOpen() throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 820, height: 560), instance: .isolated(51))
+    defer { main.window.close() }
+    var ended = WorkspaceSnapshot.Session.make(
+      id: a, lifecycle: AnyoneError.rawValue, unread: true, exitCode: 7)
+    ended.finishedRunUS = 1_000
+    let request = row(b, AnyoneWaitingAuth.rawValue)
+    let source = snapshot([ended, request])
+    main.showSnapshot(source, selected: a, collapsed: [], now: Date(), preview: nil)
+    main.visitActivity(b)
+    #expect(main.returnSession?.finishedRunUS == 1_000)
+    let panel = WorkspaceActivityPopover(content: main.sidebarState.content, owner: main.window)
+    try #require(panel.item(a) != nil)
+    ended.finishedRunUS = 2_000
+    main.updateWorkspace(snapshot([ended, request]))
+    panel.receive(main.sidebarState.content)
+    #expect(panel.item(a) == nil)
+    #expect(main.returnSession == nil && main.titleBarState.backIssue != nil)
+    main.updateWorkspace(source)
+    #expect(main.returnSession == nil)
+    main.returnFromActivity()
+    #expect(main.selection == b && main.titleBarState.backIssue == nil)
+  }
+
+  @Test func heldNavigationShortcutsAreConsumedOnce() throws {
+    _ = NSApplication.shared
+    let owner = WorkspaceWindow(
+      contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+    owner.isReleasedWhenClosed = false
+    defer { owner.close() }
+    var actions: [WorkspaceShortcut.Action] = []
+    owner.handleShortcut = {
+      actions.append($0)
+      return true
+    }
+    for (code, value, flags) in [
+      (UInt16(38), "J", NSEvent.ModifierFlags([.command, .shift])), (33, "[", .command),
+    ] {
+      for repeated in [false, true, true] {
+        let press = try key(
+          code, value, modifiers: flags, repeatKey: repeated, windowNumber: owner.windowNumber)
+        #expect(owner.performKeyEquivalent(with: press))
+      }
+      owner.sendEvent(
+        try key(code, value, modifiers: flags, type: .keyUp, windowNumber: owner.windowNumber))
+    }
+    #expect(actions == [.activity, .returnFromActivity])
+  }
+
   @Test func activityReturnKeepsTheOriginalAttachmentAcrossMultipleVisits() {
     _ = NSApplication.shared
     let main = MainWindow(size: .init(width: 900, height: 560), instance: .isolated(51))
     defer { main.window.close() }
-    let log = row(a, AnyoneReady.rawValue, agent: "shell")
-    let first = row(b, AnyoneWaitingPermission.rawValue, core: 20)
+    var log = row(a, AnyoneReady.rawValue, agent: "shell")
+    log.runUS = 101
+    var first = row(b, AnyoneWaitingPermission.rawValue, core: 20)
+    first.runUS = 102
     let second = row(UUID(), AnyoneWaitingQuestion.rawValue, core: 30)
     let source = snapshot([log, first, second], focused: a)
     main.showSnapshot(source, selected: a, collapsed: [], now: Date(), preview: nil)
+    #expect(!main.revealNotification(.init(session: second.id, runUS: 0, subcall: nil)))
     main.jumpToActivity()
     #expect(main.selection == b && main.returnSession?.id == a)
     main.jumpToActivity()
     #expect(main.selection == second.id && main.returnSession?.id == a)
     main.returnFromActivity()
     #expect(main.selection == a && main.returnSession == nil)
-    main.revealNotification(.init(session: b, subcall: nil))
+    main.revealNotification(.init(session: b, runUS: first.runUS, subcall: nil))
     #expect(main.returnSession?.id == a)
     main.selectSession(second.id)
     #expect(main.returnSession == nil)
 
-    for unavailable in [
+    for var unavailable in [
       row(a, AnyoneDormant.rawValue, core: nil), row(a, AnyoneReady.rawValue, core: 40),
-      row(a, AnyoneReady.rawValue, displaced: true),
+      row(a, AnyoneReady.rawValue, displaced: true), row(a, AnyoneClosing.rawValue),
     ] {
+      unavailable.runUS = log.runUS
       main.showSnapshot(source, selected: a, collapsed: [], now: Date(), preview: nil)
       main.jumpToActivity()
       main.updateWorkspace(snapshot([unavailable, first, second]))
       #expect(main.returnSession == nil)
+      #expect(main.titleBarState.backIssue != nil)
       if !WorkspacePresentation.canVisitActivity(unavailable) {
-        main.revealNotification(.init(session: a, subcall: nil))
+        #expect(!main.revealNotification(.init(session: a, runUS: log.runUS, subcall: nil)))
         #expect(main.selection == b)
       }
       main.updateWorkspace(source)
       main.returnFromActivity()
       #expect(main.selection == b && main.returnSession == nil)
+      #expect(main.titleBarState.backIssue == nil)
     }
+  }
+
+  @Test func notificationRejectsThePreviousRunWhileRecoveryIsStarting() {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 820, height: 560), instance: .isolated(51))
+    defer { main.window.close() }
+    let input = row(a, AnyoneReady.rawValue)
+    var pending = row(b, AnyoneStarting.rawValue, core: nil)
+    // Recovery publishes Starting before dispatch_spawn records the new timestamp.
+    pending.runUS = 101
+    main.showSnapshot(
+      snapshot([input, pending]), selected: a, collapsed: [], now: Date(), preview: nil)
+    let old = WorkspaceNotificationTarget(session: b, runUS: pending.runUS, subcall: nil)
+    let accepted = main.revealNotification(old)
+    #expect(!accepted && main.selection == a && main.returnSession == nil)
   }
 
   @Test func activityPanelKeepsTheKeyboardTargetByIdentityWithoutSelectingOnPreview() throws {
@@ -199,11 +452,11 @@ struct CompanionTests {
     owner.isReleasedWhenClosed = false
     defer { owner.close() }
     let panel = WorkspaceActivityPopover(content: content, owner: owner)
-    let items = content.activityItems
+    let items = content.activityItems()
     #expect(items.map(\.id) == [a, b, child.id])
-    #expect(items.map(\.detail) == ["等你确认权限", "已完成 · 未读", "子调用运行中"])
+    #expect(items.map(\.detail) == ["等你确认权限", "本轮结束 · 未读", "子调用运行中"])
     #expect(content.activity.working == [child.id, a])
-    #expect(content.groups[0].foldedActivity?.label == "1 待处理")
+    #expect(BridgePoint(content.groups[0]).detail == "1 项等你确认权限")
     var visited: [UUID] = []
     panel.onVisit = { visited.append($0) }
     #expect(try panel.handle(key(125)))
@@ -261,6 +514,18 @@ struct CompanionTests {
       #expect(received.count == 2)
     }
     #expect(visits == 2)
+    for code: UInt16 in [125, 126] {
+      received.removeAll()
+      owner.handlePopoverKey = panel.handle
+      owner.sendEvent(try key(code, "", windowNumber: owner.windowNumber))
+      owner.handlePopoverKey = { _ in
+        Issue.record("A held arrow reached a replacement panel")
+        return false
+      }
+      owner.sendEvent(try key(code, "", repeatKey: true, windowNumber: owner.windowNumber))
+      owner.sendEvent(try key(code, "", type: .keyUp, windowNumber: owner.windowNumber))
+      #expect(received.isEmpty)
+    }
   }
 
   @Test func collapsedTitleUsesTheHighestPriorityWithoutChangingSelectionOrUnreadState() throws {
@@ -294,32 +559,34 @@ struct CompanionTests {
     #expect(bar.rootView.state.activity == nil)
   }
 
-  @Test func bridgeFoldsOnlyAboveEachWidthLimitAndRejectsObsoleteGroups() throws {
+  @Test func filteredActivityListsKeepOverlappingParentsAndNeverVisitAnotherCategory() throws {
     _ = NSApplication.shared
-    let rows = (0..<17).map { i in
-      row(UUID(), i.isMultiple(of: 2) ? AnyoneRunning.rawValue : AnyoneWaitingQuestion.rawValue)
-    }
-    for width in [240.0, 300, 420] {
-      let limit = SidebarArch(width: width).capacity
-      let members = WorkspaceSidebarContent(snapshot: snapshot(rows)).bridge
-      let full = BridgePoint.group(Array(members.prefix(limit)), capacity: limit)
-      #expect(full.count == limit && full.allSatisfy { $0.members.count == 1 })
-      let groups = BridgePoint.group(Array(members.prefix(limit + 1)), capacity: limit)
-      #expect(groups.map(\.status) == [.working, .waiting])
-      #expect(groups[0].target(after: rows[0].id) == rows[2].id)
-    }
-    let main = MainWindow(size: .init(width: 1080, height: 560), instance: .isolated(52))
-    defer { main.window.close() }
-    let source = snapshot(Array(rows.prefix(10)))
-    main.showSnapshot(source, selected: nil, collapsed: [1], now: Date(), preview: nil)
-    let members = WorkspaceSidebarContent(snapshot: source).bridge
-    let group = try #require(BridgePoint.group(members, capacity: 9).first)
-    main.setSidebarPreferences(.init(width: 240, collapsed: [1]), persist: false)
-    main.visitBridge(group)
-    #expect(main.selection == rows[0].id)
-    main.setSidebarPreferences(.init(width: 420), persist: false)
-    main.visitBridge(group)
-    #expect(main.selection == rows[0].id)
+    var waiting = row(a, AnyoneWaitingPermission.rawValue)
+    waiting.extraRunningSubcalls = 1
+    let onlyWorking = row(b, AnyoneRunning.rawValue)
+    let source = snapshot([waiting, onlyWorking])
+    let content = WorkspaceSidebarContent(snapshot: source, collapsed: [1])
+    #expect(WorkspaceSidebarContent.Activity.counterOrder == [.waiting, .working, .completed])
+    #expect(content.activityItems(in: .waiting).map(\.id) == [a])
+    #expect(content.activityItems(in: .working).map(\.id) == [a, b])
+    #expect(content.activityItems(in: .working).map(\.detail) == ["子调用运行中", "运行中"])
+    #expect(content.activityItems(in: .completed).isEmpty)
+    #expect(content.activityItems().map(\.id) == [a, b])
+
+    let owner = WorkspaceWindow(
+      contentRect: .init(x: 0, y: 0, width: 720, height: 440),
+      styleMask: .titled, backing: .buffered, defer: false)
+    owner.isReleasedWhenClosed = false
+    defer { owner.close() }
+    let panel = WorkspaceActivityPopover(content: content, owner: owner, filter: .waiting)
+    var visited: [UUID] = []
+    panel.onVisit = { visited.append($0) }
+    #expect(try panel.handle(key(36)))
+    #expect(visited == [a])
+    panel.receive(.init(snapshot: snapshot([onlyWorking])))
+    #expect(try panel.handle(key(125)))
+    #expect(try panel.handle(key(36)))
+    #expect(visited == [a])
   }
 
   @Test func shellFeedbackFollowsItsForegroundAgentWithoutClaimingUnreadResults() {
@@ -352,7 +619,8 @@ struct CompanionTests {
     var sample = snapshot([])
     let limit = WorkspaceSnapshot.Quota(
       agentKind: "agy", accountID: 9402, window: "3p-5h",
-      usedPercent: 89, resetsAt: now.addingTimeInterval(7200), observedAt: now)
+      usedPercent: 89, resetsAt: now.addingTimeInterval(7200), observedAt: now,
+      validUntil: now.addingTimeInterval(7200))
     sample.quotas = [limit]
     var raw = AnyoneCompanionSnapshot()
     raw.kind = AnyoneCompanionLowQuota.rawValue
@@ -365,6 +633,13 @@ struct CompanionTests {
     #expect(CompanionNotice(event, in: sample, now: now.addingTimeInterval(7200)) == nil)
     sample.quotas = []
     #expect(CompanionNotice(event, in: sample, now: now) == nil)
+    for (agent, account, window) in [("codex", UInt32(0), "7d"), ("claude", 7, "3p-5h")] {
+      let wrong = WorkspaceSnapshot.Quota(
+        agentKind: agent, accountID: account, window: window, usedPercent: 99,
+        resetsAt: nil, observedAt: now, validUntil: now.addingTimeInterval(18000))
+      sample.quotas = [wrong]
+      #expect(CompanionNotice(.low(wrong), in: sample, now: now) == nil)
+    }
   }
 
   @Test func overviewKeepsCountersIndependentOfCollapsedRows() {
@@ -391,53 +666,159 @@ struct CompanionTests {
     #expect(main.selection == a)
   }
 
-  @Test func bridgeKeepsProjectOrderAndExcludesUnavailableSessions() throws {
-    let shell = row(UUID(), AnyoneReady.rawValue, agent: "shell")
-    var temporary = row(UUID(), AnyoneReady.rawValue, agent: "shell")
-    temporary.shellAgent = .init(kind: "pi", status: AnyoneRunning.rawValue)
-    let rows = [
-      row(a, AnyoneWaitingQuestion.rawValue), shell, row(UUID(), AnyoneExited.rawValue),
-      row(UUID(), AnyoneDormant.rawValue), row(UUID(), AnyoneClosing.rawValue),
-      row(UUID(), AnyoneRunning.rawValue, displaced: true), temporary,
-      row(b, AnyoneReady.rawValue, unread: true),
-    ]
-    let content = WorkspaceSidebarContent(snapshot: snapshot(rows), collapsed: [1])
+  @Test func bridgeKeepsEachProjectInOrderEvenWhenItsRowsAreFoldedOrUnavailable() {
+    let projects = (1...6).map {
+      WorkspaceSnapshot.Project(id: Int64($0), name: "P\($0)", root: "/tmp/\($0)")
+    }
+    var shell = WorkspaceSnapshot.Session.make(projectID: 2, agentKind: "shell")
+    shell.shellAgent = .init(kind: "pi", status: AnyoneRunning.rawValue)
+    let source = WorkspaceSnapshot.make(
+      projects: projects,
+      sessions: [
+        .make(projectID: 4, lifecycle: AnyoneDormant.rawValue, unread: true),
+        .make(projectID: 4, lifecycle: AnyoneRunning.rawValue, displaced: true),
+        .make(projectID: 3, unread: true), .make(projectID: 2, agentKind: "shell"), shell,
+        row(a, AnyoneRunning.rawValue), row(b, AnyoneWaitingQuestion.rawValue),
+        .make(projectID: 6, lifecycle: AnyoneError.rawValue, unread: true, exitCode: 1),
+      ])
+    let content = WorkspaceSidebarContent(snapshot: source, collapsed: [1, 2, 3, 4, 5, 6])
     #expect(content.visibleSessions.isEmpty)
-    #expect(content.bridge.map(\.id) == [a, temporary.id, b])
-    #expect(content.bridge.map(\.status) == [.waiting, .working, .completed])
-    #expect(content.bridge.first?.name.contains("等你回答提问") == true)
-    #expect(WorkspaceSidebarContent(snapshot: snapshot(rows), showCompanion: false).bridge.isEmpty)
+    #expect(content.bridge.map(\.id) == projects.map(\.id))
+    #expect(
+      content.bridge.map(\.status) == [.waiting, .working, .completed, .quiet, .quiet, .error])
+    #expect(content.bridge.first?.help.contains("等你回答提问") == true)
+    #expect(content.bridge[4].detail == "暂无会话")
+    #expect(WorkspaceSidebarContent(snapshot: source, showCompanion: false).bridge.isEmpty)
   }
 
-  @Test func crowdedBridgeCyclesWithinStatusAndRevealsFoldedRows() throws {
+  @Test func projectPointSurvivesStatusChangesButCannotTargetAReplacementOrHiddenBridge() throws {
     _ = NSApplication.shared
-    let ids = (0..<18).map { _ in UUID() }
-    let rows = ids.enumerated().map { index, id in
-      row(id, index.isMultiple(of: 3) ? AnyoneRunning.rawValue : AnyoneWaitingQuestion.rawValue)
-    }
-    let small = WorkspaceSidebarContent(snapshot: snapshot(Array(rows.prefix(16))))
-    #expect(small.bridge.count == 16)
-    let full = snapshot(rows)
-    let members = WorkspaceSidebarContent(snapshot: full, collapsed: [1]).bridge
-    let groups = BridgePoint.group(members, capacity: 12)
-    #expect(groups.map(\.status) == [.working, .waiting])
-    #expect(groups.map { $0.members.count } == [6, 12])
-    let group = try #require(groups.first)
-    #expect(group.target(after: ids[15]) == ids[0])
-    let main = MainWindow(size: NSSize(width: 760, height: 550), instance: .isolated(42))
+    let main = MainWindow(size: .init(width: 760, height: 550), instance: .isolated(42))
     defer { main.window.close() }
-    main.showSnapshot(full, selected: nil, collapsed: [1], now: Date(), preview: nil)
-    main.visitBridge(group)
-    #expect(main.selection == ids[0] && main.visibleSessionIDs == ids)
-    main.visitBridge(group)
-    #expect(main.selection == ids[3])
+    let item = row(a, AnyoneRunning.rawValue)
+    let point = try #require(WorkspaceSidebarContent(snapshot: snapshot([item])).bridge.first)
+    let changed = snapshot([row(a, AnyoneDormant.rawValue, core: nil)])
+    main.showSnapshot(changed, selected: nil, collapsed: [1], now: Date(), preview: nil)
     main.setCompanionVisible(false)
-    main.visitBridge(group)
-    #expect(!main.showsCompanion && main.selection == ids[3])
+    main.visitBridge(point)
+    #expect(main.visibleSessionIDs.isEmpty)
     main.setCompanionVisible(true)
-    main.updateWorkspace(snapshot([row(ids[0], AnyoneDormant.rawValue), rows[3]]))
-    main.visitBridge(group)
-    #expect(main.selection == ids[3])
+    main.visitBridge(point)
+    #expect(main.visibleSessionIDs == [a] && main.selection == nil)
+    #expect(main.sidebarState.projectToReveal == 1)
+    let revision = main.sidebarState.revealRequest
+    main.visitBridge(point)
+    #expect(main.sidebarState.revealRequest == revision + 1)
+    let replacement = WorkspaceSnapshot.make(
+      projects: [.init(id: 1, name: "Demo", root: "/tmp/B")], sessions: [item])
+    main.showSnapshot(replacement, selected: nil, collapsed: [1], now: Date(), preview: nil)
+    main.visitBridge(point)
+    #expect(main.visibleSessionIDs.isEmpty && main.selection == nil)
+  }
+
+  @Test func overflowProjectScrollsIntoViewWithoutWakingIt() async throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 720, height: 440), instance: .isolated(42))
+    defer { main.window.close() }
+    let projects = (1...13).map {
+      WorkspaceSnapshot.Project(id: Int64($0), name: "P\($0)", root: "/tmp/\($0)")
+    }
+    let source = WorkspaceSnapshot.make(
+      projects: projects,
+      sessions: [
+        row(a, AnyoneRunning.rawValue),
+        .make(id: b, projectID: 13, cwd: "/tmp/13", lifecycle: AnyoneDormant.rawValue),
+      ], focused: a)
+    main.showSnapshot(source, selected: a, collapsed: [13], now: Date(), preview: nil)
+    let host = try #require(main.window.contentView)
+    host.layoutSubtreeIfNeeded()
+    // Let the hosting view finish installing its initial scroll target
+    // before simulating a second navigation request.
+    await Task.yield()
+    let bridge = main.sidebarState.content.bridge
+    let arch = SidebarArch(width: main.sidebarHost.view.bounds.width)
+    try #require(arch.visibleCount(bridge.count) < bridge.count)
+    try #require(main.visibleProjectAnchor(1) != nil)
+    try #require(main.visibleProjectAnchor(13) == nil)
+    let revision = main.selectionRevision
+    main.sidebarHost.rootView.visitBridge(try #require(bridge.last))
+    try await poll(
+      until: {
+        host.layoutSubtreeIfNeeded()
+        return main.visibleProjectAnchor(13) != nil
+      }, timeout: .seconds(10))
+    #expect(main.visibleSessionIDs == [a, b])
+    #expect(main.selection == a && main.selectionRevision == revision)
+    #expect(main.snapshotValue?.sessions.last?.lifecycle == AnyoneDormant.rawValue)
+  }
+
+  @Test func foldedProjectWarnsEvenWhenTheParentIsRunning() throws {
+    let source = WorkspaceSnapshot.make(
+      projects: [.init(id: 1, name: "A", root: "/tmp/A")],
+      sessions: [row(a, AnyoneRunning.rawValue)],
+      subcallsBySession: [
+        a: [.make(session: a, warning: AnyoneSubcallWarningWaitingStdin.rawValue)]
+      ])
+    let content = WorkspaceSidebarContent(snapshot: source, collapsed: [1])
+    let group = try #require(content.groups.first)
+    #expect(BridgePoint(group).status == .alert)
+    #expect(BridgePoint(group).detail == "1 条子调用告警")
+    #expect(group.alerts.first?.contains("可能在等输入") == true)
+    #expect(group.runningSubcalls == 1 && content.activity.working == [a])
+  }
+
+  @Test(arguments: [true, false])
+  func oneShotCueDoesNotMoveTheCompanionOrReplayOnRefresh(waiting: Bool) async throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 720, height: 440)
+    let native = VisibleWorkspaceWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let main = MainWindow(size: frame.size, instance: .isolated(45), nativeWindow: native)
+    defer { native.close() }
+    let working = row(a, AnyoneRunning.rawValue)
+    let target = row(
+      b, waiting ? AnyoneWaitingPermission.rawValue : AnyoneReady.rawValue,
+      core: 11, unread: true)
+    let other = row(UUID(), AnyoneWaitingQuestion.rawValue, core: 12)
+    var source = snapshot(waiting ? [working, target, other] : [working, target], focused: a)
+    main.sidebarState.lowPower = false
+    main.showSnapshot(source, selected: a, collapsed: [1], now: Date(), preview: nil)
+    main.setSidebarPreferences(.init(width: 240, collapsed: [1]), persist: false)
+    let root = try #require(native.contentView)
+    root.layoutSubtreeIfNeeded()
+    await Task.yield()
+    let dock = try #require(main.sidebarState.companion)
+    let project = try #require(main.visibleProjectAnchor(1))
+    let anchor = dock.convert(dock.bounds, to: root)
+    let header = project.convert(project.bounds, to: root)
+    let title = main.titleContent
+    let revision = main.selectionRevision
+    source.companionEvent = waiting ? .waiting(b) : .finished(b, 720)
+    main.updateWorkspace(source)
+    try await poll(until: { main.sidebarState.notice != nil }, timeout: .seconds(10))
+    root.layoutSubtreeIfNeeded()
+    #expect(main.sidebarState.notice?.event == source.companionEvent)
+    #expect(dock.convert(dock.bounds, to: root) == anchor)
+    #expect(project.convert(project.bounds, to: root) == header)
+    #expect(main.titleContent == title && main.selectionRevision == revision)
+    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      let original = try #require(root.subviews.compactMap { $0 as? SidebarFlowView }.first)
+      #expect(main.sidebarState.pointing && !main.sidebarState.showsFlow(reduceMotion: false))
+      main.updateWorkspace(source)
+      if waiting {
+        source.companionEvent = .waiting(other.id)
+        main.updateWorkspace(source)
+        #expect(main.sidebarState.notice?.event == .waiting(b))
+      }
+      #expect(original.superview === root)
+      try await poll { !main.sidebarState.pointing }
+      #expect(original.superview == nil)
+    }
+    main.updateWorkspace(source)
+    await Task.yield()
+    #expect(!main.sidebarState.pointing)
+    native.noteWorkspaceInteraction()
+    #expect(main.sidebarState.notice == nil)
   }
 
   @Test func collapsedGuideUsesTheProjectAndSkipsMotionDuringComposition() throws {
@@ -463,7 +844,7 @@ struct CompanionTests {
     let cue = CompanionCue(id: a, project: 1, mood: .waiting)
     #expect(
       guide.present(cue, in: window, sidebar: sidebar, terminal: nil, selected: nil, preview: true))
-    #expect((host.subviews.last as? SidebarFlowView)?.destination == CGPoint(x: 10, y: 133))
+    #expect((host.subviews.last as? SidebarFlowView)?.destination == CGPoint(x: 10, y: 131))
     guide.cancel()
     sidebar.lowPower = true
     #expect(!guide.present(cue, in: window, sidebar: sidebar, terminal: nil, selected: nil))
@@ -571,7 +952,9 @@ struct CompanionTests {
     let light = try #require(host.subviews.last as? SidebarFlowView)
     #expect(window.firstResponder === text && !dock.isHidden && guide.current == cue)
     #expect(light.hitTest(NSPoint(x: 18, y: 228)) == nil)
-    #expect(light.destination == CGPoint(x: 40, y: 332))
+    let destination = try #require(light.destination)
+    #expect(destination == CGPoint(x: 33, y: 332))
+    #expect(destination.x + 1 == target.frame.minX + SidebarAppearance.sessionIconInset)
     let pulse = try #require(light.layer?.sublayers?.first)
     let animation = try #require(pulse.animation(forKey: "hint"))
     #expect(animation.repeatCount == 0 && animation.duration == SidebarFlowView.hintDuration)

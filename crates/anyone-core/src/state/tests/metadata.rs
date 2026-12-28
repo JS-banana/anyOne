@@ -137,6 +137,17 @@ fn codex_exit_does_not_claim_another_sessions_rollout() {
                 .write(core(second), b"hold\n")
                 .unwrap();
             eventually(|| binding(&f.home, second).0.as_deref() == Some(VENDOR));
+            // A read-only descriptor in a different process is not proof
+            // that a rollout already bound to its owner can be claimed again.
+            client
+                .workspace
+                .runtime()
+                .write(core(first), b"hold\n")
+                .unwrap();
+            client
+                .snapshot(|s| session(s, first).is_some_and(|s| s.lifecycle == Lifecycle::Running));
+            client.wait(|event| matches!(event, Seen::VendorRoundDrained(id) if *id == first));
+            assert_eq!(binding(&f.home, first), (None, None));
         }
         client
             .workspace
@@ -187,7 +198,7 @@ fn agy_uses_its_open_database_and_reads_the_bound_transcript() {
 }
 
 #[test]
-fn codex_exit_checks_for_a_rollout_it_never_held_open() {
+fn codex_fast_exit_without_observed_ownership_keeps_the_binding_empty() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
     set_codex_home(&f);
@@ -208,7 +219,74 @@ fn codex_exit_checks_for_a_rollout_it_never_held_open() {
     let project = client.project(&f.project);
     let uuid = client.launch(&f.project, project, 2);
     client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Exited));
-    assert_eq!(binding(&f.home, uuid).0.as_deref(), Some(VENDOR));
+    assert!(dir.join(format!("rollout-fast-{VENDOR}.jsonl")).is_file());
+    assert_eq!(binding(&f.home, uuid), (None, None));
+}
+
+#[test]
+fn codex_exit_cannot_claim_an_external_cli_or_shell_exec_in_the_same_directory() {
+    for shell in [false, true] {
+        let daemon = Embedded::new();
+        let f = Fixture::new(daemon.home.path());
+        let dir = f.home.join(".codex/sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let rollout = dir.join(format!("rollout-other-{VENDOR}.jsonl"));
+        script(
+            &f.bin.join("codex"),
+            &format!(
+                r#"
+            if [ "$1" != exec ] && [ "$1" != cli ]; then IFS= read -r line; exit 0; fi
+            cat > "$HOME/.codex/sessions/rollout-other-{VENDOR}.jsonl" <<EOF
+{{"type":"session_meta","payload":{{"source":"$1","id":"{VENDOR}","cwd":"$PWD"}}}}
+{{"type":"event_msg","payload":{{"type":"user_message","message":"Another task"}}}}
+{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"output_tokens":550}}}}}}}}
+EOF
+        "#
+            ),
+        );
+        if shell {
+            let hydrate = fs::read_to_string(&f.shell).unwrap();
+            script(
+                &f.shell,
+                &format!("if [ \"$1\" = -l ]; then codex exec fixture; exit; fi\n{hydrate}"),
+            );
+        }
+        f.warm();
+        let mut client = f.open();
+        let project = client.project(&f.project);
+        let uuid = client.launch(&f.project, project, 2);
+        let (snapshot, ..) =
+            client.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_some()));
+        let id = session(&snapshot, uuid).unwrap().core_id.unwrap();
+        if shell {
+            let other = client.launch(&f.project, project, 5);
+            client
+                .snapshot(|s| session(s, other).is_some_and(|s| s.lifecycle == Lifecycle::Exited));
+        } else {
+            assert!(
+                Process::new(f.bin.join("codex"))
+                    .arg("cli")
+                    .env_clear()
+                    .env("HOME", &f.home)
+                    .current_dir(&f.project)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert!(
+            fs::read_to_string(&rollout)
+                .unwrap()
+                .contains("Another task")
+        );
+        client.workspace.runtime().write(id, b"exit\n").unwrap();
+        let (snapshot, ..) =
+            client.snapshot(|s| session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Exited));
+        let ended = session(&snapshot, uuid).unwrap();
+        assert_eq!(binding(&f.home, uuid), (None, None));
+        assert_eq!(ended.title, None);
+        assert_eq!(ended.tokens_output, 0);
+    }
 }
 
 #[test]
@@ -403,6 +481,13 @@ fn vendor_lookup_uses_dispatch_directory_after_environment_refresh_and_on_reopen
                 client.snapshot(|s| {
                     session(s, uuid).is_some_and(|s| s.lifecycle == Lifecycle::Exited)
                 });
+                assert_eq!(binding(&f.home, uuid), (None, None));
+                assert!(
+                    a.join(format!("sessions/rollout-test-{VENDOR}.jsonl"))
+                        .exists()
+                );
+                assert_eq!(fs::read_dir(b.join("sessions")).unwrap().count(), 0);
+                continue;
             }
         }
         eventually(|| binding(&f.home, uuid).0.as_deref() == Some(VENDOR));

@@ -1,78 +1,59 @@
-import AppKit
-import CAnyoneCore
-import QuartzCore
 import SwiftUI
 
-/// Apply the same ordering as the project list, including collapsed projects.
-/// A grouped point cycles through its members in that order.
+/// Project order and identity are independent of which sessions need attention.
+/// The same reason stays on the card when the project is collapsed.
 struct BridgePoint: Equatable, Identifiable {
-  enum Status: Hashable {
-    case quiet, working, waiting, completed, error
+  enum Status {
+    case quiet, working, waiting, completed, alert, error
 
     var color: Color {
       switch self {
-      case .quiet: Theme.muted.color
-      case .working: Theme.highlight.color
-      case .waiting: Theme.amber.color
-      case .completed: Theme.success.color
-      case .error: Theme.error.color
+      case .quiet: DesignTokens.Text.tertiary.color
+      case .working: DesignTokens.Semantic.running.color
+      case .waiting, .alert: DesignTokens.Semantic.waiting.color
+      case .completed: DesignTokens.Semantic.success.color
+      case .error: DesignTokens.Semantic.error.color
       }
     }
   }
 
-  struct Member: Equatable {
-    let id: UUID
-    let name: String
-    let status: Status
-  }
-
+  let id: Int64
+  let name: String
+  let root: String
   let status: Status
-  let members: [Member]
-  var id: UUID { members[0].id }
-  var help: String { members.map(\.name).joined(separator: "\n") }
+  let detail: String
+  var help: String { "\(name) · \(detail)\n\(WorkspaceDirectory.display(root))" }
 
-  private init(_ members: [Member]) {
-    status = members[0].status
-    self.members = members
-  }
-
-  static func group(_ members: [Member], capacity: Int) -> [Self] {
-    if members.count <= capacity { return members.map { Self([$0]) } }
-    let groups = Dictionary(grouping: members, by: \.status)
-    var seen = Set<Status>()
-    return members.compactMap { member in
-      guard seen.insert(member.status).inserted, let matches = groups[member.status] else {
-        return nil
-      }
-      return Self(matches)
-    }
-  }
-
-  func target(after selected: UUID?) -> UUID? {
-    WorkspacePresentation.cycle(members.map(\.id), from: selected, by: 1)
-  }
-}
-
-extension BridgePoint.Member {
-  init?(
-    session: WorkspaceSnapshot.Session, project: String, index: Int, title: String,
-    status: WorkspaceSessionStatus
-  ) {
-    guard session.displayedAgent != "shell", !session.displaced,
-      WorkspacePresentation.isLive(session)
-    else { return nil }
-    id = session.id
-    name = [project, title, status.text, "项目内第 \(index + 1) 项"].joined(separator: " · ")
-    if status.needsInput {
-      self.status = .waiting
-    } else if status.running {
-      self.status = .working
-    } else if session.displayedStatus == AnyoneError.rawValue {
-      self.status = .error
-    } else if status.unreadResult {
-      self.status = .completed
+  init(_ group: WorkspaceSidebarContent.Group) {
+    id = group.id
+    name = group.name
+    root = group.root
+    let sessions = group.sessions
+    let requests = sessions.lazy.filter { $0.reason == .request }
+    let errors = sessions.lazy.filter { !$0.displaced && $0.status.failed && $0.unread }.count
+    let unread = sessions.lazy.filter { $0.activity == .completed }.count
+    let working = sessions.lazy.filter { $0.activity == .working }.count
+    if let request = requests.first {
+      status = .waiting
+      detail =
+        requests.allSatisfy { $0.status == request.status }
+        ? "\(requests.count) 项\(request.status.text)"
+        : "\(request.status.text)等 \(requests.count) 项"
+    } else if errors > 0 {
+      status = .error
+      detail = "\(errors) 个会话出错"
+    } else if group.warning != nil {
+      status = .alert
+      detail = "\(group.sessions.reduce(0) { $0 + $1.warningCount }) 条子调用告警"
+    } else if unread > 0 {
+      status = .completed
+      detail = "\(unread) 个结果未读"
+    } else if working > 0 {
+      status = .working
+      detail = "\(working) 个会话运行中"
     } else {
-      self.status = .quiet
+      status = .quiet
+      detail = sessions.isEmpty ? "暂无会话" : "\(sessions.count) 个会话"
     }
   }
 }
@@ -80,9 +61,9 @@ extension BridgePoint.Member {
 struct SidebarArch {
   static let targetSize: CGFloat = 22
   let width: CGFloat
-  var height: CGFloat = 129
-  private let rise: CGFloat = 24
-  private var apex: CGFloat { height - rise - 12 }
+  var height: CGFloat = 96
+  private let rise: CGFloat = 6
+  private var apex: CGFloat { height - rise - Self.targetSize / 2 }
   private let margin: CGFloat = 16
   private var span: CGFloat { max(0, width - margin * 2) }
   var capacity: Int { min(16, Int(span / Self.targetSize)) }
@@ -99,62 +80,99 @@ struct SidebarArch {
     return path
   }
 
+  // Reserve the last three slots for a single menu. The prefix never
+  // reorders when a state or the number of hidden projects changes.
+  func visibleCount(_ count: Int) -> Int {
+    count <= capacity ? count : max(0, capacity - 3)
+  }
+
   func target(index: Int, count: Int) -> CGRect {
-    let center = point(at: (CGFloat(index) + 0.5) / CGFloat(count))
-    let width = min(34, span / CGFloat(count))
+    let visible = visibleCount(count)
+    let overflow = count > visible
+    let slots = overflow ? visible + 3 : visible
+    let step = max(Self.targetSize, span / (CGFloat(slots) + 1.4))
+    let isMenu = overflow && index == visible
+    let centerX =
+      self.width / 2 + (CGFloat(index) + (isMenu ? 1.5 : 0.5) - CGFloat(slots) / 2) * step
+    let center = point(at: (centerX - margin) / max(1, span))
+    let width = isMenu ? step * 3 : min(34, step)
     return CGRect(
       x: center.x - width / 2, y: center.y - Self.targetSize / 2,
       width: width, height: Self.targetSize)
   }
 }
 
+/// Calm luminous horizon curve drawn beneath the centered companion mark.
+struct SidebarHorizon: View {
+  var body: some View {
+    GeometryReader { proxy in
+      let arch = SidebarArch(width: proxy.size.width, height: proxy.size.height)
+      Path(arch.path)
+        .stroke(
+          LinearGradient(
+            colors: [
+              .clear, DesignTokens.Stroke.tree.color.opacity(0.65),
+              DesignTokens.Stroke.tree.color.opacity(0.65), .clear,
+            ], startPoint: .leading, endPoint: .trailing),
+          lineWidth: 0.75)
+    }
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
+  }
+}
+
 struct SidebarSignal: View {
-  let members: [BridgePoint.Member]
-  let selected: UUID?
-  let animate: Bool
+  let points: [BridgePoint]
+  let selected: Int64?
   let visit: (BridgePoint) -> Void
 
   var body: some View {
     GeometryReader { proxy in
       let arch = SidebarArch(width: proxy.size.width, height: proxy.size.height)
-      let points = BridgePoint.group(members, capacity: arch.capacity)
-      let count = points.count
+      let visible = arch.visibleCount(points.count)
+      let hidden = points.dropFirst(visible)
       ZStack(alignment: .topLeading) {
-        ArchView(
-          working: points.contains { $0.status == .working },
-          waiting: points.contains { $0.status == .waiting }, animate: animate
-        )
-        .allowsHitTesting(false).accessibilityHidden(true)
-        ForEach(Array(points.enumerated()), id: \.element.id) { index, point in
-          let target = arch.target(index: index, count: count)
-          let active = point.members.contains { $0.id == selected }
-          let amount = point.members.count
-          let color = point.status.color
-          Button {
+        SidebarHorizon()
+        ForEach(Array(points.prefix(visible).enumerated()), id: \.element.id) { index, point in
+          let target = arch.target(index: index, count: points.count)
+          let active = point.id == selected
+          ArchMarkerButton(point: point, active: active, target: target) {
             visit(point)
-          } label: {
-            Group {
-              if amount == 1 {
-                Circle().fill(color)
-                  .frame(width: 7, height: 7)
-                  .overlay { if active { Circle().stroke(color, lineWidth: 1).padding(-2) } }
-                  .shadow(color: point.status == .working ? color.opacity(0.7) : .clear, radius: 3)
-              } else {
-                Text(amount > 99 ? "99+" : String(amount))
-                  .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                  .foregroundStyle(color)
-                  .padding(.horizontal, 4).frame(minWidth: 19, minHeight: 17)
-                  .background(Theme.panel.color, in: Capsule())
-                  .overlay(Capsule().strokeBorder(color.opacity(active ? 1 : 0.6)))
-              }
-            }
-            .frame(width: target.width, height: target.height)
-            .contentShape(Rectangle())
           }
-          .buttonStyle(.plain)
-          .accessibilityLabel(point.help)
-          .accessibilityHint(amount == 1 ? "定位会话" : "点按可循环定位这 \(amount) 个会话")
-          .help(amount == 1 ? point.help : "点按依次定位 \(amount) 个会话\n\(point.help)")
+          .position(x: target.midX, y: target.midY)
+        }
+        if !hidden.isEmpty {
+          let target = arch.target(index: visible, count: points.count)
+          let active = hidden.contains { $0.id == selected }
+          Menu {
+            ForEach(hidden) { point in
+              Button {
+                visit(point)
+              } label: {
+                if point.id == selected {
+                  Label("\(point.name) · \(point.detail)", systemImage: "checkmark")
+                } else {
+                  Text(verbatim: "\(point.name) · \(point.detail)")
+                }
+              }
+              .help(point.help)
+            }
+          } label: {
+            Text("其余 \(hidden.count) 项")
+              .font(.system(size: 11, weight: .medium).monospacedDigit())
+          }
+          .menuStyle(.borderlessButton)
+          .menuIndicator(.hidden)
+          .fixedSize()
+          .frame(width: target.width, height: target.height)
+          .background(DesignTokens.Surface.elevated.color, in: Capsule())
+          .overlay(
+            Capsule().strokeBorder(
+              active ? DesignTokens.Semantic.accent.color : DesignTokens.Stroke.hairline.color,
+              lineWidth: 0.75)
+          )
+          .contentShape(Rectangle())
+          .accessibilityHint("选择要定位的项目")
           .accessibilityAddTraits(active ? .isSelected : [])
           .position(x: target.midX, y: target.midY)
         }
@@ -164,94 +182,63 @@ struct SidebarSignal: View {
   }
 }
 
-private struct ArchView: NSViewRepresentable {
-  let working: Bool
-  let waiting: Bool
-  let animate: Bool
+private struct ArchMarkerButton: View {
+  let point: BridgePoint
+  let active: Bool
+  let target: CGRect
+  let action: () -> Void
+  @State private var hovering = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  func makeNSView(context: Context) -> SidebarSignalView { SidebarSignalView() }
-  func updateNSView(_ view: SidebarSignalView, context: Context) {
-    view.update(working: working, waiting: waiting, animate: animate)
-  }
-  static func dismantleNSView(_ view: SidebarSignalView, coordinator: ()) {
-    view.update(working: false, waiting: false, animate: false)
-  }
-}
-
-@MainActor
-final class SidebarSignalView: NSView {
-  private let rail = CAShapeLayer()
-  private let light = CAShapeLayer()
-  private var working = false
-  private var waiting = false
-
-  override var isFlipped: Bool { true }
-  override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-  override init(frame frameRect: NSRect) {
-    super.init(frame: frameRect)
-    wantsLayer = true
-    setAccessibilityElement(false)
-    for stroke in [rail, light] {
-      stroke.contentsScale = 2
-      stroke.fillColor = nil
-      stroke.lineCap = .round
-      layer?.addSublayer(stroke)
+  var body: some View {
+    Button(action: action) {
+      marker(point.status)
+        .frame(width: 12, height: 12)
+        .background(DesignTokens.Surface.signalBase.color, in: Circle())
+        .overlay {
+          if active {
+            Circle()
+              .stroke(
+                (point.status == .quiet
+                  ? DesignTokens.Semantic.accent.color : point.status.color).opacity(0.85),
+                lineWidth: 1
+              )
+              .padding(point.status == .quiet ? 1 : -1.5)
+              .animation(
+                MotionTokens.animation(.selection, reduceMotion: reduceMotion), value: active)
+          } else if hovering {
+            Circle()
+              .stroke(point.status.color.opacity(0.38), lineWidth: 1)
+              .padding(point.status == .quiet ? 0.5 : -1.5)
+          }
+        }
+        .scaleEffect(hovering && !reduceMotion ? 1.16 : 1)
+        .animation(MotionTokens.animation(.hover, reduceMotion: reduceMotion), value: hovering)
+        .frame(width: target.width, height: target.height)
+        .contentShape(Rectangle())
     }
-    rail.lineWidth = 1
-    light.lineWidth = 1.5
-    light.shadowRadius = 2
-    light.shadowOpacity = 0.6
-    light.shadowOffset = .zero
-    light.lineDashPattern = [12, 120]
-    light.isHidden = true
+    .buttonStyle(.plain)
+    .onHover { hovering = $0 }
+    .accessibilityLabel(point.help)
+    .accessibilityHint("展开并定位项目，保留当前会话")
+    .help("定位项目 \(point.help)")
+    .accessibilityAddTraits(active ? .isSelected : [])
   }
 
-  required init?(coder: NSCoder) { nil }
-
-  override func viewDidChangeEffectiveAppearance() {
-    super.viewDidChangeEffectiveAppearance()
-    effectiveAppearance.performAsCurrentDrawingAppearance {
-      update(working: working, waiting: waiting, animate: !light.isHidden)
-    }
-  }
-
-  func update(working: Bool, waiting: Bool, animate: Bool) {
-    CATransaction.begin()
-    defer { CATransaction.commit() }
-    CATransaction.setDisableActions(true)
-    self.working = working
-    self.waiting = waiting
-    let tint = working ? Theme.highlight : waiting ? Theme.amber : Theme.connector
-    rail.strokeColor = tint.native.withAlphaComponent(working || waiting ? 0.72 : 0.6).cgColor
-    light.strokeColor = Theme.highlight.native.cgColor
-    light.shadowColor = light.strokeColor
-    guard working && animate else {
-      light.removeAnimation(forKey: "flow")
-      light.isHidden = true
-      return
-    }
-    guard light.isHidden else { return }
-    light.isHidden = false
-    let flow = CABasicAnimation(keyPath: "lineDashPhase")
-    flow.fromValue = 0
-    flow.toValue = -132
-    flow.duration = SidebarFlowView.period
-    flow.preferredFrameRateRange = SidebarFlowView.ambientRate
-    flow.repeatCount = .infinity
-    flow.timingFunction = CAMediaTimingFunction(name: .linear)
-    light.add(flow, forKey: "flow")
-  }
-
-  override func layout() {
-    super.layout()
-    CATransaction.begin()
-    defer { CATransaction.commit() }
-    CATransaction.setDisableActions(true)
-    let path = SidebarArch(width: bounds.width, height: bounds.height).path
-    for stroke in [rail, light] {
-      stroke.frame = bounds
-      stroke.path = path
+  @ViewBuilder private func marker(_ status: BridgePoint.Status) -> some View {
+    let color = status.color
+    switch status {
+    case .working:
+      Circle().fill(color).frame(width: 8, height: 8)
+    case .waiting, .alert, .error:
+      RoundedRectangle(cornerRadius: 2).fill(color)
+        .frame(width: 8.5, height: 8.5).rotationEffect(.degrees(45))
+    case .completed:
+      Image(systemName: "checkmark.circle.fill")
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(DesignTokens.Surface.chrome.color, color)
+    case .quiet:
+      Circle().fill(DesignTokens.Text.secondary.color.opacity(0.75)).frame(width: 4.5, height: 4.5)
     }
   }
 }

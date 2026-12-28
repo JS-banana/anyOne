@@ -588,7 +588,7 @@ fn bad_offset_detached_and_failed_resize_isolate_only_the_affected_session() {
             .socket
             .as_mut()
             .unwrap()
-            .input(slow, b"test".to_vec(), true);
+            .input(slow, b"test".to_vec(), InputSource::Keyboard);
         let (detached, notice) = mpsc::channel();
         match cause {
             0 => driver.message(
@@ -646,7 +646,7 @@ fn bad_offset_detached_and_failed_resize_isolate_only_the_affected_session() {
             assert_eq!(rx.try_recv(), Ok((1, Some(Exit::Unknown), true)));
         }
         let socket = driver.socket.as_mut().unwrap();
-        socket.input(fast, b"ok".to_vec(), true);
+        socket.input(fast, b"ok".to_vec(), InputSource::Keyboard);
         socket.send_round(&shared.queue, true).unwrap();
         let expected = Request::Input {
             request_id: FIRST_INPUT_REQUEST,

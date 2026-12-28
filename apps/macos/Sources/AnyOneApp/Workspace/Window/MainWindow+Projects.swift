@@ -1,6 +1,20 @@
 import AppKit
 
 extension MainWindow {
+  static func launchAlert(_ review: LaunchReview, instance: WorkspaceInstance) -> NSAlert {
+    let alert = NSAlert()
+    let agent = AgentAppearance.name(review.agent)
+    alert.alertStyle = .warning
+    alert.messageText = instance.title(
+      review.recovery == nil ? "确认启动 \(agent)？" : "确认重新启动 \(agent)？")
+    let source = review.recovery == nil ? "本次启动参数" : "原会话保存的启动参数"
+    let effects = LaunchReview.effects(review.risks, for: review.agent)
+    alert.informativeText = "\(source)将\(effects)。请先确认你信任当前目录和将要执行的操作。"
+    alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+    alert.addButton(withTitle: "仍要启动").hasDestructiveAction = true
+    return alert
+  }
+
   var selectedSession: WorkspaceSnapshot.Session? {
     snapshotValue?.sessions.first { $0.id == selection }
   }
@@ -9,6 +23,17 @@ extension MainWindow {
     guard let projects = snapshotValue?.projects else { return nil }
     let id = selectedSession?.projectID ?? projectContext
     return projects.first { $0.id == id } ?? projects.first
+  }
+
+  func launchDirectory(for project: Int64) -> String? {
+    if let session = selectedSession, session.projectID == project { return session.cwd }
+    guard let row = snapshotValue?.projects.first(where: { $0.id == project }) else { return nil }
+    if let picked = sidebarState.pickedDirectory, picked.project == project,
+      picked.root.utf8.elementsEqual(row.root.utf8)
+    {
+      return picked.cwd
+    }
+    return row.root
   }
 
   @objc func addProject(_ sender: Any?) {
@@ -35,8 +60,17 @@ extension MainWindow {
     workspace?.submit(.addProject(url.path)) { [weak self] result in
       switch result {
       case .success(.project(let id)):
-        self?.projectContext = id
-        self?.revealProject(id)
+        guard let self, let project = self.snapshotValue?.projects.first(where: { $0.id == id })
+        else { return }
+        self.sidebarState.pickedDirectory = .init(project: id, root: project.root, cwd: url.path)
+        if self.selection == nil {
+          self.projectContext = id
+          if project.git.refreshing == false { self.workspace?.submit(.refreshGit([id])) }
+        }
+        self.revealProject(id)
+        self.sidebarState.revealProject(id)
+        self.updateWelcome()
+        self.updateTitle()
       case .failure(let error): self?.showCommandError("无法添加项目", error.message)
       default: break
       }
@@ -48,7 +82,7 @@ extension MainWindow {
       let project = snapshotValue?.projects.first(where: { $0.id == id })
     else { return }
     let alert = Self.projectRemovalAlert(project.name, instance: window.instance)
-    alert.beginSheetModal(for: window) { [weak self] response in
+    alert.beginCancelFirstSheet(for: window) { [weak self] response in
       guard response == .alertSecondButtonReturn else { return }
       workspace.submit(.removeProject(id)) { [weak self] result in
         if case .failure(let error) = result {
@@ -72,19 +106,42 @@ extension MainWindow {
     return alert
   }
 
-  func projectPlus(_ id: Int64) {
+  func manageProject(
+    _ group: WorkspaceSidebarContent.Group, _ action: WorkspaceSidebar.ProjectAction
+  ) {
+    let id = group.id
+    let root = group.root
+    func current(_ main: MainWindow) -> WorkspaceSnapshot.Project? {
+      main.snapshotValue?.projects.first {
+        $0.id == id && $0.root.utf8.elementsEqual(root.utf8)
+      }
+    }
+    guard let project = current(self), canOpenDirectoryPanel else { return }
+    switch action {
+    case .chooseDirectory: projectPlus(id, chooseFolder: true)
+    case .reveal: revealDirectory(root) { current($0) != nil }
+    case .copy:
+      guard let directory = WorkspaceDirectory(project: project, session: nil) else { return }
+      copyDirectoryPath(directory, fromProject: project.name)
+    case .archive: archiveFinished(group)
+    case .remove: removeProject(id)
+    }
+  }
+
+  func projectPlus(_ id: Int64, chooseFolder: Bool = false) {
     guard let project = snapshotValue?.projects.first(where: { $0.id == id }) else { return }
-    if NSApp.currentEvent?.modifierFlags.contains(.option) == true {
+    if chooseFolder || NSApp.currentEvent?.modifierFlags.contains(.option) == true {
       let root = URL(filePath: project.root, directoryHint: .isDirectory)
       chooseDirectory(prompt: "选择工作目录", directory: root) { [weak self] url in
-        Task {
-          let cwd = await onUtility { Self.subdirectory(url, of: root) }
-          guard let self, self.window.isVisible else { return }
-          if let cwd {
-            self.showProfiles(for: id, cwd: cwd, fromProject: true)
-          } else {
-            self.showCommandError("无法使用此工作目录", "请选择项目根目录下的子目录或 worktree。")
-          }
+        // NSOpenPanel can return an external linked worktree. The core
+        // verifies its common directory without adding it to the workspace.
+        DispatchQueue.main.async { [weak self] in
+          guard let self, self.window.isVisible,
+            self.snapshotValue?.projects.contains(where: {
+              $0.id == id && $0.root.utf8.elementsEqual(project.root.utf8)
+            }) == true
+          else { return }
+          self.showProfiles(for: id, cwd: url.path, fromProject: true)
         }
       }
     } else {
@@ -93,50 +150,25 @@ extension MainWindow {
   }
 
   func newTerminal(in project: Int64?) {
-    guard let workspace, let snapshotValue, window.attachedSheet == nil else { return }
+    guard workspace != nil, let snapshotValue, window.attachedSheet == nil else { return }
     if let project {
       guard snapshotValue.projects.contains(where: { $0.id == project }) else { return }
-      let session = selectedSession
-      let cwd = session?.projectID == project ? session?.cwd : nil
+      guard let cwd = launchDirectory(for: project) else { return }
       openTerminal(in: project, cwd: cwd, revision: advanceSelectionRevision())
       return
     }
 
     chooseDirectory(prompt: "在此打开终端", directory: nil) { [weak self] url in
-      guard let self else { return }
+      guard let self, currentProject == nil, window.isVisible else { return }
       let revision = self.advanceSelectionRevision()
-      workspace.submit(.addProject(url.path)) { [weak self] result in
-        switch result {
-        case .success(.project(let id)):
-          // Project discovery can fold a worktree into its repository.
-          self?.openTerminal(in: id, cwd: url.path, revision: revision)
-        case .failure(let error): self?.showCommandError("无法添加项目", error.message)
-        default: break
-        }
-      }
+      self.openTerminal(in: 0, cwd: url.path, revision: revision)
     }
   }
 
-  private func openTerminal(
-    in project: Int64, cwd: String?, revision: UInt64, rebuildIfMissing: Bool = false
-  ) {
-    let completion = trackSessionCreation(in: project, revision: revision)
+  private func openTerminal(in project: Int64, cwd: String, revision: UInt64) {
     workspace?.submit(
-      .createTerminal(projectID: project, cwd: cwd, rebuildIfMissing: rebuildIfMissing)
-    ) { [weak self] result in
-      guard !rebuildIfMissing, case .failure(.missingTerminal) = result else {
-        completion(result)
-        return
-      }
-      guard let self, self.selectionRevision == revision, self.window.isVisible,
-        self.window.attachedSheet == nil
-      else { return }
-      let alert = Self.missingTerminalAlert(instance: self.window.instance)
-      alert.beginSheetModal(for: self.window) { [weak self] response in
-        guard response == .alertSecondButtonReturn else { return }
-        self?.openTerminal(in: project, cwd: cwd, revision: revision, rebuildIfMissing: true)
-      }
-    }
+      .createTerminal(projectID: project, cwd: cwd),
+      completion: trackSessionCreation(in: project, cwd: cwd, revision: revision))
   }
 
   static func missingTerminalAlert(instance: WorkspaceInstance = .standard) -> NSAlert {
@@ -148,32 +180,37 @@ extension MainWindow {
     return alert
   }
 
-  func showProfiles(for project: Int64, cwd: String? = nil, fromProject: Bool = false) {
+  func showProfiles(for project: Int64?, cwd: String? = nil, fromProject: Bool = false) {
     guard let view = window.contentView, window.attachedSheet == nil,
       let picker = profilePicker(for: project, cwd: cwd)
     else { return }
     if !fromProject, selection == nil, let anchor = welcomePresetButton,
       anchor.window === window, !anchor.isHiddenOrHasHiddenAncestor, !anchor.visibleRect.isEmpty
     {
-      showPicker(picker, at: anchor.visibleRect, in: anchor, edge: .minY)
-    } else if let anchor = visibleProjectAnchor(project) {
+      showPicker(picker, at: anchor.visibleRect, in: anchor, edge: .minY, project: project)
+    } else if let project, let anchor = visibleProjectAnchor(project) {
       let bounds = anchor.bounds
       let height = min(bounds.height, SidebarAppearance.projectHeader)
       let y = anchor.isFlipped ? bounds.minY : bounds.maxY - height
       let rect = NSRect(x: bounds.minX, y: y, width: bounds.width, height: height)
-      showPicker(picker, at: rect, in: anchor, edge: .maxX)
+      showPicker(picker, at: rect, in: anchor, edge: .maxX, project: project)
     } else {
       let y = view.isFlipped ? view.bounds.minY + 40 : view.bounds.maxY - 40
       let rect = NSRect(x: view.bounds.midX, y: y, width: 1, height: 1)
-      showPicker(picker, at: rect, in: view, edge: .minY)
+      showPicker(picker, at: rect, in: view, edge: .minY, project: project)
     }
   }
 
-  func profilePicker(for project: Int64, cwd: String?) -> LaunchPickerState? {
+  func profilePicker(for project: Int64?, cwd: String?) -> LaunchPickerState? {
+    guard let project else {
+      guard currentProject == nil, cwd == nil else { return nil }
+      return profilePicker(destination: .chooseDirectory, directory: nil)
+    }
     guard let root = snapshotValue?.projects.first(where: { $0.id == project })?.root else {
       return nil
     }
-    return profilePicker(destination: .project(project, root, cwd), directory: cwd ?? root)
+    guard let target = cwd ?? launchDirectory(for: project) else { return nil }
+    return profilePicker(destination: .project(project, root, target), directory: target)
   }
 
   func profilePicker(for call: WorkspaceSnapshot.Subcall) -> LaunchPickerState? {
@@ -183,29 +220,32 @@ extension MainWindow {
   }
 
   private enum PresetDestination {
-    case project(Int64, String, String?)
+    case project(Int64, String, String)
     case subcall(UUID, UInt64, String)
+    case chooseDirectory
   }
 
-  private func profilePicker(destination: PresetDestination, directory: String)
+  private func profilePicker(destination: PresetDestination, directory: String?)
     -> LaunchPickerState?
   {
     guard let snapshot = snapshotValue, workspace != nil else { return nil }
     let fromSubcall: Bool
     switch destination {
-    case .project: fromSubcall = false
+    case .project, .chooseDirectory: fromSubcall = false
     case .subcall: fromSubcall = true
     }
     let picker = LaunchPickerState(
       profiles: snapshot.profiles, preferred: selectedSession?.agentKind,
-      fallback: snapshot.fallbackProfileID, directory: directory, fromSubcall: fromSubcall)
+      fallback: snapshot.fallbackProfileID, directory: directory, fromSubcall: fromSubcall,
+      tools: localTools)
     picker.canUse = { [weak self] profile in
       guard let self, self.workspace != nil, let current = self.snapshotValue,
         current.profiles.contains(profile)
       else { return false }
       switch destination {
+      case .chooseDirectory: return current.projects.isEmpty
       case .project(let id, let root, _):
-        return current.projects.contains { $0.id == id && $0.root == root }
+        return current.projects.contains { $0.id == id && $0.root.utf8.elementsEqual(root.utf8) }
       case .subcall(let session, let id, let cwd):
         guard let drawer = self.subcallDrawer, drawer.call.id == id, drawer.call.session == session,
           drawer.call.cwd == cwd
@@ -230,24 +270,62 @@ extension MainWindow {
 
   func createSession(project: Int64, cwd: String? = nil, profile: Int64) {
     guard let workspace else { return }
+    let cwd = cwd ?? launchDirectory(for: project)
     workspace.submit(
       .createSession(projectID: project, cwd: cwd, profileID: profile),
-      completion: trackSessionCreation(in: project))
+      completion: trackSessionCreation(in: project, cwd: cwd))
   }
 
-  func trackSessionCreation(in project: Int64, revision: UInt64? = nil)
+  func trackSessionCreation(in project: Int64, cwd: String? = nil, revision: UInt64? = nil)
     -> WorkspaceRuntime.Completion
   {
     let revision = revision ?? advanceSelectionRevision()
     return { [weak self] result in
       switch result {
+      case .success(.launchReview(let request, let review)):
+        self?.reviewCreation(request, review, project: project, cwd: cwd, revision: revision)
+      case .success(.rebuildTerminal(let request)):
+        self?.reviewCreation(request, nil, project: project, cwd: cwd, revision: revision)
       case .success(.session(let id)):
         guard let self, self.selectionRevision == revision else { return }
-        self.revealProject(project)
-        self.selectSession(id, userInitiated: false)
+        if let created = self.snapshotValue?.sessions.first(where: { $0.id == id }) {
+          guard project == 0 || created.projectID == project else { return }
+          self.revealProject(created.projectID)
+          if let picked = self.sidebarState.pickedDirectory, created.projectID == picked.project,
+            created.cwd.utf8.elementsEqual(picked.cwd.utf8)
+          {
+            self.sidebarState.pickedDirectory = nil
+          }
+        }
+        self.selectSession(id, from: .launchResult)
       case .failure(let error): self?.showCommandError("无法新建会话", error.message)
       default: break
       }
+    }
+  }
+
+  private func reviewCreation(
+    _ request: UInt64, _ review: LaunchReview?, project: Int64, cwd: String?, revision: UInt64
+  ) {
+    guard let workspace else { return }
+    guard selectionRevision == revision, window.isVisible, canOpenDirectoryPanel else {
+      workspace.submit(.resolveLaunch(request, false))
+      return
+    }
+    let alert =
+      review.map { Self.launchAlert($0, instance: window.instance) }
+      ?? Self.missingTerminalAlert(instance: window.instance)
+    if let cwd { alert.informativeText += "\n\n工作目录\n\(WorkspaceDirectory.display(cwd))" }
+    alert.beginCancelFirstSheet(for: window) { [weak self] response in
+      guard let self, response == .alertSecondButtonReturn, self.selectionRevision == revision,
+        self.window.isVisible
+      else {
+        workspace.submit(.resolveLaunch(request, false))
+        return
+      }
+      workspace.submit(
+        .resolveLaunch(request, true),
+        completion: self.trackSessionCreation(in: project, cwd: cwd, revision: revision))
     }
   }
 
@@ -257,28 +335,31 @@ extension MainWindow {
     case .project(let project, _, let cwd):
       workspace?.submit(
         choice.command(project: project, cwd: cwd),
-        completion: trackSessionCreation(in: project))
-    case .subcall(_, _, let cwd):
-      let revision = advanceSelectionRevision()
-      // The normal project resolver verifies the directory off the main thread
-      // and groups linked worktrees. Launch in the exact directory the user saw.
-      workspace?.submit(.addProject(cwd)) { [weak self] result in
-        guard let self, let workspace = self.workspace else { return }
-        switch result {
-        case .success(.project(let project)):
-          guard self.snapshotValue?.profiles.contains(choice.profile) == true else {
-            self.showCommandError("无法新建会话", "预设已更改，请重新选择。")
-            return
-          }
-          workspace.submit(
-            choice.command(project: project, cwd: cwd),
-            completion: self.trackSessionCreation(in: project, revision: revision))
-        case .failure:
-          self.showCommandError("无法使用此工作目录", "请确认目录仍存在且可以访问。")
-        default: break
-        }
+        completion: trackSessionCreation(in: project, cwd: cwd))
+    case .subcall(_, _, let cwd): createFromPreset(choice, in: cwd)
+    case .chooseDirectory:
+      let kind = choice.profile.agentKind
+      let prompt = kind == "shell" ? "在此打开终端" : "在此启动 \(AgentAppearance.name(kind))"
+      chooseDirectory(prompt: prompt, directory: nil) { [weak self] url in
+        guard let self, currentProject == nil, window.isVisible else { return }
+        createFromPreset(choice, in: url.path)
       }
     }
+  }
+
+  // Project zero asks the core to discover and add the project only after
+  // checking the preset, the folder and any permission review.
+  private func createFromPreset(_ choice: LaunchPickerState.Choice, in cwd: String) {
+    guard snapshotValue?.profiles.contains(choice.profile) == true else {
+      showCommandError("无法新建会话", "预设已更改，请重新选择。")
+      return
+    }
+    if let issue = localTools.unavailableReason(for: choice.profile.agentKind) {
+      showCommandError("无法新建会话", issue)
+      return
+    }
+    workspace?.submit(
+      choice.command(project: 0, cwd: cwd), completion: trackSessionCreation(in: 0, cwd: cwd))
   }
 
   private func chooseDirectory(
@@ -348,26 +429,11 @@ extension MainWindow {
       return nil
     }
     let url = URL(filePath: path, directoryHint: .isDirectory)
-    guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+    let target = url.resolvingSymlinksInPath()
+    guard (try? target.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
       return nil
     }
     return url
-  }
-
-  nonisolated static func subdirectory(_ url: URL, of root: URL) -> String? {
-    let selected = url.resolvingSymlinksInPath()
-    let root = root.resolvingSymlinksInPath()
-    var relationship = FileManager.URLRelationship.other
-    do {
-      try FileManager.default.getRelationship(
-        &relationship, ofDirectoryAt: root, toItemAt: selected)
-      guard relationship == .contains,
-        try selected.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
-      else { return nil }
-      return selected.path
-    } catch {
-      return nil
-    }
   }
 
   func showCommandError(_ title: String, _ reason: String) {

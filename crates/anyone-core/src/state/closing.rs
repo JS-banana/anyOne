@@ -12,6 +12,7 @@ pub(super) struct Closing {
     auto_archive: bool,
     waiting: VecDeque<Finish>,
     releasing: Option<Finish>,
+    checking: Option<Finish>,
     confirming: Option<(CommandId, Outcome)>,
 }
 
@@ -109,6 +110,7 @@ impl Closing {
             // A pending auto archive never blocks an explicit user decision.
             .filter(|job| job.request().is_some())
             .chain(&self.releasing)
+            .chain(&self.checking)
             .any(|job| job.runs.iter().any(|(id, _)| *id == uuid))
     }
 }
@@ -215,7 +217,7 @@ impl State {
     }
 
     pub(super) fn list_deadline(&self) -> Option<Instant> {
-        if self.daemon_restart.is_some() || self.inventory.listing {
+        if self.daemon_restart.is_some() || self.inventory.listing || self.spawning.is_some() {
             return None;
         }
         self.inventory
@@ -266,6 +268,12 @@ impl State {
     }
 
     pub(super) fn invalidate_uuid_releases(&mut self) {
+        // A projected inventory and its reservation belong to one socket.
+        // The worker may still return, but no release is authorized by then.
+        if let Some(job) = self.closing.checking.take() {
+            self.inventory.listing = false;
+            self.finish_result(job, Err(Error::OldProcessUnavailable));
+        }
         for session in &mut self.sessions {
             session.uuid_released = false;
         }
@@ -484,7 +492,12 @@ impl State {
         if let Some((request, _)) = self.closing.confirming.take() {
             self.complete(request, Err(Error::Runtime(RuntimeError::System)));
         }
-        if let Some(job) = self.closing.releasing.take() {
+        if let Some(job) = self
+            .closing
+            .releasing
+            .take()
+            .or_else(|| self.closing.checking.take())
+        {
             let _ = self.runtime.resolve_exited(false);
             self.finish_result(job, Err(Error::Runtime(RuntimeError::System)));
         }
@@ -497,31 +510,63 @@ impl State {
         let Some(job) = self.closing.releasing.take() else {
             return false;
         };
-        let result = match reply {
-            Err(error) => Err(Error::Runtime(error.clone())),
-            Ok(_) if matches!(job.action, FinishAction::Cancelled) => Err(Error::Invalid),
-            Ok(rows) => self.commit_finish(&job, rows),
-        };
-        // The socket command is ordered before any subsequent focus/launch.
-        // On a lost connection the daemon cancels its reservation instead.
-        if let Err(error) = self.runtime.resolve_exited(result.is_ok()) {
-            self.warn(Error::Runtime(error));
-        }
-        if let Ok(outcome) = result
-            && self.inventory.release_exited
-        {
-            // A projected List does not prove that a UUID can be reused.
-            // Keep subsequent actions behind the ordinary List barrier until
-            // the owner has processed the commit, even across reconnection.
-            self.closing.confirming = job.request().map(|request| (request, outcome));
-            self.list_sessions();
-            return true;
-        }
         let projected = reply.as_ref().is_ok_and(|rows| {
             !rows
                 .iter()
                 .any(|r| job.runs.iter().any(|(id, _)| r.uuid == *id))
         });
+        // A transcript can disappear while the daemon prepares its
+        // reservation. Keep the screen and the List barrier until checked.
+        if projected && let FinishAction::Reopen(request) = job.action {
+            let (uuid, run) = job.runs[0];
+            self.inventory.listing = true;
+            self.closing.checking = Some(job);
+            self.inspect(request, history::Query::Commit(uuid, run));
+            return true;
+        }
+        let result = match reply {
+            Err(error) => Err(Error::Runtime(error.clone())),
+            Ok(_) if matches!(job.action, FinishAction::Cancelled) => Err(Error::Invalid),
+            Ok(rows) => self.commit_finish(&job, rows),
+        };
+        self.resolve_finish(job, result, projected)
+    }
+
+    pub(super) fn finish_checked(&mut self, request: CommandId, check: Result<(), Error>) {
+        let Some(job) = self
+            .closing
+            .checking
+            .take_if(|job| job.request() == Some(request))
+        else {
+            return;
+        };
+        self.inventory.listing = false;
+        // The projected inventory excluded every member of this job.
+        let result = check.and_then(|()| self.commit_finish(&job, &[]));
+        self.resolve_finish(job, result, true);
+    }
+
+    fn resolve_finish(
+        &mut self,
+        job: Finish,
+        result: Result<Outcome, Error>,
+        projected: bool,
+    ) -> bool {
+        // The socket command is ordered before any subsequent focus/launch.
+        // On a lost connection the daemon cancels its reservation instead.
+        if let Err(error) = self.runtime.resolve_exited(result.is_ok()) {
+            self.warn(Error::Runtime(error));
+        }
+        if let Ok(outcome) = &result
+            && self.inventory.release_exited
+        {
+            // A projected List does not prove that a UUID can be reused.
+            // Keep subsequent actions behind the ordinary List barrier until
+            // the owner has processed the commit, even across reconnection.
+            self.closing.confirming = job.request().map(|request| (request, outcome.clone()));
+            self.list_sessions();
+            return true;
+        }
         self.push_snapshot();
         self.finish_result(job, result);
         projected

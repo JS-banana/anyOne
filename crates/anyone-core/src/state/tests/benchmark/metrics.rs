@@ -128,17 +128,52 @@ pub(super) struct Interval {
     io_callbacks: u64,
 }
 
+#[allow(deprecated)]
+fn cpu_percent(elapsed: f64) -> impl Fn(u64) -> f64 {
+    let mut base = libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
+    // SAFETY: base is writable storage for the timebase.
+    let status = unsafe { libc::mach_timebase_info(&mut base) };
+    assert_eq!(status, libc::KERN_SUCCESS);
+    move |ticks: u64| {
+        100.0 * ticks as f64 * f64::from(base.numer) / f64::from(base.denom) / 1e9 / elapsed
+    }
+}
+
+// Sample outside the signed App. Do not charge the test driver or the
+// synthetic terminal processes to the GUI, or invent per-thread readings.
+pub(super) fn window_interval(pids: [i32; 2], label: &str, until: Duration) {
+    let start = monotonic();
+    assert!(start < until, "missed {label} input gate");
+    let before = pids.map(Usage::of);
+    let mut peak = 0;
+    let after = loop {
+        sleep_until(until.min(monotonic() + Duration::from_millis(100)));
+        let current = pids.map(Usage::of);
+        peak = peak.max(current[0].footprint + current[1].footprint);
+        if monotonic() >= until {
+            break current;
+        }
+    };
+    let elapsed = (monotonic() - start).as_secs_f64();
+    let diff = |get: fn(Usage) -> u64| -> [u64; 2] {
+        std::array::from_fn(|i| get(after[i]) - get(before[i]))
+    };
+    let [app, daemon] = diff(|p| p.cpu_ticks).map(cpu_percent(elapsed));
+    let [a, d] = after.map(|p| p.footprint as f64 / 1e6);
+    println!(
+        "{label} {elapsed:.3}s: app={app:.3}%, daemon={daemon:.3}%, combined={:.3}% (one core); footprint app={a:.2}, daemon={d:.2}, combined={:.2}, sampled peak={:.2} MB; disk read/write bytes [app, daemon] {:?}/{:?}",
+        app + daemon,
+        a + d,
+        peak as f64 / 1e6,
+        diff(|p| p.disk_read),
+        diff(|p| p.disk_written),
+    );
+}
+
 impl Interval {
-    #[allow(deprecated)]
     pub(super) fn between(before: Sample, after: Sample) -> Self {
         let elapsed = (after.time - before.time).as_secs_f64();
-        let mut base = libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
-        // SAFETY: base is writable storage for the timebase.
-        let status = unsafe { libc::mach_timebase_info(&mut base) };
-        assert_eq!(status, libc::KERN_SUCCESS);
-        let cpu = |ticks: u64| {
-            100.0 * ticks as f64 * f64::from(base.numer) / f64::from(base.denom) / 1e9 / elapsed
-        };
+        let cpu = cpu_percent(elapsed);
         let diff = |get: fn(Usage) -> u64| {
             std::array::from_fn(|i| get(after.processes[i]) - get(before.processes[i]))
         };

@@ -20,6 +20,7 @@ final class WorkspacePanels {
     var closing = false
   }
   private var entries: [Kind: Entry] = [:]
+  var onChange: () -> Void = {}
 
   var open: [Kind: any WorkspacePanel] { entries.mapValues(\.panel) }
 
@@ -33,7 +34,9 @@ final class WorkspacePanels {
       guard let self, let panel, self.entries[kind]?.panel === panel else { return }
       self.entries[kind] = nil
       onDismiss()
+      self.onChange()
     }
+    onChange()
   }
 
   /// Asks each current panel to close once; repeated requests wait for its dismissal.

@@ -18,6 +18,8 @@ struct WorkspaceChangesTests {
       project.changed_files = 12
       project.lines_added = 1887
       project.lines_removed = 909
+      project.git_revision = 123
+      project.git_refreshing = true
       return withUnsafePointer(to: project) {
         raw.projects = $0
         raw.project_count = 1
@@ -28,14 +30,26 @@ struct WorkspaceChangesTests {
       let file = AnyoneGitChange(
         path: path.baseAddress, path_len: path.count, kind: AnyoneGitRenamed.rawValue,
         lines_added: 2, lines_removed: 1, binary: false, available: true)
-      return withUnsafePointer(to: file) {
-        WorkspaceGitChanges(AnyoneGitChangeList(files: $0, file_count: 1, total_count: 502))
+      return withUnsafePointer(to: file) { file in
+        withTerminalText("/repo-wt/topic") { tree in
+          withTerminalText("/repo-wt/topic/src") { cwd in
+            withTerminalText("topic") { branch in
+              WorkspaceGitChanges(
+                AnyoneGitChangeList(
+                  files: file, file_count: 1, total_count: 502, revision: 123,
+                  cwd: cwd, worktree: tree, branch: branch, has_head: true))
+            }
+          }
+        }
       }
     }
     branch.removeAll()
     path.removeAll()
     let git = try #require(WorkspaceSidebarContent(snapshot: snapshot).groups.first?.git)
     #expect(git.isReady)
+    #expect(git.revision == 123 && git.refreshing)
+    #expect(list.revision == 123 && list.hasHead && list.branch == "topic")
+    #expect(list.cwd == "/repo-wt/topic/src" && list.worktree == "/repo-wt/topic")
     #expect(git.branch == "feature/sidebar")
     #expect(git.accessibilityValue == "12 个文件改动，增加 1887 行，删除 909 行")
     let file = try #require(list.files.first)
@@ -43,7 +57,7 @@ struct WorkspaceChangesTests {
     #expect(file.status.letter == "R")
     #expect(file.displayPath == "new folder/line\\nbreak.swift")
     #expect(
-      file.url(in: "/tmp/test repository").path
+      file.url(in: "/tmp/test repository")?.path
         == "/tmp/test repository/new folder/line\nbreak.swift")
     #expect(file.added == 2 && file.removed == 1)
   }
@@ -78,6 +92,27 @@ struct WorkspaceChangesTests {
     #expect(closed)
   }
 
+  @Test func spaceCanPreviewDeletedFilesWithoutTurningReturnIntoAnotherAction() throws {
+    let first = file("one", AnyoneGitModified.rawValue)
+    let deleted = file("two", AnyoneGitDeleted.rawValue, available: false)
+    let state = WorkspaceChangesState(project: .init(id: 2, name: "repo", root: "/project"))
+    var seen: [String] = []
+    state.onPreview = { seen.append($0.displayPath) }
+    state.onOpen = { _ in Issue.record("deleted row must not open externally") }
+    state.receive(.init(files: [first, deleted], total: 2), finished: true)
+    #expect(try state.handle(key(125)))
+    #expect(state.selected == deleted.id)
+    #expect(try state.handle(key(36)))
+    #expect(try state.handle(key(49, " ", repeatKey: true)))
+    #expect(seen.isEmpty)
+    #expect(try state.handle(key(49, " ")))
+    #expect(seen == ["two"])
+    #expect(try !state.handle(key(49, " ", modifiers: [.command])))
+    state.invalidate("过期")
+    state.preview(deleted)
+    #expect(seen == ["two"])
+  }
+
   @Test func copiesTheClickedPathRelativeToTheProjectOrInFullWithoutEscapingIt() {
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
@@ -88,6 +123,7 @@ struct WorkspaceChangesTests {
     let deleted = file("gone", AnyoneGitDeleted.rawValue, available: false)
     let invalid = WorkspaceGitChanges.File(
       path: [0xFF], kind: AnyoneGitModified.rawValue, added: 1, removed: 0)
+    #expect(invalid.url(in: "/repo") == nil)
     state.receive(.init(files: [first, clicked, deleted, invalid], total: 4), finished: false)
     state.copyPath(of: clicked, relative: true, to: board)
     #expect(state.selected == first.id)
@@ -123,6 +159,69 @@ struct WorkspaceChangesTests {
     #expect(opened.isEmpty)
     #expect(try state.handle(key(76)))
     #expect(opened == ["other.swift"])
+  }
+
+  @Test func aSiblingCheckoutCannotSupplyTheSummaryListOrCopiedPathOfAnotherRun() throws {
+    let one = WorkspaceSnapshot.Session.make(cwd: "/repo", coreID: 7)
+    let two = WorkspaceSnapshot.Session.make(cwd: "/sibling/src", coreID: 8)
+    var project = WorkspaceSnapshot.Project(
+      id: 1, name: "demo", root: "/repo",
+      git: .init(
+        state: AnyoneGitReady.rawValue, branch: "main", cwd: "/repo",
+        worktree: "/repo", revision: 11))
+    let snapshot = WorkspaceSnapshot.make(projects: [project], sessions: [one, two])
+    let pending = try #require(
+      WorkspaceSidebarContent(snapshot: snapshot, selected: two.id).groups.first)
+    #expect(!pending.git.isReady && pending.git.refreshing && pending.git.branch == nil)
+    let state = WorkspaceChangesState(project: project, session: two)
+    let file = file("src/same.txt", AnyoneGitModified.rawValue)
+    let stale = WorkspaceGitChanges(
+      files: [file], total: 1, revision: 11, cwd: one.cwd,
+      worktree: "/repo", branch: "main")
+    state.receive(stale, finished: false)
+    #expect(state.list == nil && state.root == two.cwd)
+    project.git = .init(
+      state: AnyoneGitReady.rawValue, branch: "topic", changedFiles: 1,
+      cwd: two.cwd, worktree: "/sibling", revision: 12)
+    let actual = WorkspaceSnapshot.make(projects: [project], sessions: [one, two])
+    let selected = try #require(
+      WorkspaceSidebarContent(snapshot: actual, selected: two.id).groups.first)
+    #expect(selected.git.branch == "topic" && selected.git.changedFiles == 1)
+    let current = WorkspaceGitChanges(
+      files: [file], total: 1, revision: 12, cwd: two.cwd,
+      worktree: "/sibling", branch: "topic")
+    state.receive(current, finished: true)
+    state.receive(stale, finished: false)
+    #expect(state.list?.revision == 12 && state.root == "/sibling")
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    state.copyPath(of: file, relative: false, to: board)
+    #expect(board.string(forType: .string) == "/sibling/src/same.txt")
+    #expect(file.url(in: state.root)?.path == "/sibling/src/same.txt")
+    #expect(state.matchesProject(in: actual))
+    let replacement = WorkspaceSnapshot.Session.make(id: two.id, cwd: two.cwd, coreID: 9)
+    #expect(!state.matchesProject(in: .make(projects: [project], sessions: [one, replacement])))
+  }
+
+  @Test func aBranchChangeDoesNotSilentlySelectTheSameNamedFileOnReturn() throws {
+    let state = WorkspaceChangesState(project: .init(id: 1, name: "demo", root: "/repo"))
+    let file = file("same.txt", AnyoneGitModified.rawValue)
+    state.receive(
+      .init(
+        files: [file], total: 1, revision: 7, cwd: "/repo", worktree: "/repo",
+        branch: "main"), finished: false)
+    #expect(state.selected == file.id)
+    state.receive(
+      .init(
+        files: [file], total: 1, revision: 8, cwd: "/repo", worktree: "/repo",
+        branch: "next"), finished: true)
+    #expect(state.selected == nil)
+    state.onOpen = { _ in Issue.record("The old selection was not valid on the new branch") }
+    #expect(try state.handle(key(36)))
+    state.invalidate("文件已变化")
+    state.receive(.init(files: [file], total: 1, revision: 7), finished: true)
+    #expect(state.selected == nil && state.list == nil && state.openError != nil)
+    state.open(file)
   }
 
   @Test(arguments: [false, true])
@@ -212,6 +311,22 @@ struct WorkspaceChangesTests {
     #expect(!summary.showsChanges)
   }
 
+  @Test func checkoutLabelUsesTheVerifiedPathEvenWhenNamesMatch() {
+    let root = "/work/main/client"
+    var summary = WorkspaceGitSummary(state: AnyoneGitReady.rawValue, branch: "main")
+    #expect(summary.scope(in: root) == "项目根")
+    summary.cwd = root + "/src"
+    summary.worktree = root
+    #expect(summary.scope(in: root) == nil)
+    summary.cwd = "/work/topic/client/src"
+    summary.worktree = "/work/topic/client"
+    #expect(summary.scope(in: root) == "topic/client")
+    summary.worktree = "/work/topic/other"
+    #expect(summary.scope(in: root) == "other")
+    summary.state = AnyoneGitFailed.rawValue
+    #expect(summary.scope(in: root) == nil)
+  }
+
   @Test func lineCountsUseGreenForAddsAndRedForRemovals() throws {
     let added = try #require(NSColor(GitLineCounts.addedColor).usingColorSpace(.sRGB))
     let removed = try #require(NSColor(GitLineCounts.removedColor).usingColorSpace(.sRGB))
@@ -228,7 +343,7 @@ struct WorkspaceChangesTests {
 
     #expect(untracked.lineCountPlaceholder == "—")
     #expect("\(untracked.status.accessibility)，\(untracked.accessibilityLineCounts)" == "未跟踪，未统计行数")
-    #expect(binary.lineCountPlaceholder == "–" && binary.accessibilityLineCounts == "二进制文件")
+    #expect(binary.lineCountPlaceholder == "二进制" && binary.accessibilityLineCounts == "二进制文件")
     #expect(
       tracked.lineCountPlaceholder == nil && tracked.accessibilityLineCounts == "增加 1 行，删除 2 行")
   }

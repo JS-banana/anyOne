@@ -183,6 +183,91 @@ fn user_changes_publish_before_results_and_keep_session_launch_snapshots() {
 }
 
 #[test]
+fn permission_review_precedes_persistence_and_is_single_use_across_profile_edits() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut client = f.open();
+    let project = client.project(&f.project);
+    let edit = client
+        .workspace
+        .update_profile(
+            3,
+            crate::profile::Field::ExtraArgs,
+            "--dangerously-skip-permissions".into(),
+        )
+        .unwrap();
+    client.result(edit).unwrap();
+    let (snapshot, ..) =
+        client.snapshot(|s| s.profiles.iter().any(|p| p.id == 3 && p.launch_risks != 0));
+    let revision = snapshot
+        .profiles
+        .iter()
+        .find(|p| p.id == 3)
+        .unwrap()
+        .revision;
+    let new = |ws: &Workspace| ws.create_session(project, f.project.clone(), 3).unwrap();
+    let expected = Outcome::LaunchReview {
+        agent: crate::agents::AgentKind::Agy,
+        risks: crate::ffi::ANYONE_LAUNCH_BYPASS,
+        recovery: None,
+    };
+    let (request, _) = new(&client.workspace);
+    assert_eq!(client.result(request).unwrap(), expected);
+    let cancel = client.workspace.resolve_launch(request, false).unwrap();
+    assert_eq!(client.result(cancel).unwrap(), Outcome::Done);
+    let replay = client.workspace.resolve_launch(request, true).unwrap();
+    assert!(matches!(client.result(replay), Err(Error::Invalid)));
+    assert!(remote_list(&f.home).is_empty());
+    assert!(
+        store::Store::open_at(&f.home)
+            .unwrap()
+            .0
+            .load()
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
+
+    let pick = client
+        .workspace
+        .queue_picked_session(
+            project,
+            f.project.clone(),
+            3,
+            revision,
+            0,
+            ("custom".into(), "".into()),
+        )
+        .unwrap();
+    assert_eq!(client.result(pick).unwrap(), expected);
+    let edit = client
+        .workspace
+        .update_profile(3, crate::profile::Field::Model, "different".into())
+        .unwrap();
+    client.result(edit).unwrap();
+    let stale = client.workspace.resolve_launch(pick, true).unwrap();
+    assert!(matches!(
+        client.result(stale),
+        Err(Error::InvalidProfile(_))
+    ));
+    assert!(remote_list(&f.home).is_empty());
+    let (request, uuid) = new(&client.workspace);
+    assert_eq!(client.result(request).unwrap(), expected);
+    let yes = client.workspace.resolve_launch(request, true).unwrap();
+    assert_eq!(client.result(yes).unwrap(), Outcome::Session(uuid));
+    assert_eq!(remote_list(&f.home).len(), 1);
+    let replay = client.workspace.resolve_launch(request, true).unwrap();
+    assert!(matches!(client.result(replay), Err(Error::Invalid)));
+    drop(client);
+    let mut attached = f.open();
+    attached.snapshot(|s| session(s, uuid).is_some_and(|s| s.core_id.is_some()));
+    let focus = attached.workspace.focus(uuid).unwrap();
+    assert_eq!(attached.result(focus).unwrap(), Outcome::Done);
+    assert_eq!(remote_list(&f.home).len(), 1);
+}
+
+#[test]
 fn picker_persists_only_the_session_and_rejects_a_stale_choice() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
@@ -201,8 +286,8 @@ fn picker_persists_only_the_session_and_rejects_a_stale_choice() {
             PathBuf::new(),
             saved.id,
             saved.revision,
-            model.into(),
-            effort.into(),
+            0,
+            (model.into(), effort.into()),
         )
         .unwrap()
     };
@@ -288,16 +373,13 @@ fn terminal_uses_only_the_current_default_shell_even_after_profile_id_reuse() {
     assert_eq!(client.result(other).unwrap(), Outcome::Profile(shell));
     let missing = client
         .workspace
-        .queue_terminal(project, PathBuf::new(), false)
+        .queue_terminal(project, PathBuf::new())
         .unwrap();
     assert!(matches!(
         client.result(missing),
         Err(Error::MissingTerminalProfile)
     ));
-    let removed_project = client
-        .workspace
-        .queue_terminal(-1, PathBuf::new(), true)
-        .unwrap();
+    let removed_project = client.workspace.queue_terminal(-1, PathBuf::new()).unwrap();
     assert!(matches!(
         client.result(removed_project),
         Err(Error::NotFound)
@@ -312,10 +394,7 @@ fn terminal_uses_only_the_current_default_shell_even_after_profile_id_reuse() {
         .unwrap();
     assert!(unchanged);
 
-    let request = client
-        .workspace
-        .queue_terminal(project, PathBuf::new(), true)
-        .unwrap();
+    let request = client.workspace.resolve_launch(missing, true).unwrap();
     let Outcome::Session(first) = client.result(request).unwrap() else {
         panic!("expected terminal after explicit rebuild");
     };
@@ -331,19 +410,38 @@ fn terminal_uses_only_the_current_default_shell_even_after_profile_id_reuse() {
 
     // A confirmation based on a stale missing-preset alert must use the
     // new default rather than copy it or silently resurrect old settings.
+    let remove = client
+        .workspace
+        .remove_profile(created.profile_id.unwrap())
+        .unwrap();
+    client.result(remove).unwrap();
+    let cwd = f.project.join("worktree");
+    fs::create_dir(&cwd).unwrap();
+    let missing = client
+        .workspace
+        .queue_terminal(project, cwd.clone())
+        .unwrap();
+    assert!(matches!(
+        client.result(missing),
+        Err(Error::MissingTerminalProfile)
+    ));
+    let add = client.workspace.add_profile("shell".into()).unwrap();
+    client.result(add).unwrap();
     let add = client.workspace.add_profile("shell".into()).unwrap();
     let Outcome::Profile(profile) = client.result(add).unwrap() else {
         panic!("expected shell profile");
     };
     let change = client.workspace.set_default_profile(profile).unwrap();
     client.result(change).unwrap();
-    let cwd = f.project.join("worktree");
-    fs::create_dir(&cwd).unwrap();
     for rebuild in [true, false] {
-        let request = client
-            .workspace
-            .queue_terminal(project, cwd.clone(), rebuild)
-            .unwrap();
+        let request = if rebuild {
+            client.workspace.resolve_launch(missing, true).unwrap()
+        } else {
+            client
+                .workspace
+                .queue_terminal(project, cwd.clone())
+                .unwrap()
+        };
         let Outcome::Session(id) = client.result(request).unwrap() else {
             panic!("expected terminal session");
         };

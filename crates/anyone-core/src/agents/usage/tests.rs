@@ -84,7 +84,21 @@ fn claude_counts_message_ids_and_times_the_last_block_and_legacy_parent() {
     assert_eq!(usage.tokens, Tokens::new(88, 13, 17, 1000, 19));
     assert_eq!(usage.context, 81);
     assert_eq!(usage.model.as_deref(), Some("fable"));
-    assert_eq!(usage.rate(), 100.0);
+    assert_eq!(usage.rate(), 300.0);
+    // Neither a late block of the old response nor a delayed, distinct
+    // response from the old model may re-enter the current window.
+    read(
+        &mut usage,
+        AgentKind::Claude,
+        r#"
+{"type":"assistant","requestRef":"req","timestamp":"2026-12-05T00:00:09Z","message":{"id":"msg","model":"opus","usage":{"output_tokens":400}}}
+{"type":"assistant","requestRef":"req","timestamp":"2026-12-05T00:00:10Z","message":{"id":"late","model":"opus","usage":{"output_tokens":500}}}
+{"type":"assistant","requestRef":"req","timestamp":"2026-12-05T00:00:12Z","message":{"id":"msg","model":"opus","usage":{"output_tokens":400}}}
+"#,
+    );
+    assert_eq!(usage.tokens.output, 1500);
+    assert_eq!(usage.model.as_deref(), Some("fable"));
+    assert_eq!(usage.rate(), 300.0);
 }
 
 #[test]
@@ -122,22 +136,24 @@ fn codex_uses_cumulative_usage_and_one_precisely_timed_sample() {
 {"type":"token_usage_record","timestamp":"2026-12-05T00:00:05Z","payload":{"model":"ignored","usage":{"input_tokens":50,"cached_input_tokens":10,"cache_write_input_tokens":6,"output_tokens":600,"reasoning_output_tokens":40}}}
 {"type":"event_msg","timestamp":"2026-12-05T00:00:06Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":50,"cached_input_tokens":10,"cache_write_input_tokens":6,"output_tokens":600,"reasoning_output_tokens":40},"total_token_usage":{"input_tokens":180,"cached_input_tokens":32,"cache_write_input_tokens":10,"output_tokens":2010,"reasoning_output_tokens":200}}}}
 {"type":"event_msg","timestamp":"2026-12-05T00:00:08Z","payload":{"type":"token_count","info":{"last_token_usage":{},"total_token_usage":{"output_tokens":9000}}}}
-{"type":"turn_context","payload":{"model":"second"}}
 "#,
     );
     assert_eq!(usage.tokens, Tokens::new(148, 32, 10, 2010, 200));
     assert_eq!(usage.context, 56);
-    assert_eq!(usage.model.as_deref(), Some("second"));
-    assert_eq!(usage.model_at_ms, None);
+    assert_eq!(usage.model.as_deref(), Some("first"));
     assert_eq!(usage.rate(), 150.0);
     assert_eq!(usage.speed.samples.len(), 1);
     read(
         &mut usage,
         AgentKind::Codex,
         r#"
+{"type":"turn_context","payload":{"model":"second"}}
 {"type":"token_usage_record","payload":{"usage":{"input_tokens":90,"output_tokens":40},"thread_token_usage":{"input_tokens":270,"cached_input_tokens":32,"output_tokens":2050}}}
 "#,
     );
+    assert_eq!(usage.model.as_deref(), Some("second"));
+    assert_eq!(usage.model_at_ms, None);
+    assert_eq!(usage.rate(), 0.0);
     assert_eq!(usage.tokens, Tokens::new(238, 32, 0, 2050, 0));
     assert_eq!(usage.context, 90);
 }
@@ -150,6 +166,7 @@ fn older_codex_uses_token_count_as_response_end() {
         AgentKind::Codex,
         r#"
 {"type":"event_msg","timestamp":"2026-12-05T00:00:00Z","payload":{"type":"task_started"}}
+{"type":"turn_context","payload":{"model":"first"}}
 {"type":"response_item","timestamp":"2026-12-05T00:00:02Z","payload":{"type":"custom_tool_call"}}
 {"type":"event_msg","timestamp":"2026-12-05T00:00:08Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":800},"total_token_usage":{"input_tokens":40,"output_tokens":1400}}}}
 "#,
@@ -178,13 +195,14 @@ fn pi_and_agy_count_only_valid_responses_and_use_vendor_timings() {
 {"type":"PLANNER_RESPONSE","step_index":8,"status":"DONE","model":"carbon","input_tokens":60,"output_tokens":900,"created_at":"2026-12-05T00:00:10Z","tool_calls":[]}
 {"type":"GENERIC","step_index":9,"created_at":"2026-12-05T00:00:11Z"}
 "#;
-    for (kind, records, tokens, context, model) in [
+    for (kind, records, tokens, context, model, rate) in [
         (
             AgentKind::Pi,
             pi,
             Tokens::new(21, 7, 9, 1399, 100),
             14,
             "second",
+            400.0,
         ),
         (
             AgentKind::Agy,
@@ -192,6 +210,7 @@ fn pi_and_agy_count_only_valid_responses_and_use_vendor_timings() {
             Tokens::new(81, 18, 0, 1500, 0),
             60,
             "carbon",
+            0.0,
         ),
     ] {
         let mut usage = Usage::default();
@@ -199,8 +218,126 @@ fn pi_and_agy_count_only_valid_responses_and_use_vendor_timings() {
         assert_eq!(usage.tokens, tokens, "{kind:?}");
         assert_eq!(usage.context, context, "{kind:?}");
         assert_eq!(usage.model.as_deref(), Some(model), "{kind:?}");
-        assert_eq!(usage.rate(), 200.0, "{kind:?}");
+        assert_eq!(usage.rate(), rate, "{kind:?}");
     }
+}
+
+#[test]
+fn pi_model_change_stops_showing_the_prior_rate_before_the_next_reply() {
+    let fixture = include_str!("../../../tests/fixtures/transcripts/pi.jsonl");
+    let change = fixture
+        .lines()
+        .find(|line| line.contains(r#""model_change""#))
+        .unwrap();
+    let mut usage = Usage::default();
+    read(
+        &mut usage,
+        AgentKind::Pi,
+        r#"{"type":"message","message":{"role":"assistant","model":"first","durationMs":2000,"usage":{"output":600}}}"#,
+    );
+    assert_eq!(usage.rate(), 300.0);
+    read(&mut usage, AgentKind::Pi, change);
+    assert_eq!(usage.model.as_deref(), Some("gpt-6.1-terra"));
+    assert_eq!(usage.tokens.output, 600);
+    assert_eq!(usage.rate(), 0.0);
+}
+
+#[test]
+fn delayed_pi_responses_keep_their_usage_but_not_their_old_speed() {
+    let mut usage = Usage::default();
+    read(
+        &mut usage,
+        AgentKind::Pi,
+        r#"
+{"type":"message","message":{"role":"assistant","model":"a","responseId":"a1","timestamp":1000,"durationMs":4000,"usage":{"output":400}}}
+{"type":"message","message":{"role":"assistant","model":"b","responseId":"b1","timestamp":3000,"durationMs":1000,"usage":{"output":500}}}
+{"type":"message","message":{"role":"assistant","model":"a","responseId":"a2","timestamp":2000,"durationMs":4000,"usage":{"output":600}}}
+{"type":"message","message":{"role":"assistant","model":"b","responseId":"b2","timestamp":4000,"durationMs":2000,"usage":{"output":400}}}
+{"type":"message","message":{"role":"assistant","model":"a","responseId":"a1","durationMs":4000,"usage":{"output":400}}}
+"#,
+    );
+    assert_eq!(usage.model.as_deref(), Some("b"));
+    assert_eq!(usage.tokens.output, 1900);
+    assert_eq!(usage.rate(), 300.0);
+    read(
+        &mut usage,
+        AgentKind::Pi,
+        r#"
+{"type":"message","message":{"role":"assistant","model":"a","responseId":"a3","timestamp":7000,"durationMs":2000,"usage":{"output":600}}}
+{"type":"message","message":{"role":"assistant","model":"a","responseId":"a4","timestamp":2000,"durationMs":4000,"usage":{"output":400}}}
+"#,
+    );
+    assert_eq!(usage.model.as_deref(), Some("a"));
+    assert_eq!(usage.tokens.output, 2900);
+    assert_eq!(usage.rate(), 300.0);
+}
+
+#[test]
+fn codex_keeps_timing_anchors_with_the_current_model() {
+    let mut usage = Usage::default();
+    read(
+        &mut usage,
+        AgentKind::Codex,
+        r#"
+{"type":"turn_context","timestamp":"2026-12-05T00:00:01Z","payload":{"model":"a"}}
+{"type":"response_item","payload":{"type":"reasoning"}}
+{"type":"turn_context","timestamp":"2026-12-05T00:00:04Z","payload":{"model":"b"}}
+{"type":"response_item","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:00:06Z","payload":{"usage":{"output_tokens":600}}}
+{"type":"turn_context","timestamp":"2026-12-05T00:00:02Z","payload":{"model":"a"}}
+{"type":"response_item","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:00:03Z","payload":{"usage":{"output_tokens":400}}}
+{"type":"response_item","timestamp":"2026-12-05T00:00:03Z","payload":{"type":"function_call_output"}}
+{"type":"response_item","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:00:04Z","payload":{"usage":{"output_tokens":900}}}
+"#,
+    );
+    assert_eq!(usage.model.as_deref(), Some("b"));
+    assert_eq!(usage.tokens.output, 1900);
+    assert_eq!(usage.rate(), 300.0);
+    read(
+        &mut usage,
+        AgentKind::Codex,
+        r#"
+{"type":"turn_context","timestamp":"2026-12-05T00:00:07Z","payload":{"model":"b"}}
+{"type":"response_item","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:00:09Z","payload":{"usage":{"output_tokens":200}}}
+"#,
+    );
+    assert_eq!(usage.rate(), 200.0);
+    read(
+        &mut usage,
+        AgentKind::Codex,
+        r#"
+{"type":"turn_context","timestamp":"2026-12-05T00:00:10Z","payload":{"model":"a"}}
+{"type":"response_item","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:00:12Z","payload":{"usage":{"output_tokens":600}}}
+{"type":"response_item","timestamp":"2026-12-05T00:00:02Z","payload":{"type":"function_call_output"}}
+{"type":"response_item","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:00:03Z","payload":{"usage":{"output_tokens":400}}}
+{"type":"turn_context","timestamp":"2026-12-05T00:00:02Z","payload":{"model":"a"}}
+{"type":"response_item","payload":{"type":"reasoning"}}
+{"type":"token_usage_record","timestamp":"2026-12-05T00:00:03Z","payload":{"usage":{"output_tokens":400}}}
+"#,
+    );
+    assert_eq!(usage.tokens.output, 3500);
+    assert_eq!(usage.rate(), 300.0);
+}
+
+#[test]
+fn agy_times_only_the_current_models_completed_tool_steps() {
+    let mut usage = Usage::default();
+    read(
+        &mut usage,
+        AgentKind::Agy,
+        r#"
+{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-05T00:00:01Z","model":"a","output_tokens":600,"tool_calls":[{}]}
+{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-05T00:00:04Z","model":"b","output_tokens":800,"tool_calls":[{}]}
+{"type":"GENERIC","step_index":3,"created_at":"2026-12-05T00:00:06Z"}
+"#,
+    );
+    assert_eq!(usage.tokens.output, 1400);
+    assert_eq!(usage.rate(), 400.0);
 }
 
 #[test]

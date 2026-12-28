@@ -145,6 +145,17 @@ extension WorkspaceIntegrationTests {
       #expect(controller.findBar.isHidden && window.firstResponder === terminal)
       #expect(!input.contains(terminalEscape))
 
+      let closedByCommand = try openDrawer()
+      let close = try key(13, "w", modifiers: .command, windowNumber: window.windowNumber)
+      try #require(window.performKeyEquivalent(with: close))
+      #expect(closedByCommand.superview == nil && window.firstResponder === terminal)
+      let held = try key(
+        13, "w", modifiers: .command, repeatKey: true, windowNumber: window.windowNumber)
+      #expect(window.performKeyEquivalent(with: held))
+      window.sendEvent(
+        try key(13, "w", modifiers: .command, type: .keyUp, windowNumber: window.windowNumber))
+      #expect(window.attachedSheet == nil && controller.selection == first)
+
       let shortcut = try openDrawer()
       try pressNumber(for: first)
       #expect(controller.selection == first && window.firstResponder === terminal)
@@ -157,6 +168,79 @@ extension WorkspaceIntegrationTests {
     }
   }
 
+  @Test @MainActor func changedTranscriptPreservesLastScreenAndSeparateLaunchKeepsHistory()
+    async throws
+  {
+    let fixture = #"""
+      #!/bin/sh
+      dir="$HOME/.claude/projects/demo"
+      /bin/mkdir -p "$dir"
+      printf '{"type":"user","sessionId":"%s","message":{"content":"original"}}\n' "$ANYONE_SESSION_ID" > "$dir/$ANYONE_SESSION_ID.jsonl"
+      printf 'original screen\n'
+      """#
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(claude: fixture, nativeWindow: native) {
+      main, workspace, project, shell, cwd in
+      native.instance = .isolated(86)
+      let profile = try #require(workspace.snapshot?.profiles.first { $0.agentKind == "claude" })
+      let created = try await submit(
+        .createSession(projectID: project.id, cwd: cwd.path, profileID: profile.id), to: workspace)
+      guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
+      main.selectSession(id)
+      try await poll { main.agentEnd?.recovery == .resume }
+      let original = try #require(main.agentEnd)
+      let core = try #require(main.selectedSession?.coreID)
+      let file = URL(filePath: project.root).deletingLastPathComponent()
+        .appending(path: ".claude/projects/demo/\(id.uuidString.lowercased()).jsonl")
+      let moved = file.appendingPathExtension("moved")
+      try FileManager.default.moveItem(at: file, to: moved)
+      main.performEndAction(.resume, for: original.run)
+      try await poll { main.agentEnd?.recovery.needsReview == true }
+      #expect(main.selectedSession?.coreID == core && main.agentEnd?.run == original.run)
+      #expect(main.terminal?.isHidden == false)
+      main.performEndAction(.resume, for: original.run)
+      try await poll { native.attachedSheet != nil }
+      native.endSheet(try #require(native.attachedSheet), returnCode: .alertFirstButtonReturn)
+      try await poll { native.attachedSheet == nil }
+      #expect(main.selectedSession?.coreID == core && workspace.snapshot?.sessions.count == 1)
+      main.performEndAction(.archive, for: original.run)
+      try await poll { main.canReopenLatest && main.selection == nil }
+      main.reopenSession(nil)
+      main.showProfiles(for: project.id, cwd: cwd.path)
+      try await poll { main.canReopenLatest }
+      #expect(main.pickingProfile && main.panels.open[.history] == nil)
+      main.closePicker()
+      try await poll { !main.pickingProfile }
+      main.reopenSession(nil)
+      try await poll { main.historyHasKeyWindow && main.canReopenLatest }
+      let history = try #require(panel(WorkspaceHistoryPopover.self, in: main))
+      try await poll { !history.state.loading }
+      #expect(workspace.snapshot?.sessions.isEmpty == true && history.state.reopenError != nil)
+      let row = try #require(history.state.rows.first)
+      #expect(row.id == id && row.cwd == cwd.path && row.recovery.needsReview)
+      history.state.open(id)
+      try await poll { native.attachedSheet != nil }
+      native.endSheet(try #require(native.attachedSheet), returnCode: .alertThirdButtonReturn)
+      try await poll { main.pickingProfile }
+      let picker = try #require(panel(LaunchPopover.self, in: main)?.state)
+      #expect(picker.directory == cwd.path && workspace.snapshot?.sessions.isEmpty == true)
+      try await poll { !picker.checkingDirectory }
+      try #require(picker.verified != nil)
+      picker.select(shell.id)
+      picker.start()
+      try await poll { main.selectedSession?.coreID != nil }
+      #expect(main.selection != id && main.selectedSession?.cwd == cwd.path)
+      try FileManager.default.moveItem(at: moved, to: file)
+      let refreshed = try await submit(
+        .listHistory(preferredProject: project.id, filter: ""), to: workspace)
+      guard case .history(let rows) = refreshed else { throw WorkspaceTestError.unexpectedOutcome }
+      #expect(rows.count == 1 && rows.first?.id == id && rows.first?.recovery == .resume)
+    }
+  }
+
   @Test @MainActor func endedAgentDefaultsToContinuationAndKeepsTheOriginalDirectory() async throws
   {
     let fixture = #"""
@@ -164,6 +248,10 @@ extension WorkspaceIntegrationTests {
       if [ -f "$HOME/first" ]; then
         printf 'retained main screen\n'
         exit 7
+      fi
+      if [ -n "$ANYONE_SESSION_ID" ]; then
+        /bin/mkdir -p "$HOME/.claude/projects/example"
+        printf '{"sessionId":"%s","type":"user"}\n' "$ANYONE_SESSION_ID" > "$HOME/.claude/projects/example/$ANYONE_SESSION_ID.jsonl"
       fi
       : > "$HOME/first"
       printf '\033[?1049hwork\033[?1049l'
@@ -179,7 +267,7 @@ extension WorkspaceIntegrationTests {
         .createSession(projectID: project.id, cwd: cwd.path, profileID: agent.id), to: workspace)
       guard case .session(let id) = created else { throw WorkspaceTestError.unexpectedOutcome }
       main.selectSession(id)
-      try await poll { main.agentEnd?.showsPage == true }
+      try await poll { main.agentEnd?.showsPage == true && main.agentEnd?.recovery == .resume }
       let first = try #require(main.agentEnd)
       let toolbar = try #require(
         native.contentView?.subviews.flatMap(\.subviews)
@@ -199,7 +287,7 @@ extension WorkspaceIntegrationTests {
       #expect(main.pendingContinuations.isEmpty)
       #expect(main.agentEnd?.run == first.run)
       native.sendEvent(enter)
-      try await poll { main.agentEnd?.reason == "退出码 7" }
+      try await poll { main.agentEnd?.reason == "退出码 7" && main.agentEnd?.recovery == .resume }
       let second = try #require(main.agentEnd)
       #expect(!second.showsPage && second.run != first.run)
       #expect(main.selectedSession?.id == id && main.selectedSession?.cwd == cwd.path)
@@ -220,7 +308,7 @@ extension WorkspaceIntegrationTests {
       try await poll { main.selectedSession?.agentKind == "shell" }
       #expect(main.selectedSession?.cwd == cwd.path && main.agentEnd == nil)
       main.selectSession(id)
-      #expect(main.agentEnd == second)
+      try await poll { main.agentEnd == second }
       #expect(main.perform(.close))
       try await poll { main.canReopenLatest && main.selection == nil }
       #expect(workspace.snapshot?.sessions.count == 1)
@@ -250,6 +338,87 @@ extension WorkspaceIntegrationTests {
       main.recoverSelectedSession(nil)
       try await poll { main.selectedSession?.coreID != nil }
       #expect(main.selectedSession?.coreID != old.coreID)
+    }
+  }
+
+  enum AfterReopen {
+    case shortcut(WorkspaceShortcut.Action)
+    case search, clearSearch, compose
+  }
+
+  @Test(arguments: [
+    AfterReopen.shortcut(.close), .shortcut(.choosePreset), .shortcut(.history),
+    .shortcut(.find), .search, .clearSearch, .compose,
+  ])
+  @MainActor func aLateReopenCannotReplaceANewerDialogOrActivateAnotherShell(
+    _ next: AfterReopen
+  ) async throws {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: .titled, backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { main, workspace, project, preset, cwd in
+      native.instance = .isolated(87)
+      let (first, second) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      // Leave one archive so canReopenLatest becomes true again only when
+      // the previous completion has actually run.
+      for id in [first, second] {
+        _ = try await submit(.closeSession(id), to: workspace)
+        try await poll { workspace.snapshot?.sessions.contains { $0.id == id } == false }
+      }
+      try #require(main.perform(.newTerminal))
+      try await poll { main.selectedSession?.coreID != nil && main.canReopenLatest && main.canFind }
+      let active = try #require(main.selectedSession)
+      if case .shortcut(let action) = next {
+        try #require(main.perform(.reopenLatest))
+        try #require(main.perform(action))
+      } else {
+        // An in-place edit of the original popup also owns its focus.
+        main.openHistory()
+        let history = try #require(panel(WorkspaceHistoryPopover.self, in: main))
+        try await poll { !history.state.loading }
+        let content = try #require(panel(WorkspaceHistoryContent.self, in: history))
+        let field = content.searchField
+        field.selectText(nil)
+        let editor = try #require(field.currentEditor() as? NSTextView)
+        history.state.open(second)
+        if case .compose = next {
+          editor.setMarkedText(
+            "zhongwen", selectedRange: NSRange(location: 8, length: 0),
+            replacementRange: editor.selectedRange())
+          try #require(editor.hasMarkedText() && history.state.filter.isEmpty)
+        } else {
+          history.state.search("new search")
+          if case .clearSearch = next { history.state.search("") }
+        }
+      }
+      #expect(!main.canReopenLatest)
+      defer {
+        if let sheet = native.attachedSheet {
+          native.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+        }
+        main.panels.closeAll()
+      }
+      try await poll { main.canReopenLatest && workspace.snapshot?.sessions.count == 2 }
+      #expect(main.selection == active.id && main.selectedSession?.coreID == active.coreID)
+      let resumed = try #require(workspace.snapshot?.sessions.first { $0.id != active.id })
+      #expect(resumed.lifecycle == AnyoneDormant.rawValue && resumed.coreID == nil)
+      switch next {
+      case .shortcut(.close): #expect(native.attachedSheet != nil)
+      case .shortcut(.choosePreset): #expect(main.pickingProfile)
+      case .shortcut(.history): #expect(main.panels.open[.history] != nil)
+      case .search, .clearSearch, .compose:
+        let history = try #require(panel(WorkspaceHistoryPopover.self, in: main))
+        if case .search = next { #expect(history.state.filter == "new search") }
+        if case .compose = next {
+          let content = try #require(panel(WorkspaceHistoryContent.self, in: history))
+          let editor = try #require(content.searchField.currentEditor() as? NSTextView)
+          #expect(editor.hasMarkedText() && editor.string == "zhongwen")
+        }
+      case .shortcut(.find): #expect(!main.findBar.isHidden)
+      default: Issue.record("Unexpected shortcut")
+      }
     }
   }
 

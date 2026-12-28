@@ -188,6 +188,14 @@ impl TapFile {
         };
         let (model, effort, cost) = match (row.agent_kind.as_str(), delivery.fields) {
             ("claude", Fields::Claude(fields)) => {
+                // The delivery path is keyed by our UUID, while Claude's
+                // status line names the conversation passed to --session-id
+                // or --resume. Do not infer this relationship for agy.
+                if let (Some(bound), Some(reported)) = (&row.vendor_session_id, &fields.session_id)
+                    && bound != reported
+                {
+                    return (windows, false);
+                }
                 if let Some(limits) = fields.rate_limits {
                     windows.primary = [limits.five_hour, limits.seven_day].map(|window| {
                         let window = window?;

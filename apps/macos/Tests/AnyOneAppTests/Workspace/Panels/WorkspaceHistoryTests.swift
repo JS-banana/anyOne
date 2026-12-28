@@ -6,6 +6,97 @@ import Testing
 
 @MainActor
 struct WorkspaceHistoryTests {
+  @Test func keysHandledInTheHistoryWindowStayThereThroughRelease() throws {
+    _ = NSApplication.shared
+    let owner = WorkspaceWindow(
+      contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+    owner.isReleasedWhenClosed = false
+    defer { owner.close() }
+    let history = WorkspaceHistoryPopover()
+    history.state.owner = owner
+    var forwarded = 0
+    owner.handlePopoverKey = { _ in
+      forwarded += 1
+      return true
+    }
+    for code: UInt16 in [36, 76, 53] {
+      // The search field and its hosting view can receive the press directly,
+      // bypassing the workspace window until the popover closes.
+      #expect(try history.handle(key(code)))
+      owner.sendEvent(try key(code, "", repeatKey: true, windowNumber: owner.windowNumber))
+      owner.sendEvent(try key(code, "", type: .keyUp, windowNumber: owner.windowNumber))
+    }
+    #expect(forwarded == 0)
+    owner.sendEvent(try key(53, "\u{1b}", windowNumber: owner.windowNumber))
+    #expect(forwarded == 1)
+  }
+
+  @Test(arguments: [false, true])
+  func heldArrowCannotMoveAReplacementPopup(history: Bool) throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 900, height: 600))
+    let window = main.window
+    defer { window.close() }
+    let first = row(1, title: "一")
+    let second = row(1, title: "二")
+    let third = row(1, title: "三")
+    let original: any WorkspacePanel
+    if history {
+      let panel = WorkspaceHistoryPopover()
+      panel.state.owner = window
+      panel.state.receive([first, second, third])
+      original = panel
+    } else {
+      original = WorkspaceChangesPopover(
+        project: .init(id: 1, name: "Demo", root: "/tmp"), owner: window)
+    }
+    main.panels.present(original, as: history ? .history : .changes)
+    let press = try key(125, "\u{F701}", windowNumber: window.windowNumber)
+    let held = try key(125, "\u{F701}", repeatKey: true, windowNumber: window.windowNumber)
+    let release = try key(125, "\u{F701}", type: .keyUp, windowNumber: window.windowNumber)
+    window.sendEvent(press)
+    original.onDismiss()
+    let replacement = WorkspaceHistoryPopover()
+    replacement.state.owner = window
+    replacement.state.receive([first, second, third])
+    main.panels.present(replacement, as: .history)
+    window.sendEvent(held)
+    window.sendEvent(release)
+    #expect(replacement.state.selected == first.id)
+    window.sendEvent(press)
+    #expect(replacement.state.selected == second.id)
+    window.sendEvent(held)
+    window.sendEvent(release)
+    #expect(replacement.state.selected == third.id)
+  }
+
+  @Test func historyRefreshCannotRedirectReturnToAnotherConversation() throws {
+    _ = NSApplication.shared
+    let state = WorkspaceHistoryState()
+    let first = row(1, title: "先前选中")
+    let next = row(1, title: "另一会话")
+    var opened: [UUID] = []
+    state.onOpen = { opened.append($0) }
+    state.receive([first, next])
+    try #require(state.selected == first.id)
+    state.receive([next])
+    #expect(state.selected == nil)
+    #expect(try state.handle(key(36)))
+    #expect(opened.isEmpty)
+    state.receive([])
+    state.receive([next])
+    #expect(state.selected == nil)
+    #expect(try state.handle(key(125)))
+    #expect(state.selected == next.id)
+    #expect(try state.handle(key(76, repeatKey: true)))
+    #expect(opened.isEmpty)
+    #expect(try state.handle(key(76)))
+    #expect(opened == [next.id])
+    state.search("先前")
+    state.receive([first])
+    #expect(state.selected == first.id)
+  }
+
   @Test func presentsGroupedHistoryAndHandlesKeysAndReopenFailure() throws {
     _ = NSApplication.shared
     let state = WorkspaceHistoryState()
@@ -19,13 +110,13 @@ struct WorkspaceHistoryTests {
     #expect(state.groups.map(\.id) == [1, 2])
     #expect(state.groups.map { $0.rows.map(\.id) } == [[first.id, second.id], [third.id]])
     #expect(second.displayTitle == "Codex · 13:07")
-    #expect(second.reopenHint == "没有可接续的记录，将新开对话")
-    #expect(first.reopenHint == nil)
+    #expect(second.recovery.action == "按原预设新建")
+    #expect(first.recovery.action == "继续原对话")
     let shell = WorkspaceHistoryRow(
       id: UUID(), projectID: 1, projectName: "项目", agent: "shell", title: nil,
       model: nil, effort: nil, createdAt: state.now, archivedAt: state.now,
-      startsNewConversation: true)
-    #expect(shell.displayTitle == "终端" && shell.reopenHint == "将在原目录启动新终端")
+      cwd: "/tmp", recovery: .shell)
+    #expect(shell.displayTitle == "终端" && shell.recovery.action == "在原目录打开新终端")
     #expect(second.modelAndEffort == "gpt-6.2-sol · high")
     #expect(WorkspacePresentation.relativeTime(since: second.archivedAt, now: state.now) == "6 分钟")
     #expect(state.selected == first.id)
@@ -51,9 +142,13 @@ struct WorkspaceHistoryTests {
     let archived = withTerminalText("claude") { agent in
       var raw = AnyoneArchivedSession()
       raw.agent_kind = agent
+      raw.recovery = AnyoneRecoveryChoosePreset.rawValue
       raw.created_at = 1_800_000_000_000
       raw.archived_at = raw.created_at + 3_600_000
-      return WorkspaceHistoryRow(raw)
+      return withTerminalText("/tmp/同名项目/worktree") { cwd in
+        raw.cwd = cwd
+        return WorkspaceHistoryRow(raw)
+      }
     }
     let started = Date(timeIntervalSince1970: 1_800_000_000)
     #expect(archived.createdAt == started)
@@ -62,6 +157,8 @@ struct WorkspaceHistoryTests {
       archived.displayTitle == WorkspacePresentation.title(nil, agent: "claude", createdAt: started)
     )
     #expect(archived.title == nil)
+    #expect(archived.recovery == .choosePreset && archived.recovery.detail.contains("选择预设"))
+    #expect(archived.cwd == "/tmp/同名项目/worktree")
   }
 
   @Test func nativeSearchFieldForwardsTextAndIgnoresSupersededResults() async throws {
@@ -162,7 +259,8 @@ struct WorkspaceHistoryTests {
       title: title, model: "gpt-6.2-sol", effort: "high",
       createdAt: Calendar.current.date(
         from: DateComponents(year: 2026, month: 4, day: 20, hour: 13, minute: 7))!,
-      archivedAt: Date(timeIntervalSinceNow: -380), startsNewConversation: fresh)
+      archivedAt: Date(timeIntervalSinceNow: -380), cwd: "/tmp/项目 \(project)",
+      recovery: fresh ? .fresh : .resume)
   }
 
 }

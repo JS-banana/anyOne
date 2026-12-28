@@ -36,6 +36,7 @@ fn project(row: u8) -> ProjectSnapshot {
             "one".to_owned(),
             ProjectGitSnapshot::Ready {
                 branch: "main".into(),
+                worktree: "/projects/one".into(),
                 changed_files: 12,
                 lines_added: 13,
                 lines_removed: 14,
@@ -46,6 +47,7 @@ fn project(row: u8) -> ProjectSnapshot {
             long("name"),
             ProjectGitSnapshot::Ready {
                 branch: long("branch"),
+                worktree: long("/checkout"),
                 changed_files: usize::MAX,
                 lines_added: u64::MAX,
                 lines_removed: u64::MAX - 1,
@@ -55,6 +57,9 @@ fn project(row: u8) -> ProjectSnapshot {
     };
     ProjectSnapshot {
         id,
+        git_cwd: (row == 1).then(|| long("/checkout/sub")),
+        git_refreshing: row == 1,
+        git_revision: if row == 0 { 1 } else { u64::MAX },
         fields: ProjectFields {
             key: String::new(),
             root_path: match row {
@@ -80,6 +85,7 @@ fn profile(row: u8) -> ProfileSnapshot {
     ProfileSnapshot {
         id: [21, i64::MAX, i64::MIN][row as usize],
         revision: [22, u64::MAX, 0][row as usize],
+        launch_risks: [3, 1, 0][row as usize],
         agent_kind: ["codex", "claude", ""][row as usize].into(),
         name: text("profile"),
         model: (row < 2).then(|| text("model")),
@@ -111,7 +117,7 @@ fn session(row: u8, variant: usize) -> SessionSnapshot {
         uuid: uuid(row + 1),
         project_id: [31, i64::MAX, i64::MIN][row as usize],
         cwd: text("cwd").unwrap_or_default(),
-        agent_kind: ["shell", "codex", ""][row as usize].into(),
+        agent_kind: ["shell", "agy", ""][row as usize].into(),
         profile_id: [Some(32), Some(i64::MAX), None][row as usize],
         model: text("model"),
         effort: text("effort"),
@@ -123,7 +129,10 @@ fn session(row: u8, variant: usize) -> SessionSnapshot {
         shell_agent,
         shell_status,
         unread: bit([true, false, false]),
+        run_us: [34, i64::MAX, 1][row as usize],
+        read_version: [42, u64::MAX, 0][row as usize],
         core_id: [Some(33), Some(u64::MAX), None][row as usize],
+        replay_truncated: [Some(false), Some(true), None][row as usize],
         pid: None,
         pid_started_at: None,
         finished_run: [Some(34), Some(i64::MAX), None][row as usize],
@@ -135,12 +144,17 @@ fn session(row: u8, variant: usize) -> SessionSnapshot {
         last_exit_signal: extreme.then_some(i32::MAX),
         last_error: text("error"),
         recovery_confirmation: bit([false, true, false]),
+        adopted: bit([true, false, false]),
         visible: bit([false, false, true]),
         displaced: bit([true, true, false]),
         created_at: [1_700_000_000_036, i64::MAX, i64::MIN][row as usize],
         last_active_at: [1_700_000_000_037, i64::MAX - 1, 0][row as usize],
         extra_running_subcalls: [38, usize::MAX, 0][row as usize],
-        observed_model: text("observed-model"),
+        observed_model: if (variant, row) == (2, 1) {
+            Some("3p-sample".into())
+        } else {
+            text("observed-model")
+        },
         tokens_input: [39, u64::MAX, 0][row as usize],
         tokens_cache_read: [40, u64::MAX - 1, 0][row as usize],
         tokens_cache_write: [41, u64::MAX - 2, 0][row as usize],
@@ -177,10 +191,12 @@ fn subcall(row: u8) -> SubcallSnapshot {
         stderr_path: text("stderr"),
         result_path: text("result"),
         warning: match row {
-            0 => SubcallWarning::Log("warning-0".into()),
+            0 => SubcallWarning::Log,
             1 => SubcallWarning::NoFinalOutput,
             _ => SubcallWarning::None,
         },
+        log_warning: (row == 0).then(|| ("usage limit", "warning-0".into())),
+        pending_warning: [57, u64::MAX, 0][row as usize],
         event_log: row == 0,
         timeline_candidate: row == 1,
         automatic_log: [
@@ -228,11 +244,74 @@ const LENGTHS: [[usize; 4]; 6] = [
     [3, 0, 1, 2],
 ];
 
-/// None for a variant outside 0..4.
-pub(super) fn snapshot(variant: usize) -> Option<WorkspaceSnapshot> {
-    if variant >= 4 {
-        return None;
+pub(super) fn emit(variant: usize, callback: ForeignCallback) -> bool {
+    match variant {
+        0..=3 => callback.emit(state::Event::Snapshot(&snapshot(variant))),
+        // Same UUID, different dispatches. Neither identity fits exactly in a Double.
+        4 | 5 => {
+            let (run_us, subcall, title, body) = if variant == 4 {
+                (
+                    9_007_199_254_740_993,
+                    None,
+                    "会话提醒",
+                    "claude · 等你确认权限",
+                )
+            } else {
+                (
+                    i64::MAX,
+                    Some(u64::MAX),
+                    "子调用提醒",
+                    "codex · 日志中有告警",
+                )
+            };
+            callback.emit(state::Event::Notification {
+                uuid: uuid(1),
+                run_us,
+                note: &state::Notification {
+                    title: title.into(),
+                    body: body.into(),
+                },
+                subcall,
+            });
+        }
+        6 => {
+            use git::preview::{Document, Line, LineKind, Mode};
+            let mut doc = Document::new(
+                Mode::Diff,
+                Some("1a2b3c4".into()),
+                Some(PathBuf::from(std::ffi::OsStr::from_bytes(b"src/old\xff"))),
+                true,
+            );
+            doc.lines = [
+                (LineKind::Hunk, 0, 0, "@@ -3,2 +8,2 @@"),
+                (LineKind::Context, 3, 8, "中文 🧭"),
+                (LineKind::Removed, 4, 0, ""),
+                (LineKind::Added, 0, 9, "新增"),
+                (LineKind::Note, 0, 0, "说明"),
+            ]
+            .into_iter()
+            .map(|(kind, old, new, text)| Line {
+                kind,
+                old,
+                new,
+                text: text.into(),
+            })
+            .collect();
+            callback.emit(state::Event::FilePreview {
+                request: u64::MAX - 7,
+                result: Ok(&doc),
+            });
+        }
+        7 => callback.emit(state::Event::FilePreview {
+            request: 81,
+            result: Err(git::preview::Problem::Changed),
+        }),
+        _ => return false,
     }
+    true
+}
+
+fn snapshot(variant: usize) -> WorkspaceSnapshot {
     let flag = |field: usize| FLAGS[field][variant];
     let rows = |array: usize| 0..LENGTHS[array][variant] as u8;
     let companion = [
@@ -241,7 +320,7 @@ pub(super) fn snapshot(variant: usize) -> Option<WorkspaceSnapshot> {
         Some(CompanionEvent::Finished(uuid(2), 9)),
         None,
     ][variant];
-    Some(WorkspaceSnapshot {
+    WorkspaceSnapshot {
         projects: rows(0).map(project).collect(),
         profiles: rows(1).map(profile).collect(),
         fallback_profile: [Some(80), None, Some(i64::MAX), Some(81)][variant],
@@ -270,5 +349,5 @@ pub(super) fn snapshot(variant: usize) -> Option<WorkspaceSnapshot> {
             yesterday: u32::MAX,
             event: companion,
         },
-    })
+    }
 }

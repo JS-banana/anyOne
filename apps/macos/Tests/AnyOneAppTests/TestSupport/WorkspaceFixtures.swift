@@ -50,6 +50,7 @@ extension WorkspaceSnapshot.Subcall {
       id: id, session: session, pid: pid, agentKind: agentKind, model: model, effort: effort,
       cwd: cwd, startedAt: startedAt, endedAt: endedAt, cpuNS: 0, stdinKind: stdinKind,
       stdoutPath: stdoutPath, stderrPath: stderrPath, resultPath: resultPath, warning: warning,
-      warningLine: warningLine, parentID: parentID, eventLog: eventLog, automaticLog: automaticLog)
+      warningLine: warningLine, pendingWarning: warning == 0 ? 0 : 1,
+      parentID: parentID, eventLog: eventLog, automaticLog: automaticLog)
   }
 }

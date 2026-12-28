@@ -49,7 +49,9 @@ pub(crate) fn project(store: &mut store::Store, root: &Path, key: &str, name: &s
         .insert_project(&store::ProjectFields {
             key: key.into(),
             name: name.into(),
-            root_path: root.to_str().unwrap().into(),
+            // Match discover_project. A session can still use the original
+            // /tmp spelling while the registered project lives in /private/tmp.
+            root_path: root.canonicalize().unwrap().to_str().unwrap().into(),
             git_common_dir: None,
             sort_order: 0,
             created_at: 1,

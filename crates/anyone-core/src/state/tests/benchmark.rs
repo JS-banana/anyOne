@@ -1,5 +1,5 @@
-//! Release-only, headless workspace acceptance workloads. Keep fake agents and
-//! the real daemon outside the process whose CPU and footprint are measured.
+//! Release-only workspace acceptance workloads. Keep fake agents and
+//! the real daemon outside the client process measured here.
 mod metrics;
 
 use super::*;
@@ -679,6 +679,81 @@ fn bench_workspace_idle_cpu() {
         }
         load.healthy();
     }
+}
+
+// Run alone in Release with the matching signed App. Select the first pi
+// terminal in the marked test window during warmup, then leave it visible.
+#[test]
+#[ignore = "requires ANYONE_BENCH_APP and a visible test window with the first stream selected"]
+fn bench_bundled_workspace() {
+    let mut load = WorkspaceLoad::new(false);
+    write_replays(&load.fixture.home);
+    let ids = load.launch(FIXTURES.map(|(kind, _)| kind).into_iter().chain([
+        "shell", "claude", "codex", "pi", "agy", "claude", "codex", "pi", "agy",
+    ]));
+    let seconds = Duration::from_secs;
+    let start = monotonic() + seconds(125);
+    let duration = 20;
+    for (i, &(_, id)) in ids.iter().enumerate() {
+        let gate = format!(
+            "\x1fworkspace-bench:{:.9}:{duration}:{}:window\n",
+            start.as_secs_f64(),
+            i.min(7)
+        );
+        load.client
+            .workspace
+            .runtime()
+            .write(id, gate.as_bytes())
+            .unwrap();
+    }
+    // Drain the setup client's async writes before it relinquishes the PTYs.
+    eventually(|| {
+        ids.iter().all(|(uuid, _)| {
+            load.fixture
+                .home
+                .join(format!("primed-{}", model::uuid_text(uuid)))
+                .exists()
+        })
+    });
+    load.client.workspace.close();
+    let app = load.fixture.open_window();
+    let pids = [app.0.id() as i32, load.pid];
+    println!(
+        "window app={} daemon={} home={} first={} (select first pi within 60s)",
+        pids[0],
+        pids[1],
+        load.fixture.home.display(),
+        model::uuid_text(&ids[0].0)
+    );
+    std::io::stdout().flush().unwrap();
+    sleep_until(start - seconds(61));
+    metrics::window_interval(pids, "15 idle", start - seconds(1));
+    sleep_until(start);
+    let end = start + seconds(duration);
+    metrics::window_interval(pids, "6 streams + log + 8 idle", end);
+    sleep_until(end + seconds(4));
+    metrics::window_interval(pids, "15 filling", end + seconds(8));
+    for (index, &(uuid, _)) in ids.iter().enumerate() {
+        let id = model::uuid_text(&uuid);
+        assert!(load.fixture.home.join(format!("filled-{id}")).exists());
+        if index < 7 {
+            let output =
+                fs::read_to_string(load.fixture.home.join(format!("result-{id}"))).unwrap();
+            let bytes = pair(output.lines().next().unwrap())
+                .0
+                .parse::<f64>()
+                .unwrap();
+            let rate = bytes / duration as f64 / 1e6;
+            println!("window stream {index} delivered {rate:.4} MB/s");
+            let expected = if index == 6 {
+                19.0..=20.0
+            } else {
+                0.060..=0.064
+            };
+            assert!(expected.contains(&rate));
+        }
+    }
+    metrics::window_interval(pids, "15 settled", end + seconds(23));
 }
 
 extern "C" fn stop_soak(_: libc::c_int) {

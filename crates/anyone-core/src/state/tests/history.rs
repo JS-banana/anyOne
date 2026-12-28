@@ -49,32 +49,14 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
     let (mut store, _) = store::Store::open_at(&f.home).unwrap();
     let project = add_project(&mut store, &f.project, "恢复项目");
     let cases = [
-        (
-            "claude",
-            1,
-            ".claude/projects/test/claude.jsonl",
-            Some(b"{}\n".as_slice()),
-            false,
-        ),
-        (
-            "codex",
-            2,
-            ".codex/sessions/rollout.jsonl",
-            Some(b"{}\n".as_slice()),
-            false,
-        ),
-        (
-            "claude",
-            1,
-            ".claude/projects/test/empty.jsonl",
-            Some(b"".as_slice()),
-            true,
-        ),
-        ("codex", 2, ".codex/sessions/missing.jsonl", None, true),
+        ("claude", 1, format!(".claude/projects/test/{VENDOR}.jsonl"), Some(serde_json::json!({"type":"user","sessionId":VENDOR,"cwd":f.project}).to_string()), false),
+        ("codex", 2, format!(".codex/sessions/rollout-old-{VENDOR}.jsonl"), Some(serde_json::json!({"type":"session_meta","payload":{"id":VENDOR,"cwd":f.project,"source":"cli"}}).to_string()), false),
+        ("claude", 1, ".claude/projects/test/empty.jsonl".into(), Some(String::new()), true),
+        ("codex", 2, ".codex/sessions/missing.jsonl".into(), None, true),
     ];
     let launches: Vec<_> = cases
         .into_iter()
-        .map(|(agent, profile, path, bytes, fresh)| {
+        .map(|(agent, profile, path, bytes, unavailable)| {
             let uuid = exited(&mut store, project, &f.project, profile);
             let path = f.home.join(path);
             if let Some(bytes) = bytes {
@@ -84,7 +66,7 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
             store
                 .bind_vendor_session(model::uuid_text(&uuid), Some(VENDOR), path.to_str())
                 .unwrap();
-            (uuid, agent, fresh)
+            (uuid, agent, unavailable)
         })
         .collect();
     let without_id = exited(&mut store, project, &f.project, 1);
@@ -96,7 +78,10 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
     let wire = thread::spawn(move || {
         let mut conn = accepted(listener, protocol::VERSION, 0);
         empty_list(&mut conn);
-        for (expected, agent, fresh) in wire_launches {
+        for (expected, agent, unavailable) in wire_launches {
+            if unavailable {
+                continue;
+            }
             let Request::Spawn {
                 request_id,
                 uuid,
@@ -108,16 +93,9 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
             };
             assert_eq!(uuid, expected);
             assert!(argv[0].ends_with(&format!("/bin/{agent}")));
-            match (agent, fresh) {
-                ("claude", false) => assert!(argv.ends_with(&["--resume".into(), VENDOR.into()])),
-                ("claude", true) => assert!(
-                    argv.ends_with(&["--session-id".into(), model::uuid_text(&uuid).into()])
-                ),
-                ("codex", false) => assert_eq!(&argv[1..3], ["resume", VENDOR]),
-                ("codex", true) => {
-                    assert_eq!(&argv[1..3], ["-m", "gpt-6.2-sol"]);
-                    assert!(!argv.iter().any(|arg| arg == "resume" || arg == VENDOR));
-                }
+            match agent {
+                "claude" => assert!(argv.ends_with(&["--resume".into(), VENDOR.into()])),
+                "codex" => assert_eq!(&argv[1..3], ["resume", VENDOR]),
                 _ => unreachable!(),
             }
             reply(
@@ -148,20 +126,34 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
         rows.iter()
             .all(|row| row.project_id == project && row.project_name == "恢复项目")
     );
-    assert!(
-        rows.iter()
-            .find(|row| row.uuid == without_id)
-            .unwrap()
-            .starts_new_conversation
+    assert_eq!(
+        rows.iter().find(|r| r.uuid == without_id).unwrap().recovery,
+        RecoveryPlan::Fresh
     );
-    for (uuid, _, fresh) in launches {
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.uuid == missing_cwd)
+            .unwrap()
+            .recovery,
+        RecoveryPlan::DirectoryUnavailable
+    );
+    for (uuid, _, unavailable) in launches {
+        let item = rows.iter().find(|r| r.uuid == uuid).unwrap();
+        assert_eq!(item.cwd, f.project.to_str().unwrap());
         assert_eq!(
-            rows.iter()
-                .find(|row| row.uuid == uuid)
-                .unwrap()
-                .starts_new_conversation,
-            fresh
+            item.recovery,
+            if unavailable {
+                RecoveryPlan::Unverified
+            } else {
+                RecoveryPlan::Resume
+            }
         );
+        if unavailable {
+            let request = client.workspace.reopen_session(Some(uuid)).unwrap();
+            assert!(matches!(client.result(request), Err(Error::Launch(_))));
+            assert!(row(&f.home, uuid).archived.is_some());
+            continue;
+        }
         for _ in 0..2 {
             let request = client.workspace.reopen_session(Some(uuid)).unwrap();
             assert_eq!(client.result(request).unwrap(), Outcome::Session(uuid));
@@ -183,19 +175,11 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
         ));
     }
     let reopen = client.workspace.reopen_session(Some(missing_cwd)).unwrap();
-    assert_eq!(
-        client.result(reopen).unwrap(),
-        Outcome::Session(missing_cwd)
-    );
-    let focus = client.workspace.focus(missing_cwd).unwrap();
     assert!(matches!(
-        client.result(focus),
+        client.result(reopen),
         Err(Error::Launch(LaunchError::CwdUnavailable))
     ));
-    assert_eq!(
-        row(&f.home, missing_cwd).error.as_deref(),
-        Some("会话原来的工作目录不可用")
-    );
+    assert!(row(&f.home, missing_cwd).archived.is_some());
     let request = client
         .workspace
         .reopen_session(Some(crate::test_support::uuid()))
@@ -203,6 +187,177 @@ fn closed_history_reopens_dormant_and_uses_the_existing_focus_recovery() {
     assert!(matches!(client.result(request), Err(Error::NotFound)));
     drop(client);
     wire.join().unwrap();
+}
+
+#[test]
+fn agents_reattach_then_resume_their_verified_history_once_on_focus() {
+    // Only the first invocation creates a transcript. Codex and agy also keep
+    // the identifying descriptor open for the real process ownership probe.
+    let fixture = r#"
+        set -eu
+        [ -t 0 ] && [ -t 1 ] && [ -t 2 ] || exit 9
+        id="$ANYONE_SESSION_ID"
+        if [ ! -e "$HOME/starts" ]; then
+            case "${0##*/}" in
+                claude)
+                    dir="$HOME/.claude/projects/test"
+                    /bin/mkdir -p "$dir"
+                    printf '{"type":"user","sessionId":"%s","cwd":"%s"}\n' "$id" "$PWD" > "$dir/$id.jsonl"
+                    ;;
+                pi)
+                    dir="$HOME/.pi/agent/sessions/test"
+                    /bin/mkdir -p "$dir"
+                    printf '{"type":"session","id":"%s","cwd":"%s"}\n' "$id" "$PWD" > "$dir/date_$id.jsonl"
+                    ;;
+                codex)
+                    dir="$HOME/.codex/sessions"
+                    /bin/mkdir -p "$dir"
+                    log="$dir/rollout-test-VENDOR.jsonl"
+                    printf '{"type":"session_meta","payload":{"id":"VENDOR","cwd":"%s","source":"cli"}}\n' "$PWD" > "$log"
+                    exec 3< "$log"
+                    ;;
+                agy)
+                    dir="$HOME/.gemini/antigravity-cli"
+                    log="$dir/brain/VENDOR/.system_generated/logs"
+                    /bin/mkdir -p "$dir/conversations" "$log"
+                    printf '{"type":"USER_INPUT","cwd":"%s"}\n' "$PWD" > "$log/transcript.jsonl"
+                    printf fixture > "$dir/conversations/VENDOR.db"
+                    exec 3< "$dir/conversations/VENDOR.db"
+                    ;;
+            esac
+        fi
+        IFS='|'
+        printf '%s|%s|%s|%s\n' "$$" "$id" "$PWD" "$*" >> "$HOME/starts"
+        printf 'ready\n'
+        IFS= read -r hold
+    "#.replace("VENDOR", VENDOR);
+
+    for (profile, agent) in [(1, "claude"), (2, "codex"), (3, "agy"), (4, "pi")] {
+        let daemon = Embedded::new();
+        let f = Fixture::new(&daemon.home.path().canonicalize().unwrap());
+        let cwd = f.project.join("nested folder");
+        fs::create_dir(&cwd).unwrap();
+        script(&f.bin.join(agent), &fixture);
+        f.warm();
+        let mut client = f.open();
+        let project = client.project(&f.project);
+        let uuid = client.launch(&cwd, project, profile);
+        let id = model::uuid_text(&uuid);
+        client.wait(|e| matches!(e, Seen::VendorRoundDrained(v) if *v == uuid));
+        let started = row(&f.home, uuid);
+        let pid = started.pid.unwrap();
+        assert!(started.started.is_some());
+        let starts = f.home.join("starts");
+        let launches = |count| {
+            eventually(|| {
+                fs::read_to_string(&starts).is_ok_and(|s| s.matches('\n').count() >= count)
+            });
+            fs::read_to_string(&starts).unwrap()
+        };
+        let first = launches(1);
+        assert_eq!(first.lines().count(), 1, "{agent}");
+        let prefix = |pid| format!("{pid}|{id}|{}|", cwd.display());
+        let args = first
+            .strip_prefix(&prefix(pid))
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap();
+        let resumed = match agent {
+            "claude" => {
+                assert_eq!(args, format!("--session-id|{id}"));
+                format!("--resume|{id}")
+            }
+            "codex" => format!("resume|{VENDOR}|{args}"),
+            "agy" => format!("{args}|--conversation|{VENDOR}"),
+            "pi" => {
+                assert!(args.ends_with(&format!("--session-id|{id}")));
+                args.to_owned()
+            }
+            _ => unreachable!(),
+        };
+        let change = client
+            .workspace
+            .update_profile(profile, crate::profile::Field::Model, "after".into())
+            .unwrap();
+        client.result(change).unwrap();
+        drop(client);
+
+        let mut client = f.open();
+        let (snapshot, ..) = client
+            .snapshot(|s| session(s, uuid).is_some_and(|s| s.replay_truncated == Some(false)));
+        let attached = session(&snapshot, uuid).unwrap();
+        assert_eq!(
+            (attached.pid, attached.pid_started_at),
+            (Some(pid), started.started)
+        );
+        assert_eq!(attached.agent_kind, agent);
+        let close = client.workspace.close_session(uuid).unwrap();
+        assert_eq!(client.result(close).unwrap(), Outcome::Done);
+        client.snapshot(|s| s.has_archived_sessions && s.sessions.is_empty());
+        let rows = history(&mut client, Some(project), "");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].uuid, uuid);
+        assert_eq!(rows[0].recovery, RecoveryPlan::Resume, "{agent}");
+
+        let reopen = client.workspace.reopen_session(Some(uuid)).unwrap();
+        assert_eq!(client.result(reopen).unwrap(), Outcome::Session(uuid));
+        assert_eq!(row(&f.home, uuid).state, "Dormant");
+        assert!(remote_list(&f.home).is_empty());
+        assert_eq!(fs::read_to_string(&starts).unwrap(), first);
+        let first_focus = client.workspace.focus(uuid).unwrap();
+        let repeated = client.workspace.focus(uuid).unwrap();
+        for request in [first_focus, repeated] {
+            assert_eq!(client.result(request).unwrap(), Outcome::Done);
+        }
+        let new = row(&f.home, uuid);
+        assert_ne!((new.pid, new.started), (started.pid, started.started));
+        let expected = format!("{first}{}{resumed}\n", prefix(new.pid.unwrap()));
+        assert_eq!(launches(2), expected, "{agent}");
+        let live = remote_list(&f.home);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].uuid, uuid);
+        assert!(live[0].exit.is_none());
+    }
+}
+
+#[test]
+fn stale_history_and_latest_requests_cannot_unarchive_an_unverified_conversation() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    f.warm();
+    let mut store = store::Store::open_at(&f.home).unwrap().0;
+    let project = add_project(&mut store, &f.project, "history");
+    let uuid = exited(&mut store, project, &f.project, 1);
+    let path = f
+        .home
+        .join(format!(".claude/projects/example/{VENDOR}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        format!("{{\"type\":\"user\",\"sessionId\":\"{VENDOR}\"}}\n"),
+    )
+    .unwrap();
+    store
+        .bind_vendor_session(model::uuid_text(&uuid), Some(VENDOR), path.to_str())
+        .unwrap();
+    store.archive_session(model::uuid_text(&uuid), 99).unwrap();
+    drop(store);
+    let mut client = f.open();
+    assert_eq!(
+        history(&mut client, None, "")[0].recovery,
+        RecoveryPlan::Resume
+    );
+    let moved = path.with_extension("moved");
+    fs::rename(&path, &moved).unwrap();
+    for target in [Some(uuid), None] {
+        let action = client.workspace.reopen_session(target).unwrap();
+        assert!(matches!(client.result(action), Err(Error::Launch(_))));
+        assert_eq!(row(&f.home, uuid).archived, Some(99));
+        assert!(remote_list(&f.home).is_empty());
+    }
+    fs::rename(moved, path).unwrap();
+    let retry = client.workspace.reopen_session(None).unwrap();
+    assert_eq!(client.result(retry).unwrap(), Outcome::Session(uuid));
 }
 
 #[test]
@@ -460,7 +615,7 @@ fn reopening_a_failed_launch_preserves_the_session_marker_check() {
             Ok(SessionProcess::Running)
         )
     });
-    state.reopen_session(Some(uuid)).unwrap();
+    state.restore_archive(uuid).unwrap();
     let s = &state.sessions[0];
     assert_eq!(s.row.dispatched_at, Some(1));
     assert!(!s.row.spawn_uncertain);
@@ -469,9 +624,10 @@ fn reopening_a_failed_launch_preserves_the_session_marker_check() {
     assert!(state.recovery.is_some() && remote_list(&f.home).is_empty());
 
     state.scan_session = |_| panic!("an observed exit must not scan processes");
-    state.reopen_session(Some(observed)).unwrap();
+    state.restore_archive(observed).unwrap();
     state.command(2, Action::Focus(observed, Instant::now()));
     state.tick_recovery();
+    finish_test_launch(&mut state);
     assert_eq!(remote_list(&f.home)[0].uuid, observed);
 }
 
@@ -500,12 +656,11 @@ fn reopening_checks_an_adopted_fingerprint_before_an_unavailable_cwd() {
     drop(store);
     let mut client = f.open();
     let reopen = client.workspace.reopen_session(Some(uuid)).unwrap();
-    assert_eq!(client.result(reopen).unwrap(), Outcome::Session(uuid));
-    let focus = client.workspace.focus(uuid).unwrap();
     assert!(matches!(
-        client.result(focus),
+        client.result(reopen),
         Err(Error::OldProcessRunning)
     ));
+    assert_eq!(row(&f.home, uuid).archived, Some(1));
     assert!(remote_list(&f.home).is_empty());
     let saved = row(&f.home, uuid);
     assert_eq!((saved.pid, saved.started), (Some(pid), Some(started)));
@@ -526,7 +681,7 @@ fn continue_exited_waits_for_release_and_only_focus_resumes_the_same_conversatio
         fi
         dir="$HOME/.claude/projects/$(printf '%s' "$PWD" | /usr/bin/sed 's/[^a-zA-Z0-9]/-/g')"
         /bin/mkdir -p "$dir"
-        printf '{}\n' > "$dir/$ANYONE_SESSION_ID.jsonl"
+        printf '{"sessionId":"%s","type":"user"}\n' "$ANYONE_SESSION_ID" > "$dir/$ANYONE_SESSION_ID.jsonl"
         printf '\033[?1049hworking'
         exit 0
     "#,
@@ -543,6 +698,15 @@ fn continue_exited_waits_for_release_and_only_focus_resumes_the_same_conversatio
     assert!(!ended.remaining_processes);
     let run = ended.finished_run.unwrap();
     assert!(run > 0 && run / 1000 <= ended.last_active_at);
+    let check = client.workspace.inspect_recovery(id, run).unwrap();
+    assert_eq!(
+        client.result(check).unwrap(),
+        Outcome::Recovery(RecoveryPlan::Resume)
+    );
+    assert!(remote_list(&f.home).iter().any(|s| s.uuid == id));
+    let stale = client.workspace.inspect_recovery(id, run + 1).unwrap();
+    assert!(matches!(client.result(stale), Err(Error::Invalid)));
+    assert!(!f.home.join("resumed").exists());
     let request = client
         .workspace
         .finish_exited(vec![(id, run)], true)
@@ -734,6 +898,14 @@ fn unobserved_child_keeps_its_pty_across_exit_archive_reopen_and_reattach() {
             .screen_text(core)
             .is_ok_and(|text| text.contains("retained output"))
     });
+    let req = client.workspace.set_visible(id, true).unwrap();
+    client.result(req).unwrap();
+    let (visible, ..) = client.snapshot(|s| {
+        session(s, id).is_some_and(|s| s.visible && s.remaining_processes && s.read_version != 0)
+    });
+    let displayed = session(&visible, id).unwrap();
+    assert_eq!(displayed.core_id, Some(core));
+    assert_eq!(displayed.finished_run, Some(run.1));
     let req = client.workspace.finish_exited(vec![run], true).unwrap();
     assert!(matches!(client.result(req), Err(Error::OldProcessRunning)));
     assert!(!f.home.join("interrupted").exists());
@@ -757,7 +929,14 @@ fn unobserved_child_keeps_its_pty_across_exit_archive_reopen_and_reattach() {
 fn failed_archive_and_reopen_preserve_both_output_rings_across_app_restart() {
     let daemon = Embedded::new();
     let f = Fixture::new(daemon.home.path());
-    script(&f.bin.join("claude"), "printf 'first screen'");
+    script(
+        &f.bin.join("claude"),
+        r#"
+        /bin/mkdir -p "$HOME/.claude/projects/fixture"
+        printf '{"sessionId":"%s","type":"user"}\n' "$ANYONE_SESSION_ID" > "$HOME/.claude/projects/fixture/$ANYONE_SESSION_ID.jsonl"
+        printf 'first screen'
+    "#,
+    );
     script(&f.bin.join("pi"), "printf 'second screen'");
     f.warm();
     let mut client = f.open();
@@ -848,6 +1027,8 @@ fn a_marked_tool_in_a_new_group_blocks_both_actions_until_it_exits() {
             }
         '
         while [ ! -s "$HOME/worker" ]; do /bin/sleep .02; done
+        /bin/mkdir -p "$HOME/.claude/projects/fixture"
+        printf '{"sessionId":"%s","type":"user"}\n' "$ANYONE_SESSION_ID" > "$HOME/.claude/projects/fixture/$ANYONE_SESSION_ID.jsonl"
         printf 'leader ended'
     "#,
     );
@@ -1037,6 +1218,11 @@ fn manual_resume_takes_precedence_over_the_same_automatic_archive() {
 }
 
 #[test]
+fn losing_the_transcript_during_reservation_preserves_the_final_screen() {
+    while_reserving(Decision::LostTranscript);
+}
+
+#[test]
 fn manual_batch_preempts_an_overlapping_automatic_archive_as_a_whole() {
     while_reserving(Decision::Batch);
 }
@@ -1045,6 +1231,7 @@ fn manual_batch_preempts_an_overlapping_automatic_archive_as_a_whole() {
 enum Decision {
     Disable,
     Resume,
+    LostTranscript,
     Batch,
 }
 
@@ -1060,6 +1247,8 @@ fn while_reserving(decision: Decision) {
     let (observed, reserved) = mpsc::channel();
     let (advance, proceed) = mpsc::channel();
     let (resolved, acknowledged) = mpsc::channel();
+    let records = f.home.join(".claude/projects/example");
+    let directory = records.clone();
     let peer = thread::spawn(move || {
         let mut conn = accepted_version(
             listener,
@@ -1076,6 +1265,13 @@ fn while_reserving(decision: Decision) {
             panic!("expected spawn")
         };
         let pid = std::process::id() as i32;
+        fs::create_dir_all(&directory).unwrap();
+        let key = model::uuid_text(&uuid);
+        fs::write(
+            directory.join(format!("{key}.jsonl")),
+            format!("{{\"type\":\"user\",\"sessionId\":\"{key}\"}}\n"),
+        )
+        .unwrap();
         reply(
             &mut conn,
             Wire::Spawned {
@@ -1166,7 +1362,9 @@ fn while_reserving(decision: Decision) {
             }
             None
         }
-        Decision::Resume => Some(client.workspace.finish_exited(vec![run], true).unwrap()),
+        Decision::Resume | Decision::LostTranscript => {
+            Some(client.workspace.finish_exited(vec![run], true).unwrap())
+        }
         Decision::Batch => Some(
             client
                 .workspace
@@ -1178,6 +1376,10 @@ fn while_reserving(decision: Decision) {
     // the user's decision before the delayed reservation reply arrives.
     let fence = client.workspace.set_system_metrics(false).unwrap();
     client.result(fence).unwrap();
+    if matches!(decision, Decision::LostTranscript) {
+        let path = records.join(format!("{}.jsonl", model::uuid_text(&id)));
+        fs::rename(&path, path.with_extension("moved")).unwrap();
+    }
     advance.send(()).unwrap();
     let result = manual.map(|r| client.result(r));
     let committed = acknowledged.recv_timeout(WAIT).unwrap();
@@ -1195,6 +1397,12 @@ fn while_reserving(decision: Decision) {
             let saved = row(&f.home, id);
             assert_eq!(saved.state, "Dormant");
             assert!(saved.archived.is_none() && row(&f.home, local).archived.is_none());
+        }
+        Decision::LostTranscript => {
+            assert!(!committed, "a missing transcript must cancel the release");
+            assert!(matches!(result, Some(Err(Error::Launch(_)))));
+            assert_eq!(row(&f.home, id).state, "Exited");
+            assert_eq!(row(&f.home, id).archived, None);
         }
         Decision::Batch => {
             assert!(matches!(result, Some(Ok(Outcome::Done))), "{result:?}");

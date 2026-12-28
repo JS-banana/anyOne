@@ -83,6 +83,8 @@ pub struct AnyoneFrame {
     /// Session close/release and asynchronous screen replacement do not end the borrow.
     pub missing: *const AnyoneMissingGlyph,
     pub missing_count: usize,
+    /// Whether these exact cells show the latest output rather than scrollback.
+    pub at_live_edge: bool,
 }
 
 #[repr(u32)]
@@ -810,6 +812,9 @@ impl Terminal {
             .unwrap_or_else(|result| result);
         if result == AnyoneRenderError {
             atlas.rollback(checkpoint.0, checkpoint.1);
+        }
+        if result == AnyoneDrawn {
+            out.at_live_edge = self.at_live_edge();
         }
         if matches!(result, AnyoneDrawn | AnyoneUnchanged) {
             self.receiver().fallback_pending = false;

@@ -82,7 +82,10 @@ final class TerminalGlyphAtlas {
   private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
   private var bitmap: [UInt8]
 
-  init(device: any MTLDevice, metrics: CellMetrics, edge: Int = 2048) throws {
+  init(
+    device: any MTLDevice, metrics: CellMetrics,
+    edge: Int = TerminalRenderer.AtlasLimits.standard.initial
+  ) throws {
     self.edge = edge
     slots = GlyphSlots(columns: edge / metrics.width, rows: edge / metrics.height, metrics: metrics)
     guard slots.columns >= 2, slots.rows >= 1 else { throw TerminalRenderError.resource }

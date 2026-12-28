@@ -122,8 +122,28 @@ until (defined $start) {
     exit 0 unless $n;
     $input .= $bytes;
     ($start, $duration, $slot_index, $mode) =
-        $input =~ /\x1fworkspace-bench:(\d+\.\d+):(\d+):([0-6]):(stream|soak)\n/;
+        $input =~ /\x1fworkspace-bench:(\d+\.\d+):(\d+):([0-7]):(stream|soak|window)\n/;
 }
+
+# The window benchmark measures idle, streaming and full scrollback in the
+# same signed App. Eight of the fifteen PTYs stay quiet until the last phase.
+if ($mode eq 'window') {
+    # Queueing input doesn't guarantee delivery before the client detaches.
+    open my $primed, '>', "$home/primed-$id" or die "report gate: $!";
+    close $primed or die "finish gate: $!";
+}
+sub fill_window_history {
+    my $wait = $start + $duration + 5 - clock_gettime(CLOCK_MONOTONIC);
+    sleep($wait) if $wait > 0;
+    write_all(\*STDOUT, "\x18\e\\\ec"); # Leave any recorded alternate screen.
+    my $rows = ("scrollback " . ("x" x 87) . "\r\n") x 400;
+    write_all(\*STDOUT, $rows) for 1 .. 32;
+    open my $filled, '>', "$home/filled-$id" or die "report fill: $!";
+    close $filled or die "finish fill: $!";
+    1 while sysread(STDIN, my $discard, 4096);
+    exit 0;
+}
+fill_window_history() if $mode eq 'window' && $slot_index == 7;
 
 my $log = $slot_index == 6;
 my $period = $log ? .002 : .016;
@@ -170,7 +190,7 @@ while (now() < $end) {
 
     # Soak: 4 seconds of PTY output every 20 seconds, while transcripts
     # continue during the quiet portions. Each burst retains the same rates.
-    my $active = $mode eq 'stream' || ($slot * ($log ? 2 : 16)) % 20_000 < 4_000;
+    my $active = $mode ne 'soak' || ($slot * ($log ? 2 : 16)) % 20_000 < 4_000;
     if (!$log && $active != $working) {
         status($active ? 'working' : 'idle');
         $working = $active;
@@ -200,4 +220,5 @@ printf {$out} "%d %.9f\n", @$_ for @written;
 close $out or die "close fixture results: $!";
 rename "$home/result-$id.tmp", "$home/result-$id" or die "publish fixture results: $!";
 # Leave the sessions alive for the footprint sample and normal daemon teardown.
+fill_window_history() if $mode eq 'window';
 1 while sysread(STDIN, my $discard, 4096);

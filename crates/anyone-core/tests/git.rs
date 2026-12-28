@@ -108,6 +108,10 @@ fn groups_linked_worktrees_and_subdirectories_and_uses_short_detached_head() {
     assert_eq!(secondary.root_path, primary.root_path);
     assert_eq!(secondary.name, primary.name);
     assert_eq!(secondary.git_common_dir, primary.git_common_dir);
+    assert_eq!(
+        secondary.worktree.as_deref(),
+        Some(linked.canonicalize().unwrap().as_path())
+    );
     assert_eq!(secondary.branch.as_deref(), Some("topic"));
     assert_eq!(discover_project(&nested, &env).unwrap(), secondary);
 

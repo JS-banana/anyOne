@@ -1,4 +1,3 @@
-use super::checked_transcript;
 use std::{
     fs,
     io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom},
@@ -20,6 +19,14 @@ pub(crate) struct Position {
     pub dev: u64,
     pub inode: u64,
     pub offset: u64,
+}
+
+impl Position {
+    pub(crate) fn matches(self, metadata: &fs::Metadata) -> bool {
+        metadata.is_file()
+            && (metadata.dev(), metadata.ino()) == (self.dev, self.inode)
+            && metadata.len() >= self.offset
+    }
 }
 
 pub(crate) struct Batch<B> {
@@ -55,6 +62,15 @@ pub(crate) struct Lines {
 }
 
 impl Lines {
+    /// Includes the partial line, unlike the checkpoint used for persistence.
+    pub(crate) fn read_offset(&self, end: Position) -> u64 {
+        if self.identity == Some((end.dev, end.inode)) && self.offset <= end.offset {
+            self.offset
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn resume(position: Option<Position>) -> Self {
         position.map_or_else(Self::default, |p| Self {
             identity: Some((p.dev, p.inode)),
@@ -73,21 +89,21 @@ impl Lines {
         })
     }
 
-    /// Check a restored cursor without opening an unchanged file.
-    pub(crate) fn needs_read(&self, path: &Path) -> io::Result<bool> {
+    /// Inspect restored files without recounting an unrelated replacement.
+    /// Live polling can still handle rotation after the process is attached.
+    pub(crate) fn needs_read(&self, path: &Path, checkpoint: Option<Position>) -> io::Result<bool> {
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(error) if unavailable(&error) => return Ok(false),
             Err(error) => return Err(error),
         };
         Ok(meta.is_file()
-            && match self.identity {
-                Some(identity) => identity != (meta.dev(), meta.ino()) || meta.len() != self.offset,
-                None => meta.len() > 0,
-            })
+            && checkpoint.is_none_or(|position| position.matches(&meta))
+            && meta.len() > self.offset)
     }
 
-    pub(crate) fn read<B>(
+    #[cfg(test)]
+    fn read<B>(
         &mut self,
         path: &Path,
         budget: u64,
@@ -95,7 +111,7 @@ impl Lines {
         deadline: Option<Instant>,
         visit: impl FnMut(LineEvent<'_>) -> ControlFlow<B>,
     ) -> Batch<B> {
-        let file = match checked_transcript(path) {
+        let file = match super::checked_transcript(path) {
             Ok(file) => file,
             Err(error) => {
                 return Batch {
@@ -104,13 +120,13 @@ impl Lines {
                 };
             }
         };
-        self.read_file(file, budget, line_limit, deadline, visit)
+        self.read_file(&file, budget, line_limit, deadline, visit)
     }
 
     /// Read the exact descriptor whose identity the caller already verified.
     pub(crate) fn read_file<B>(
         &mut self,
-        mut file: fs::File,
+        mut file: &fs::File,
         budget: u64,
         line_limit: usize,
         deadline: Option<Instant>,
@@ -201,7 +217,7 @@ impl Lines {
     }
 }
 
-fn unavailable(error: &io::Error) -> bool {
+pub(crate) fn unavailable(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidData

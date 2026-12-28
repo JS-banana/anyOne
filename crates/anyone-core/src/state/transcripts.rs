@@ -5,8 +5,9 @@ use super::{
 };
 use crate::{
     agents::{
-        AgentKind, MAX_TRANSCRIPT_LINE, TitleScan,
+        AgentKind, MAX_TRANSCRIPT_LINE, TitleScan, checked_transcript,
         lines::{LineEvent, Lines, Position},
+        matches_recovery,
         usage::{Tokens, Usage},
     },
     store::{
@@ -17,7 +18,9 @@ use crate::{
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, ReadDir},
+    io::{Read, Seek},
     ops::ControlFlow,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -29,6 +32,13 @@ const CONTINUE: Duration = Duration::from_millis(10);
 const ROUND_TIME: Duration = Duration::from_millis(12);
 const FILE_BYTES: u64 = 512 * 1024;
 const ROUND_BYTES: u64 = 2 * 1024 * 1024;
+
+pub(super) fn observed_model(row: &store::Session) -> Option<&str> {
+    row.tap_model
+        .as_deref()
+        .filter(|_| row.observed_model.is_none() || row.tap_model_at_ms >= row.observed_model_at_ms)
+        .or(row.observed_model.as_deref())
+}
 
 #[derive(Default)]
 struct File {
@@ -45,6 +55,12 @@ struct File {
 }
 
 impl File {
+    fn checkpoint(&self) -> Option<Position> {
+        self.pi_backfill
+            .map(|(position, _)| position)
+            .or_else(|| self.lines.position())
+    }
+
     fn restore(kind: AgentKind, saved: SavedCursor) -> Self {
         if kind == AgentKind::Pi && !saved.cost_scanned && saved.position.offset > 0 {
             return Self {
@@ -124,8 +140,17 @@ struct Scanned {
     title: Option<String>,
 }
 
+// A foreground poll can drain the backlog it found, but must not chase
+// continuously appended output past that point.
+enum PollTail {
+    Off,
+    Measure,
+    Until(Position),
+}
+
 struct Pass {
     mode: Mode,
+    poll_tail: PollTail,
     due: Instant,
     started: bool,
     continuation: bool,
@@ -139,6 +164,7 @@ struct Pass {
 #[derive(Default)]
 pub(super) struct Transcripts {
     files: BTreeMap<String, File>,
+    restored: bool,
     hydrate_pending: bool,
     pass: Option<Pass>,
     poll_at: Option<Instant>,
@@ -169,6 +195,7 @@ impl Transcripts {
                 .collect();
         }
         if let Some(path) = &row.transcript_path {
+            self.restored = true;
             self.hydrate_pending = true;
             let usage = &mut self.files.entry(path.clone()).or_default().usage;
             usage.model = row.observed_model.clone();
@@ -196,6 +223,17 @@ impl Transcripts {
             .map_or(0.0, |file| file.usage.rate())
     }
 
+    // The status line can switch models before a backlogged transcript
+    // catches up. Discard incompatible timings even if the model switches back.
+    fn reconcile_speed(&mut self, row: &store::Session) {
+        if let Some(path) = &row.transcript_path
+            && let Some(file) = self.files.get_mut(path)
+            && file.usage.model.as_deref() != observed_model(row)
+        {
+            file.usage.reset_speed();
+        }
+    }
+
     fn hydrate_due(&self, hydrated: bool) -> bool {
         self.hydrate_pending
             && hydrated
@@ -208,6 +246,7 @@ impl Transcripts {
     fn request(&mut self, mode: Mode, now: Instant) {
         self.pass = Some(Pass {
             mode,
+            poll_tail: PollTail::Off,
             due: now,
             started: false,
             continuation: false,
@@ -284,7 +323,15 @@ impl Transcripts {
         if !tap::supported(&row.agent_kind) {
             return false;
         }
+        let previous = observed_model(row).map(str::to_owned);
         let (windows, changed) = self.tap.observe(home, uuid, row);
+        if changed
+            && previous.as_deref() != observed_model(row)
+            && let Some(path) = &row.transcript_path
+            && let Some(file) = self.files.get_mut(path)
+        {
+            file.usage.model_switched(previous.and(row.tap_model_at_ms));
+        }
         self.tap_dirty |= changed;
         self.metadata_dirty |= changed;
         let directory = row.vendor_data_dir.as_deref();
@@ -298,6 +345,17 @@ impl Transcripts {
 }
 
 impl Session {
+    pub(super) fn transcript_replaced(&self) -> bool {
+        let Some(path) = &self.row.transcript_path else {
+            return false;
+        };
+        self.transcripts
+            .files
+            .get(path)
+            .and_then(File::checkpoint)
+            .is_some_and(|pos| fs::symlink_metadata(path).is_ok_and(|meta| !pos.matches(&meta)))
+    }
+
     pub(super) fn token_totals(&self) -> Tokens {
         self.transcripts
             .files
@@ -365,6 +423,7 @@ impl State {
         let (ended, dormant) = (s.ended(), s.lifecycle() == Lifecycle::Dormant);
         let t = &mut s.transcripts;
         t.pass = None;
+        t.restored = false;
         t.hydrate_pending = false;
         t.list_at = None;
         for file in t.files.values_mut() {
@@ -501,8 +560,24 @@ impl State {
                 s.transcripts.request(Mode::Hydrate, now);
             }
             let scan_title = s.needs_title();
+            let foreground = running
+                && self.app_active
+                && self.system.window_visible
+                && self.focused == Some(s.uuid)
+                && s.visible
+                && !s.displaced
+                && !s.replaying;
             let t = &mut s.transcripts;
-            if live && t.pass.is_none() && t.poll_at.is_some_and(|due| now >= due) {
+            let poll_due = t.poll_at.is_some_and(|due| now >= due);
+            // A new regular poll or a focus change supersedes extra reads.
+            if (!foreground || poll_due)
+                && t.pass
+                    .as_ref()
+                    .is_some_and(|pass| pass.mode == Mode::Poll && pass.continuation)
+            {
+                t.pass = None;
+            }
+            if live && t.pass.is_none() && poll_due {
                 t.request(Mode::Poll, now);
             }
             let follow_up = t.tap_follow_up_at.is_some_and(|at| now >= at);
@@ -514,6 +589,15 @@ impl State {
             }
             if let Some(mut pass) = t.pass.take() {
                 if now >= pass.due {
+                    if pass.mode == Mode::Poll {
+                        if !foreground {
+                            // Finish the ordinary visit to unvisited subagents.
+                            pass.poll_tail = PollTail::Off;
+                            pass.again.clear();
+                        } else if !pass.started {
+                            pass.poll_tail = PollTail::Measure;
+                        }
+                    }
                     if !follow_up
                         && !pass.started
                         && pass.mode != Mode::Title
@@ -522,13 +606,13 @@ impl State {
                         self.push.pending |=
                             t.read_tap(&self.home, s.uuid, &mut s.row, &mut self.quotas);
                     }
-                    if let (Some(path), Some(kind)) =
-                        (&s.row.transcript_path, AgentKind::parse(&s.row.agent_kind))
+                    if let Some(path) = &s.row.transcript_path
+                        && let Some(kind) = AgentKind::parse(&s.row.agent_kind)
                     {
                         let scanned = t.advance(
                             &mut pass,
                             kind,
-                            path,
+                            &s.row,
                             scan_title.then_some(&mut s.title_scan),
                             now,
                             &mut round,
@@ -576,6 +660,7 @@ impl State {
                                 self.push.pending = true;
                             }
                         }
+                        t.reconcile_speed(&s.row);
                         self.push.pending |= scanned.changed;
                     }
                     if pass.entries.is_some() || !pass.files.is_empty() {
@@ -587,15 +672,20 @@ impl State {
                             || (!live
                                 && !matches!(pass.mode, Mode::Poll | Mode::Title)
                                 && pass.again.is_empty());
-                        if pass.again.is_empty() {
-                            if pass.mode == Mode::Hydrate {
-                                t.hydrate_pending = false;
-                            }
-                            if live && pass.mode != Mode::Title {
-                                t.poll_at =
-                                    Some(t.poll_at.map_or(now + POLL, |due| due.max(now + POLL)));
-                            }
-                        } else {
+                        // Keep the regular clock independent of the optional tail.
+                        let schedule_poll = match pass.mode {
+                            Mode::Title => false,
+                            Mode::Poll => !pass.continuation,
+                            _ => pass.again.is_empty(),
+                        };
+                        if live && schedule_poll {
+                            t.poll_at =
+                                Some(t.poll_at.map_or(now + POLL, |due| due.max(now + POLL)));
+                        }
+                        if pass.again.is_empty() && pass.mode == Mode::Hydrate {
+                            t.hydrate_pending = false;
+                        }
+                        if !pass.again.is_empty() {
                             pass.files = std::mem::take(&mut pass.again);
                             let delay = if std::mem::take(&mut pass.retry_read) {
                                 POLL
@@ -696,11 +786,12 @@ impl Transcripts {
         &mut self,
         pass: &mut Pass,
         kind: AgentKind,
-        main: &str,
+        row: &store::Session,
         mut title_scan: Option<&mut TitleScan>,
         now: Instant,
         round: &mut ReadRound,
     ) -> Scanned {
+        let main = row.transcript_path.as_deref().expect("bound transcript");
         if !pass.started {
             pass.started = true;
             pass.files.push_back(main.to_owned());
@@ -748,13 +839,31 @@ impl Transcripts {
         }
         let mut scanned = Scanned::default();
         let mut deferred = VecDeque::new();
+        let mut parent_verified = None;
         while !round.full() {
             let Some(path) = pass.files.pop_front() else {
                 break;
             };
-            let budget = round.limit(&path);
+            let mut budget = round.limit(&path);
             if budget == 0 {
                 deferred.push_back(path);
+                continue;
+            }
+            let primary = path == main;
+            // A replacement can bring its own subagents directory. Consult
+            // the main cursor after the primary read, once per read round.
+            if self.restored
+                && !primary
+                && self.files.get(&path).and_then(File::checkpoint).is_none()
+                && !*parent_verified.get_or_insert_with(|| {
+                    self.files
+                        .get(main)
+                        .and_then(File::checkpoint)
+                        .is_some_and(|saved| {
+                            fs::symlink_metadata(main).is_ok_and(|meta| saved.matches(&meta))
+                        })
+                })
+            {
                 continue;
             }
             let file = self.files.entry(path.clone()).or_default();
@@ -763,7 +872,7 @@ impl Transcripts {
                 {
                     file.probes += 1;
                 }
-                match file.lines.needs_read(Path::new(&path)) {
+                match file.lines.needs_read(Path::new(&path), file.checkpoint()) {
                     Ok(true) => (),
                     Ok(false) => continue,
                     Err(_) => {
@@ -773,20 +882,80 @@ impl Transcripts {
                     }
                 }
             }
-            let primary = path == main;
+            // Open once for both title and usage. A daemon can report Exit
+            // before Hydrate, and the file can change between read rounds.
+            let mut input = match checked_transcript(Path::new(&path)) {
+                Ok(file) => file,
+                Err(error) => {
+                    if pass.mode == Mode::Hydrate && !crate::agents::lines::unavailable(&error) {
+                        pass.retry_read = true;
+                        pass.again.push_back(path);
+                    }
+                    continue;
+                }
+            };
+            let tail = if primary {
+                match pass.poll_tail {
+                    PollTail::Off => None,
+                    PollTail::Measure => input.metadata().ok().map(|meta| {
+                        let end = Position {
+                            dev: meta.dev(),
+                            inode: meta.ino(),
+                            offset: meta.len(),
+                        };
+                        pass.poll_tail = PollTail::Until(end);
+                        end
+                    }),
+                    PollTail::Until(end) => {
+                        if !input.metadata().is_ok_and(|meta| end.matches(&meta)) {
+                            continue;
+                        }
+                        Some(end)
+                    }
+                }
+            } else {
+                None
+            };
+            if self.restored {
+                let checkpoint = file.checkpoint();
+                let changed = checkpoint
+                    .is_some_and(|saved| !input.metadata().is_ok_and(|meta| saved.matches(&meta)));
+                // Only an attached live session may rotate its transcript.
+                // An old binding without a cursor also needs positive proof.
+                if changed && (pass.mode != Mode::Poll || row.pid.is_none()) {
+                    continue;
+                }
+                if primary && (changed || checkpoint.is_none()) {
+                    let Some(id) = row.vendor_session_id.as_deref() else {
+                        continue;
+                    };
+                    let verified = matches_recovery(
+                        kind,
+                        Path::new(&path),
+                        (&input).take(budget),
+                        id,
+                        &row.cwd,
+                    );
+                    let charged = input.stream_position().unwrap_or(budget).min(budget);
+                    round.consume(&path, charged);
+                    budget -= charged;
+                    if !verified {
+                        continue;
+                    }
+                }
+            }
             let title_only = pass.mode == Mode::Title;
-            let title_budget = if title_only { budget } else { budget / 2 };
+            // A saved usage cursor at EOF suppresses the next hydration.
+            // Let the title scan advance too, charging both readers to the
+            // shared budget and capping each at the original end.
+            let mut title_budget = if title_only { budget } else { budget / 2 };
+            if let (Some(end), Some(scan)) = (tail, title_scan.as_deref()) {
+                title_budget = title_budget.min(end.offset - scan.read_offset(end));
+            }
             let title_batch = if primary && title_budget > 0 {
                 title_scan
                     .as_deref_mut()
-                    .map(|scan| {
-                        scan.read_bounded(
-                            kind,
-                            Path::new(&path),
-                            title_budget,
-                            Some(round.deadline),
-                        )
-                    })
+                    .map(|scan| scan.read_bounded(kind, &input, title_budget, Some(round.deadline)))
                     .unwrap_or_default()
             } else {
                 Default::default()
@@ -807,9 +976,23 @@ impl Transcripts {
                         file.reads += 1;
                     }
                     let mut reset = false;
-                    let batch = file.lines.read::<()>(
-                        Path::new(&path),
-                        budget - title_batch.read,
+                    let mut usage_budget = budget - title_batch.read;
+                    if let Some(end) = tail {
+                        // A restored usage checkpoint can lead the title scan.
+                        // Never let a foreground catch-up save past an unread title.
+                        let limit = if title_batch.more
+                            && let Some(scan) = title_scan.as_deref()
+                        {
+                            scan.read_offset(end)
+                        } else {
+                            end.offset
+                        };
+                        usage_budget =
+                            usage_budget.min(limit.saturating_sub(file.lines.read_offset(end)));
+                    }
+                    let batch = file.lines.read_file::<()>(
+                        &input,
+                        usage_budget,
                         MAX_TRANSCRIPT_LINE,
                         Some(round.deadline),
                         |event| {
@@ -841,6 +1024,14 @@ impl Transcripts {
                     file.dirty |= file.pi_backfill.is_none()
                         && (reset || backfill_finished || was != position);
                     round.consume(&path, batch.read);
+                    if let Some(end) = tail
+                        && (batch.consumed != 0 || title_batch.consumed != 0)
+                        && !reset
+                        && !batch.failed
+                        && file.lines.read_offset(end) < end.offset
+                    {
+                        pass.again.push_back(path.clone());
+                    }
                     if primary && pass.mode != Mode::Poll {
                         pass.waiting_for_title = title_batch.more && !batch.more && !batch.failed;
                     }
