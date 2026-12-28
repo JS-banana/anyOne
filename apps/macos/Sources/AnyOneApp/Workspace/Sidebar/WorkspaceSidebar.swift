@@ -307,7 +307,7 @@ struct WorkspaceSidebar: View {
           Button(action: showCompanion) {
             label
           }
-          .buttonStyle(SidebarRowStyle(radius: innerRadius, pressScale: 0.992))
+          .buttonStyle(SidebarRowStyle(radius: innerRadius))
           .disabled(!state.canManage)
           .accessibilityLabel("\(statusText)，点按查看此刻")
           .help("\(statusText)，点按打开「此刻」")
@@ -338,7 +338,7 @@ struct WorkspaceSidebar: View {
               .frame(maxWidth: .infinity, minHeight: 26)
               .contentShape(Rectangle())
             }
-            .buttonStyle(SidebarRowStyle(radius: innerRadius, pressScale: 0.99))
+            .buttonStyle(SidebarRowStyle(radius: innerRadius))
             .disabled(!state.canManage || !enabled)
             .accessibilityLabel("\(kind.rawValue)，\(count) 个会话")
             .accessibilityHint("打开\(kind.rawValue)列表")
@@ -436,7 +436,7 @@ struct WorkspaceSidebar: View {
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.982))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
     .focusable(interactions: .activate)
     .focused($addProjectFocused)
     .accessibilityLabel("添加项目")
@@ -580,7 +580,7 @@ struct WorkspaceSidebar: View {
         .frame(width: 26, height: 24)
         .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.98))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
     .help("\(title)（\(shortcut)）")
     .accessibilityLabel(title)
     .accessibilityHint(shortcut)
@@ -943,7 +943,7 @@ struct WorkspaceSidebar: View {
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row, pressScale: 0.994))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row))
     .focusable(interactions: .activate)
     .focused($focusedSession, equals: row.id)
     .onKeyPress(.return) {
@@ -1044,7 +1044,7 @@ struct WorkspaceSidebar: View {
       .frame(minWidth: 24, minHeight: 24)
       .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.985))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
     .focusable(interactions: .activate)
     .foregroundStyle(tint)
     .accessibilityLabel(label)
@@ -1185,7 +1185,7 @@ private struct ProjectHeaderView<MenuContent: View>: View {
         .frame(height: SidebarAppearance.projectHeader)
         .contentShape(Rectangle())
       }
-      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.995))
+      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
       .accessibilityLabel(group.name)
       .accessibilityValue(
         [
@@ -1207,7 +1207,7 @@ private struct ProjectHeaderView<MenuContent: View>: View {
             .frame(width: 24, height: 24)
             .contentShape(Rectangle())
         }
-        .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.chip, pressScale: 0.98))
+        .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.chip))
         .focusable(interactions: .activate)
         .focused($focusedAction, equals: .terminal)
         .foregroundStyle(launchTint)
@@ -1221,7 +1221,7 @@ private struct ProjectHeaderView<MenuContent: View>: View {
             .frame(width: 24, height: 24)
             .contentShape(Rectangle())
         }
-        .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.chip, pressScale: 0.98))
+        .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.chip))
         .focusable(interactions: .activate)
         .focused($focusedAction, equals: .newSession)
         .foregroundStyle(launchTint)

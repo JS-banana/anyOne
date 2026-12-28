@@ -116,7 +116,7 @@ struct AgentEndView: View {
           )
           .contentShape(Rectangle())
         }
-        .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row, pressScale: 0.992))
+        .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row))
         archive
       }
       .frame(maxWidth: 296)
@@ -170,7 +170,7 @@ struct AgentEndView: View {
             RoundedRectangle(cornerRadius: DesignTokens.Radius.compact, style: .continuous)
               .strokeBorder(DesignTokens.Stroke.hairline.color, lineWidth: 0.5))
         }
-        .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.99))
+        .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
         .help("在此目录打开终端")
         .accessibilityLabel("在此目录打开终端")
         archive
@@ -246,7 +246,7 @@ struct AgentEndView: View {
       .lineLimit(1)
       .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.99))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
     .help(end.close == .archive ? "移入历史后，按 ⌘Y 可重新打开" : "关闭前会确认对后台任务的影响")
   }
 }

@@ -130,7 +130,7 @@ private struct CapsulePressStyle: ButtonStyle {
 
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
-      .scaleEffect(configuration.isPressed && !reduceMotion ? 0.99 : 1)
+      .scaleEffect(configuration.isPressed && !reduceMotion ? MotionTokens.buttonPressScale : 1)
       .animation(
         MotionTokens.animation(.press, reduceMotion: reduceMotion), value: configuration.isPressed)
   }

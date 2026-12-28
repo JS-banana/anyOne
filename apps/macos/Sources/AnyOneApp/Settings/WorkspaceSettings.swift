@@ -169,7 +169,7 @@ struct WorkspaceSettings: View {
               }
               .contentShape(Rectangle())
             }
-            .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control, pressScale: 0.992))
+            .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control))
             .focusable(false)
             .accessibilityAddTraits(selected ? .isSelected : [])
           }

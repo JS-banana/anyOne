@@ -24,19 +24,10 @@ enum Theme {
   }
 
   static let surface = DesignTokens.Surface.canvas
-  static let panel = DesignTokens.Surface.elevated
   static let banner = DesignTokens.Surface.banner
-  static let separator = DesignTokens.Stroke.hairline
   static let popover = DesignTokens.Surface.elevated
   static let pickerBody = DesignTokens.Surface.elevated
-  static let settingsSide = DesignTokens.Surface.elevatedSide
   static let settingsBody = DesignTokens.Surface.canvas
-  static let settingsCard = DesignTokens.Surface.card
-  static let settingsField = DesignTokens.Surface.field
-  static let settingsSelection = DesignTokens.Fill.rowSelected
-  static let rowSelection = DesignTokens.Fill.rowSelected
-  static let projectCard = DesignTokens.Surface.card
-  static let iconTile = DesignTokens.Surface.iconTile
 
   static let neutral = DesignTokens.Text.secondary
   static let muted = DesignTokens.Text.tertiary
@@ -47,26 +38,16 @@ enum Theme {
   static let error = DesignTokens.Semantic.error
   static let highlight = DesignTokens.Semantic.running
   static let success = DesignTokens.Semantic.success
-  static let link = DesignTokens.Text.accent
-  static let connector = DesignTokens.Stroke.tree
   static let trail = DesignTokens.Semantic.trail
   static let tip = DesignTokens.Semantic.tip
-  static let branch = DesignTokens.Semantic.gitBranch
-  static let removal = DesignTokens.Semantic.gitRemoved
   static let claude = DesignTokens.Semantic.claude
   static let codex = DesignTokens.Semantic.codex
   static let agy = DesignTokens.Semantic.agy
   static let pi = DesignTokens.Semantic.pi
   static let shell = DesignTokens.Semantic.shell
-  static let testMarker = DesignTokens.Semantic.testMarker
   static let cpu = DesignTokens.Semantic.cpu
   static let memory = DesignTokens.Semantic.memory
   static let metricsLabel = DesignTokens.Text.secondary
-
-  static let flatSidebar = DesignTokens.Surface.chrome
-  static let flatContent = DesignTokens.Surface.canvas
-  static let signalBase = DesignTokens.Surface.signalBase
-  static let welcome = DesignTokens.Surface.canvas
 }
 
 /// A CGColor captures one appearance. Refresh only when AppKit changes it.

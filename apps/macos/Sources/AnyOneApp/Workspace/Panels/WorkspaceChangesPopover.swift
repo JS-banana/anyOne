@@ -139,7 +139,7 @@ struct WorkspaceGitSummaryRow: View {
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.chip, pressScale: 0.994))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.chip))
     .onHover { hovering = $0 }
     .accessibilityLabel("查看工作树改动")
     .accessibilityValue(
@@ -540,7 +540,7 @@ struct WorkspaceChangesView: View {
         }
       }
     }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.994))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
     .disabled(!file.available && state.onPreview == nil)
     .contextMenu {
       Button("预览") { state.preview(file) }

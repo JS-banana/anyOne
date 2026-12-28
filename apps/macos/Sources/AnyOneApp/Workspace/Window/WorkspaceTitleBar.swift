@@ -200,7 +200,7 @@ struct WorkspaceTitleBar: View {
             )
             .contentShape(Rectangle())
           }
-          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control, pressScale: 0.985))
+          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control))
           .accessibilityLabel("活动会话")
           .accessibilityValue(activity.label)
           .help("查看活动会话（⇧⌘J 直接定位）")
@@ -241,7 +241,7 @@ struct WorkspaceTitleBar: View {
                   in: RoundedRectangle(
                     cornerRadius: DesignTokens.Radius.control, style: .continuous))
               }
-              .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control, pressScale: 0.985))
+              .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control))
               .accessibilityLabel(hint)
               .help("\(hint)（⌘[）")
             }
@@ -273,7 +273,7 @@ struct WorkspaceTitleBar: View {
               .frame(width: 26, height: 26)
               .contentShape(Rectangle())
           }
-          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.98))
+          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
           .accessibilityLabel("查找当前终端")
           .help("查找当前终端（⌘F）")
           .position(x: x, y: geometry.size.height / 2)
@@ -363,7 +363,7 @@ struct WorkspaceTitleBar: View {
       .frame(height: 26)
       .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.992))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
     .onHover { hoveringPath = $0 }
     .disabled(content.directory == nil)
     .accessibilityLabel(content.path)

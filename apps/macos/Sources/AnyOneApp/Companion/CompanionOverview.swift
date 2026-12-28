@@ -42,7 +42,7 @@ struct CompanionOverviewView: View {
               .padding(.horizontal, 6).frame(height: 24)
               .contentShape(Rectangle())
           }
-          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.99))
+          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
           .help("指向光标行或当前会话")
         }
       }
@@ -100,7 +100,7 @@ struct CompanionOverviewView: View {
         .padding(7)
         .contentShape(Rectangle())
       }
-      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row, pressScale: 0.992))
+      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row))
       .help("查看全部额度与重置时间")
     }
     .font(.system(size: 12).monospacedDigit())
@@ -146,7 +146,7 @@ struct CompanionOverviewView: View {
       } label: {
         value
       }
-      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.strip, pressScale: 0.985))
+      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.strip))
       .help("前往下一个\(title)的会话")
     } else {
       value.accessibilityAddTraits(.isStaticText)

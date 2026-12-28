@@ -125,9 +125,6 @@ enum DesignTokens {
     static let tree = Tone(
       0xa6b6d4, 0x0f172a, darkAlpha: 0.28, lightAlpha: 0.18,
       darkHC: 0x838fa8, lightHC: 0x596275, darkHCAlpha: 1, lightHCAlpha: 1)
-    static let treeActive = Tone(
-      0x6ca6ff, 0x2563eb, darkAlpha: 0.72, lightAlpha: 0.72,
-      darkHC: 0x85b8ff, lightHC: 0x1648b8, darkHCAlpha: 1, lightHCAlpha: 1)
   }
 
   /// WCAG AA/AAA verified text hierarchy.

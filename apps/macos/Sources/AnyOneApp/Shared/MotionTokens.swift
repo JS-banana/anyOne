@@ -12,6 +12,8 @@ enum MotionTokens {
   static let ambientFrameRate = CAFrameRateRange(minimum: 12, maximum: 30, preferred: 24)
   static let interactiveFrameRate = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 60)
 
+  static let rowPressScale: CGFloat = 0.992
+  static let buttonPressScale: CGFloat = 0.985
   static let filamentPeriod: CFTimeInterval = 3.6
   static let guideDuration: CFTimeInterval = 1.05
   static let popoverEntryDuration: CFTimeInterval = 0.14
@@ -23,8 +25,7 @@ enum MotionTokens {
     case .hover: 0.11
     case .press: 0.08
     case .selection: 0.17
-    case .disclosure: 0.21
-    case .panel: 0.21
+    case .disclosure, .panel: 0.21
     case .confirmation: 0.16
     }
   }
@@ -53,13 +54,11 @@ enum MotionTokens {
       case .hover, .press, .disclosure, .panel: return nil
       }
     }
+    let seconds = duration(role)
     switch role {
-    case .hover: return .easeOut(duration: 0.11)
-    case .press: return .easeOut(duration: 0.08)
-    case .selection: return .snappy(duration: 0.17, extraBounce: 0)
-    case .disclosure: return .snappy(duration: 0.21, extraBounce: 0)
-    case .panel: return .timingCurve(0.22, 0.74, 0.27, 1.0, duration: 0.21)
-    case .confirmation: return .easeOut(duration: 0.16)
+    case .hover, .press, .confirmation: return .easeOut(duration: seconds)
+    case .selection, .disclosure: return .snappy(duration: seconds, extraBounce: 0)
+    case .panel: return .timingCurve(0.22, 0.74, 0.27, 1.0, duration: seconds)
     }
   }
 

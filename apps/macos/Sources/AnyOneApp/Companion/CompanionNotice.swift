@@ -127,7 +127,7 @@ struct CompanionBubble: View {
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row, pressScale: 0.985))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row))
     .accessibilityLabel(notice.message)
     .accessibilityHint(notice.cue == nil ? "查看详情" : "定位会话")
     .help(notice.message)

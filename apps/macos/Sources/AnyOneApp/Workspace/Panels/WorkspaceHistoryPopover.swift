@@ -259,7 +259,7 @@ private struct WorkspaceHistoryView: View {
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control, pressScale: 0.994))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control))
     .help(
       "\(item.displayTitle)\n\(item.cwd)\n\(item.recovery.detail)\n关闭于 \(item.archivedAt.formatted(date: .abbreviated, time: .standard))"
     )

@@ -205,7 +205,7 @@ private struct TimelineRow: View {
         .padding(.vertical, 4)
         .contentShape(Rectangle())
       }
-      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.992))
+      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
       .accessibilityValue(expanded ? "已展开" : "已收起")
       .help(expanded ? "收起" : "展开查看完整记录")
       if preview || expanded {

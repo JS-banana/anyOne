@@ -198,7 +198,7 @@ struct WorkspaceWelcome: View {
             .padding(.horizontal, 8).frame(height: 44)
             .contentShape(Rectangle())
           }
-          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row, pressScale: 0.992))
+          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row))
           .accessibilityLabel(row.title)
           .accessibilityValue(detail)
           .accessibilityHint(row.status.hollow ? "点按后按需恢复此会话" : "查看此会话")
@@ -266,7 +266,7 @@ struct WorkspaceWelcome: View {
       )
       .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row, pressScale: 0.992))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row))
     .disabled(!canAdd)
     .accessibilityHint(shortcut)
     .help("\(title)（\(shortcut)）")
@@ -321,7 +321,7 @@ struct WorkspaceWelcome: View {
         .frame(height: 28)
         .contentShape(Rectangle())
       }
-      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.99))
+      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
       .accessibilityValue(showsTools ? "已展开" : "已收起")
       .help(state.phase.text)
       .padding(.top, 12)

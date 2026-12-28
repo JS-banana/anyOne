@@ -160,7 +160,7 @@ struct WorkspaceActivityView: View {
                     }
                   }
                 }
-                .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row, pressScale: 0.992))
+                .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row))
                 .disabled(!item.available)
                 .accessibilityLabel(item.title)
                 .accessibilityValue(

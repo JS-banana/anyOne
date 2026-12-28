@@ -152,7 +152,7 @@ struct QuotaSettings: View {
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.strip, pressScale: 0.985))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.strip))
     .accessibilityLabel(style.rawValue)
     .accessibilityAddTraits(selected ? .isSelected : [])
   }

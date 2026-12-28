@@ -8,13 +8,8 @@ enum SidebarAppearance {
   static let projectHeader: CGFloat = DesignTokens.SidebarGeometry.cardHeaderHeight
   static let sessionInset: CGFloat = DesignTokens.SidebarGeometry.sessionInset
   static let sessionIconInset = DesignTokens.SidebarGeometry.iconLeading
-  static let sessionIconSize: CGFloat = DesignTokens.SidebarGeometry.iconSize
   // Keep the terminal and menu visibly actionable before the first hover.
   static func actionOpacity(active: Bool) -> Double { active ? 0.78 : 0.68 }
-  static let ease = MotionTokens.animation(.disclosure, reduceMotion: false) ?? .default
-  static let connector = DesignTokens.Stroke.tree.color
-  static let amber = DesignTokens.Semantic.waiting.color
-  static let highlight = DesignTokens.Semantic.running.color
 
   static func inset(for width: CGFloat) -> CGFloat { width < 280 ? 8 : 10 }
 
@@ -44,7 +39,6 @@ struct SidebarAgentMark: View {
 /// Tactile hover & press plate without foreground opacity washout.
 struct SidebarRowStyle: ButtonStyle {
   let radius: CGFloat
-  var pressScale: CGFloat = 0.992
   var leadingInset: CGFloat = 0
   @State private var hovering = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -67,7 +61,7 @@ struct SidebarRowStyle: ButtonStyle {
             MotionTokens.animation(pressed ? .press : .hover, reduceMotion: reduceMotion),
             value: pressed ? 2 : (hovered ? 1 : 0))
       }
-      .scaleEffect(pressed && !reduceMotion ? pressScale : 1)
+      .scaleEffect(pressed && !reduceMotion ? MotionTokens.rowPressScale : 1)
       .animation(MotionTokens.animation(.press, reduceMotion: reduceMotion), value: pressed)
       .onHover { hovering = $0 }
   }
@@ -100,7 +94,7 @@ struct ProminentActionStyle: ButtonStyle {
             value: pressed ? 2 : (hovered ? 1 : 0))
       }
       .opacity(isEnabled ? 1 : 0.45)
-      .scaleEffect(pressed && !reduceMotion ? 0.985 : 1)
+      .scaleEffect(pressed && !reduceMotion ? MotionTokens.buttonPressScale : 1)
       .animation(MotionTokens.animation(.press, reduceMotion: reduceMotion), value: pressed)
       .onHover { hovering = $0 }
   }

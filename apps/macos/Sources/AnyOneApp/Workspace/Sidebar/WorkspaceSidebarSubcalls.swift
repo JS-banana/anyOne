@@ -22,7 +22,7 @@ struct WorkspaceSidebarSubcalls: View {
           }
           .buttonStyle(
             SidebarRowStyle(
-              radius: DesignTokens.Radius.compact, pressScale: 0.995,
+              radius: DesignTokens.Radius.compact,
               leadingInset: SidebarAppearance.sessionIconInset)
           )
           .focusable(interactions: .activate)
@@ -222,7 +222,7 @@ struct WorkspaceSidebarSubcalls: View {
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.992))
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
     .focusable(interactions: .activate)
     .focused($focusedCall, equals: call.id)
     .onKeyPress(.return) {
