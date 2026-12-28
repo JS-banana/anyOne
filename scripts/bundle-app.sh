@@ -108,8 +108,9 @@ if [ -n "$sdk" ]; then
   mkdir "$app/Contents/Frameworks"
   ditto "$sdk/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
   cp "$sdk/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE"
-  cp "$root/LICENSE" "$app/Contents/Resources/anyOne-LICENSE"
   python3 -B scripts/release.py configure "$app"
+else
+  python3 -B scripts/release.py notices "$app"
 fi
 for field in CFBundleVersion CFBundleShortVersionString; do
   value=$(plutil -extract "$field" raw "$app/Contents/Info.plist")

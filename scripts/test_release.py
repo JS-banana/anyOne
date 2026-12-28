@@ -22,12 +22,67 @@ SHA = "a" * 40
 
 class ReleaseTests(unittest.TestCase):
     def test_local_doc_links_and_images_exist(self):
-        for name in ("README.md", "CONTRIBUTING.md", "docs/releasing.md"):
+        for name in ("README.md", "README.zh.md", "CONTRIBUTING.md", "docs/releasing.md", "docs/licensing.md"):
             doc = release.ROOT / name
             for link in re.findall(r"\]\(([^)]+)\)", doc.read_text()):
                 path = link.split("#")[0]
                 if path and "://" not in path:
                     self.assertTrue((doc.parent / path).exists(), f"{name}: {link}")
+
+    def test_rust_notices_match_lockfile(self):
+        notices = release.ROOT / "docs/licenses/rust-dependencies.txt"
+        self.assertEqual(notices.read_text().splitlines()[0],
+                         f"Cargo.lock SHA256: {release.digest(release.ROOT / 'Cargo.lock')}")
+
+    def test_missing_required_notice_in_source_stops_packaging(self):
+        source = release.ROOT / "docs/licenses"
+        self.assertEqual(set(release.REQUIRED_NOTICES), {p.name for p in source.glob("*.txt")})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "docs/licenses").mkdir(parents=True)
+            for path in ("LICENSE", "docs/licensing.md"):
+                (root / path).write_bytes((release.ROOT / path).read_bytes())
+            for path in source.glob("*.txt"):
+                if path.name != "highway-BSD3.txt":
+                    (root / "docs/licenses" / path.name).write_bytes(path.read_bytes())
+            with patch.object(release, "ROOT", root), self.assertRaisesRegex(ValueError, "highway-BSD3"):
+                release.license_files(SHA)
+
+    def test_distribution_license_notices_and_source_link(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary) / "anyOne.app"
+            resources = app / "Contents/Resources"
+            resources.mkdir(parents=True)
+            release.install_licenses(app, SHA)
+            (resources / "Sparkle-LICENSE").write_text("fixture")
+            release.verify_licenses(app, SHA)
+            repo = "https://github.com/JS-banana/anyOne"
+            notice = (resources / "anyOne-SOURCE.txt").read_text()
+            self.assertIn(f"{repo}/archive/{SHA}.tar.gz", notice)
+            self.assertIn(f"{repo}/tree/{SHA}", notice)
+            self.assertIn(f"{repo}/blob/{SHA}/CONTRIBUTING.md", notice)
+            guide = (resources / "anyOne-LICENSING.md").read_text()
+            links = re.findall(r"\]\(([^)]+)\)", guide)
+            self.assertIn("anyOne-LICENSE", links)
+            for name in ("Cargo.lock", "CONTRIBUTING.md"):
+                self.assertIn(f"{repo}/blob/{SHA}/{name}", links)
+            for link in links:
+                if "://" not in link:
+                    self.assertTrue((resources / link).is_file(), link)
+            for name in release.REQUIRED_NOTICES:
+                self.assertEqual((resources / "licenses" / name).read_bytes(),
+                                 (release.ROOT / "docs/licenses" / name).read_bytes())
+            for name in ("anyOne-LICENSE", "anyOne-LICENSING.md", "licenses/highway-BSD3.txt",
+                         "licenses/ghostty-vt-MIT.txt", "anyOne-SOURCE.txt"):
+                target = resources / name
+                original = target.read_bytes()
+                target.unlink()
+                with self.assertRaises(ValueError):
+                    release.verify_licenses(app, SHA)
+                target.write_text("wrong")
+                with self.assertRaises(ValueError):
+                    release.verify_licenses(app, SHA)
+                target.write_bytes(original)
 
     def test_changelog_and_patch_order(self):
         release.changes((release.ROOT / "CHANGELOG.md").read_text())
