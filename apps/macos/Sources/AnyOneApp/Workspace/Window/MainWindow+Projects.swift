@@ -297,7 +297,7 @@ extension MainWindow {
             self.sidebarState.pickedDirectory = nil
           }
         }
-        self.selectSession(id, userInitiated: false)
+        self.selectSession(id, from: .launchResult)
       case .failure(let error): self?.showCommandError("无法新建会话", error.message)
       default: break
       }

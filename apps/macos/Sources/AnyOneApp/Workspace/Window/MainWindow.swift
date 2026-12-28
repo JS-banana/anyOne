@@ -14,7 +14,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private weak var activityAnchor: NSView?
   private weak var sidebarActivityAnchor: NSView?
   private enum ActivityOrigin {
-    case run(WorkspaceSidebarContent.Run)
+    case run(WorkspaceSidebarContent.Run, file: WorkspaceFileReading.Point?)
     case unavailable(String)
   }
   private var activityOrigin: ActivityOrigin?
@@ -49,7 +49,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private(set) var terminal: TerminalView?
   let terminalPane = WorkspaceTerminalPane()
   var fileReading: WorkspaceFileReading?
-  private var interruptedFile: WorkspaceFileReading.Point?
   var recentFiles: [UUID: WorkspaceFileReading.Location] = [:]
   var agentEnd: AgentEnd? { terminalPane.agentEnd }
   var pendingContinuations = Set<WorkspaceSnapshot.FinishedRun>()
@@ -934,14 +933,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
       sidebarState.pickedDirectory = nil
     }
     terminalPane.retainReplayDismissals(in: snapshot.sessions)
-    if case .run(let origin) = activityOrigin, returnSession == nil {
+    if case .run(let origin, _) = activityOrigin, returnSession == nil {
       let old = snapshot.sessions.first { $0.id == origin.id }
       let reason =
         if old == nil { "原会话已关闭。" } else if old?.displaced == true { "原会话已在别处打开。" } else {
           "原来的进程已结束或发生变化，未重新启动。"
         }
       activityOrigin = .unavailable(reason)
-      interruptedFile = nil
     }
     if workspace != nil { checkDirectoryAliases(in: snapshot) }
     updateSystemMetrics(snapshot.system)
@@ -1124,7 +1122,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     } else {
       guard !coreFocused || snapshot.focused == session.id else { return false }
       revealProject(session.projectID)
-      selectSession(session.id, viaActivity: true, coreFocused: coreFocused)
+      selectSession(session.id, from: coreFocused ? .focusedNotification : .activity)
     }
     return true
   }
@@ -1163,7 +1161,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
           WorkspacePresentation.canVisitActivity(current)
         else { return }
         self.revealProject(current.projectID)
-        self.selectSession(current.id, viaActivity: self.activityDetail == drawer.call.id)
+        self.selectSession(
+          current.id, from: self.activityDetail == drawer.call.id ? .activity : .direct)
       }
     }
     drawer.onClose = { [weak self] in self?.closeSubcallDrawer() }
@@ -1242,7 +1241,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     guard subcallDrawer != nil else { return }
     if activityDetail != nil {
       activityDetail = nil
-      if let origin = returnSession, origin.id == selection, interruptedFile == nil {
+      if case .run(_, nil) = activityOrigin, let origin = returnSession, origin.id == selection {
         activityOrigin = nil
         updateTitle()
       }
@@ -1263,7 +1262,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   var returnSession: WorkspaceSnapshot.Session? {
-    guard case .run(let origin) = activityOrigin,
+    guard case .run(let origin, _) = activityOrigin,
       let session = snapshotValue?.sessions.first(where: { $0.id == origin.id }),
       WorkspaceSidebarContent.Run(session) == origin,
       WorkspacePresentation.canVisitActivity(session)
@@ -1276,8 +1275,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       let current = selectedSession, current.coreID != nil || current.finishedRunUS > 0,
       WorkspacePresentation.canVisitActivity(current)
     else { return }
-    activityOrigin = .run(.init(current))
-    interruptedFile = fileReading?.point
+    activityOrigin = .run(.init(current), file: fileReading?.point)
   }
 
   var canReturnFromActivity: Bool {
@@ -1289,34 +1287,33 @@ final class MainWindow: NSObject, NSWindowDelegate {
     guard canReturnFromActivity else { return }
     if case .unavailable(let issue) = activityOrigin {
       activityOrigin = nil
-      interruptedFile = nil
       updateTitle()
       showCommandError("无法返回原会话", issue)
       return
     }
-    guard let session = returnSession else { return }
-    let point = interruptedFile
+    guard case .run(_, let point) = activityOrigin, let session = returnSession else { return }
     revealProject(session.projectID)
     selectSession(session.id)
     if let point, selection == session.id { restoreFile(point) }
   }
 
-  func selectSession(
-    _ id: UUID, userInitiated: Bool = true, confirmRecovery: Bool = false,
-    viaActivity: Bool = false,
-    coreFocused: Bool = false
-  ) {
+  enum SelectionSource {
+    case direct, confirmedRecovery, activity, focusedNotification, launchResult
+  }
+
+  func selectSession(_ id: UUID, from source: SelectionSource = .direct) {
     guard !isComposing,
       let session = snapshotValue?.sessions.first(where: { $0.id == id })
     else { return }
     findBar.dismiss(restoreFocus: false)
     let previousProject = selectedSession?.projectID
+    // The launch already recorded the user's selection before the async request.
+    let userInitiated = source != .launchResult
     if userInitiated { advanceSelectionRevision() }
-    if viaActivity && id != returnSession?.id {
+    if (source == .activity || source == .focusedNotification) && id != returnSession?.id {
       if selection != id || fileReading != nil { rememberActivityOrigin() }
     } else if activityOrigin != nil {
       activityOrigin = nil
-      interruptedFile = nil
       if selection == id { updateTitle() }
     }
     closeFile(returnToList: false)
@@ -1339,10 +1336,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
       focusFailure = nil
       // Only a selection made while the session was visibly dormant may relaunch it.
       let recovery: TerminalView.Recovery =
-        confirmRecovery
-        ? .confirmed
-        : session.lifecycle == AnyoneDormant.rawValue && !session.adopted ? .ifNeeded : .never
-      terminal?.bind(to: id, recovery: coreFocused ? .alreadyFocused : recovery)
+        switch source {
+        case .focusedNotification: .alreadyFocused
+        case .confirmedRecovery: .confirmed
+        default:
+          session.lifecycle == AnyoneDormant.rawValue && !session.adopted ? .ifNeeded : .never
+        }
+      terminal?.bind(to: id, recovery: recovery)
       updateWorkspacePresentation()
       if let history = historyPopover, previousProject != session.projectID {
         history.state.search(history.state.filter)
@@ -1763,7 +1763,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     revealProject(session.projectID)
     if selection == target { sidebarState.revealSelection() }
-    selectSession(target, viaActivity: true)
+    selectSession(target, from: .activity)
   }
 
   private func visitActivityDetail(_ call: WorkspaceSnapshot.Subcall) {

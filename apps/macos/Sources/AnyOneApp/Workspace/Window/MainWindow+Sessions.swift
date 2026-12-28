@@ -35,7 +35,7 @@ extension MainWindow {
           selectSession(session.id)
         }
       case .resume, .retry, .confirm:
-        selectSession(session.id, confirmRecovery: banner?.recovery == .confirm)
+        selectSession(session.id, from: banner?.recovery == .confirm ? .confirmedRecovery : .direct)
       case nil: return
       }
     }

@@ -85,7 +85,7 @@ extension WorkspaceIntegrationTests {
       _ = try await submit(.listChanges(project), to: workspace)
       try await poll { reader.token != 0 && reader.token != priorToken }
       #expect(reader.view.position == position && reader.mode == .source)
-      main.selectSession(second, viaActivity: true)
+      main.selectSession(second, from: .activity)
       #expect(main.fileReading == nil && native.fileReader == nil && main.selection == second)
       #expect(reader.view.window == nil && !terminal.coveredByDetails)
       try await poll { main.canReturnFromActivity }
@@ -96,7 +96,7 @@ extension WorkspaceIntegrationTests {
       // Its only usable anchor is the last verified document and line.
       #expect(loading.point?.token == reader.token)
       #expect(loading.point?.position == position)
-      main.selectSession(second, viaActivity: true)
+      main.selectSession(second, from: .activity)
       try await poll { main.canReturnFromActivity }
       main.returnFromActivity()
       #expect(main.fileReading?.point?.position == position)
@@ -105,7 +105,7 @@ extension WorkspaceIntegrationTests {
       #expect(restored !== reader && restored.mode == .source && restored.expanded)
       #expect(restored.view.position == position)
       #expect(terminal.bounds.size == originalSize)
-      main.selectSession(second, viaActivity: true)
+      main.selectSession(second, from: .activity)
       try await onUtility {
         Result { try Data("new version".utf8).write(to: file, options: .atomic) }
       }.get()
