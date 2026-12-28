@@ -21,6 +21,12 @@ from sparkle import ROOT, digest
 MANIFEST = "release-manifest.json"
 SUMS = "SHA256SUMS"
 DIST = ROOT / "dist"
+# Keep this inventory independent of the files present in the checkout.
+REQUIRED_NOTICES = (
+    "anyOne-historical-MIT.txt", "ghostty-vt-MIT.txt", "highway-BSD3.txt",
+    "rust-dependencies.txt", "simdutf-MIT.txt", "translate-c-MIT.txt",
+    "uucode-Hoehrmann.txt", "uucode-LICENSE.txt", "uucode-Unicode.txt", "wuffs-MIT.txt",
+)
 HOSTED = os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
 VERSION = re.compile(r"(?:0|[1-9][0-9]{0,3})(?:\.(?:0|[1-9][0-9]{0,3})){2}")
 
@@ -112,21 +118,46 @@ def checksums(directory):
                    if file.name != SUMS)
 
 
-def verify_licenses(app, commit):
+def license_files(commit):
+    repo = f"https://github.com/{sparkle.REPO}"
+    # Only development bundles may link to the current documentation.
+    ref = commit or "main"
+    guide = (ROOT / "docs/licensing.md").read_text(encoding="utf-8")
+    guide = guide.replace("](../LICENSE)", "](anyOne-LICENSE)")
+    guide = guide.replace("](../", f"]({repo}/blob/{ref}/")
+    files = {"anyOne-LICENSE": (ROOT / "LICENSE").read_bytes(),
+             "anyOne-LICENSING.md": guide.encode("utf-8")}
+    for name in REQUIRED_NOTICES:
+        source = ROOT / "docs/licenses" / name
+        require(source.is_file() and not source.is_symlink() and source.stat().st_size > 0,
+                f"Missing license notice: {name}")
+        files[f"licenses/{name}"] = source.read_bytes()
+    if commit is not None:
+        require(re.fullmatch(r"[0-9a-f]{40}", commit), "Invalid source commit")
+        files["anyOne-SOURCE.txt"] = (
+            f"Corresponding source: {repo}/tree/{commit}\n"
+            f"Source archive: {repo}/archive/{commit}.tar.gz\n"
+            f"Build guide: {repo}/blob/{commit}/CONTRIBUTING.md\n"
+        ).encode("utf-8")
+    return files
+
+
+def install_licenses(app, commit):
     resources = app / "Contents/Resources"
-    for source, packaged in ((ROOT / "LICENSE", resources / "anyOne-LICENSE"),
-                             (ROOT / "docs/licensing.md", resources / "anyOne-LICENSING.md"),
-                             *((path, resources / "licenses" / path.name)
-                               for path in (ROOT / "docs/licenses").glob("*.txt"))):
-        require(packaged.is_file() and packaged.read_bytes() == source.read_bytes(),
-                f"Missing or altered license notice: {packaged.name}")
+    (resources / "licenses").mkdir()
+    for name, data in license_files(commit).items():
+        (resources / name).write_bytes(data)
+
+
+def verify_licenses(app, commit):
+    require(commit, "Distribution requires an exact source commit")
+    resources = app / "Contents/Resources"
+    for name, expected in license_files(commit).items():
+        packaged = resources / name
+        require(packaged.is_file() and not packaged.is_symlink() and packaged.read_bytes() == expected,
+                f"Missing or altered license notice: {name}")
     require((resources / "Sparkle-LICENSE").is_file()
             and (resources / "Sparkle-LICENSE").stat().st_size > 0, "Missing Sparkle license")
-    require((resources / "anyOne-SOURCE.txt").read_text() ==
-            f"Corresponding source: https://github.com/JS-banana/anyOne/tree/{commit}\n"
-            f"Source archive: https://github.com/JS-banana/anyOne/archive/{commit}.tar.gz\n"
-            f"Build guide: https://github.com/JS-banana/anyOne/blob/{commit}/CONTRIBUTING.md\n",
-            "Incorrect corresponding source reference")
 
 
 def smoke(archive, directory, manifest):
@@ -263,11 +294,14 @@ def expect_rejection(sdk, seed, path, *args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["configure", "test", "build", "seal"])
+    parser.add_argument("action", choices=["notices", "configure", "test", "build", "seal"])
     parser.add_argument("app", type=Path, nargs="?")
     args = parser.parse_args()
     os.chdir(ROOT)
-    if args.action == "configure":
+    if args.action == "notices":
+        install_licenses(args.app, None)
+    elif args.action == "configure":
+        install_licenses(args.app, git("rev-parse", "--verify", "HEAD"))
         sparkle.configure(args.app)
     elif args.action == "test":
         test()
