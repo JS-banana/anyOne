@@ -142,6 +142,8 @@ extension MainWindow: NSMenuItemValidation {
           menuItem.title = "关闭改动清单"
         } else if panels.open[.activity] != nil {
           menuItem.title = "关闭活动列表"
+        } else if fileReading != nil {
+          menuItem.title = "关闭文件预览"
         } else if subcallDrawerHasFocus {
           menuItem.title = "关闭调用详情"
         } else {
@@ -198,7 +200,8 @@ extension MainWindow: NSMenuItemValidation {
     case .returnFromActivity: return canReturnFromActivity
     case .cycle: return !isComposing && !visibleSessionIDs.isEmpty
     case .close:
-      return subcallDrawerHasFocus || selectedSession.flatMap { closeAction(for: $0) } != nil
+      return fileReading != nil || subcallDrawerHasFocus
+        || selectedSession.flatMap { closeAction(for: $0) } != nil
     case .changes: return canOpenDirectoryPanel && selectedGitProject != nil
     case .reopenLatest: return canReopenLatest
     case .history: return true
@@ -244,6 +247,8 @@ extension MainWindow: NSMenuItemValidation {
         panels.close(.changes)
       } else if panels.open[.activity] != nil {
         panels.close(.activity)
+      } else if fileReading != nil {
+        closeFile(returnToList: true)
       } else if subcallDrawerHasFocus {
         _ = dismissFocusedSubcallDrawer()
       } else {

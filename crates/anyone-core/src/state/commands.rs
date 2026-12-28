@@ -75,6 +75,7 @@ pub(super) enum Action {
     RefreshGit(Vec<i64>),
     ListChanges(i64, bool),
     CheckChange(i64, u64, PathBuf),
+    PreviewChange(i64, u64, PathBuf, git::preview::Mode, CommandId),
     Inspect(history::Query),
     ReopenSession(Option<Uuid>),
     AddProfile(String),
@@ -174,6 +175,19 @@ impl Workspace {
         path: PathBuf,
     ) -> Result<CommandId, Error> {
         self.submit(Action::CheckChange(project, revision, path))
+    }
+
+    pub(crate) fn preview_change(
+        &self,
+        project: i64,
+        revision: u64,
+        path: PathBuf,
+        mode: git::preview::Mode,
+        previous: CommandId,
+    ) -> Result<CommandId, Error> {
+        self.submit(Action::PreviewChange(
+            project, revision, path, mode, previous,
+        ))
     }
 
     pub fn list_history(
@@ -532,6 +546,10 @@ impl State {
                 self.complete(request, self.check_change(project, revision, &path));
                 return;
             }
+            Action::PreviewChange(project, revision, path, mode, previous) => {
+                self.queue_preview(request, project, revision, &path, mode, previous);
+                return;
+            }
             Action::Inspect(query) => {
                 self.inspect(request, query);
                 return;
@@ -664,6 +682,7 @@ impl State {
             | Action::RefreshGit(_)
             | Action::ListChanges(..)
             | Action::CheckChange(..)
+            | Action::PreviewChange(..)
             | Action::Inspect(..)
             | Action::ReopenSession(..)
             | Action::CreateSession(..)

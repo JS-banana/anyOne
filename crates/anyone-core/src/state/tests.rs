@@ -231,7 +231,7 @@ impl Client {
                         Seen::Snapshot(Box::new(s.clone()), Instant::now(), port)
                     }
                     Event::Command { request, result } => Seen::Command(request, result),
-                    Event::Changes { .. } => return,
+                    Event::Changes { .. } | Event::FilePreview { .. } => return,
                     Event::History { request, sessions } => {
                         Seen::History(request, sessions.to_vec())
                     }

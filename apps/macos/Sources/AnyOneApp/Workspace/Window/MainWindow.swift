@@ -47,7 +47,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
   private(set) var terminal: TerminalView?
-  private let terminalPane = WorkspaceTerminalPane()
+  let terminalPane = WorkspaceTerminalPane()
+  var fileReading: WorkspaceFileReading?
+  private var interruptedFile: WorkspaceFileReading.Point?
+  var recentFiles: [UUID: WorkspaceFileReading.Location] = [:]
   var agentEnd: AgentEnd? { terminalPane.agentEnd }
   var pendingContinuations = Set<WorkspaceSnapshot.FinishedRun>()
   var endReview: (run: WorkspaceSnapshot.FinishedRun, token: UUID, plan: WorkspaceRecoveryPlan)?
@@ -196,6 +199,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     controller.view = terminalPane
     split.addSplitViewItem(NSSplitViewItem(viewController: controller))
     terminalPane.setCloseAction(target: self, action: #selector(closeSelectedSession(_:)))
+    terminalPane.onTerminalFocus = { [weak self] in self?.closeFile(returnToList: false) }
     terminalPane.setRecoverAction(target: self, action: #selector(recoverSelectedSession(_:)))
     terminalPane.onEndAction = { [weak self] run, action in
       self?.performEndAction(action, for: run)
@@ -359,7 +363,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
         return true
       }
       if let history = self?.historyPopover { return history.handle(event) }
-      if let changes = self?.changesPopover { return changes.state.handle(event) }
+      if let changes = self?.changesPopover { return changes.handle(event) }
+      if let self, self.fileReading != nil, event.keyCode == 53,
+        event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+      {
+        self.closeFile(returnToList: true)
+        return true
+      }
       if self?.findBar.handle(event) == true { return true }
       return self?.handleEndReturn(event) == true
     }
@@ -394,6 +404,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
       let end = agentEnd, end.canResume, window.isKeyWindow, window.attachedSheet == nil,
       shortcutGuide == nil, quotaPopover == nil, companionPopover == nil, subcallDrawer == nil,
+      fileReading == nil,
       terminal?.hasMarkedText() != true, terminal?.confirmingPaste != true,
       window.firstResponder === terminal || window.firstResponder === window
         || terminalPane.containsEndControl(window.firstResponder)
@@ -403,7 +414,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   var canFind: Bool {
-    guard let terminal else { return false }
+    guard let terminal, fileReading == nil else { return false }
     return !terminal.isHidden && terminal.hasUsableWorkspaceBinding && !terminal.hasMarkedText()
       && !terminal.confirmingPaste && !findBar.composing && window.attachedSheet == nil
   }
@@ -930,12 +941,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
           "原来的进程已结束或发生变化，未重新启动。"
         }
       activityOrigin = .unavailable(reason)
+      interruptedFile = nil
     }
     if workspace != nil { checkDirectoryAliases(in: snapshot) }
     updateSystemMetrics(snapshot.system)
     if let changes = changesPopover, !changes.state.matchesProject(in: snapshot) {
       panels.close(.changes)
     }
+    reconcileFileReading(in: snapshot)
     if selection != nil, selectedSession == nil {
       selection = nil
       focusFailure = nil
@@ -1024,7 +1037,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func offerSubcallDetails(_ call: WorkspaceSnapshot.Subcall) {
-    guard sidebarPreferences.subcalls.autoOpen, subcallDrawer == nil,
+    guard sidebarPreferences.subcalls.autoOpen, subcallDrawer == nil, fileReading == nil,
       let terminal, terminal.inputSession?.id == selectedSession?.coreID
     else { return }
     let reading = drawers.revision
@@ -1032,6 +1045,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     terminal.whenSafeToPresent { [weak self] in
       guard let self, self.drawers.revision == reading, self.selectionRevision == selected,
         self.sidebarPreferences.subcalls.autoOpen, self.subcallDrawer == nil,
+        self.fileReading == nil,
         self.window.isKeyWindow, self.isWindowVisible, self.window.attachedSheet == nil,
         !self.window.inLiveResize, self.snapshotValue?.appActive == true,
         self.snapshotValue?.focused == call.session, self.selection == call.session,
@@ -1128,6 +1142,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let source =
       call.session == selection ? nil : WorkspaceSubcallDrawer.Source(call.session, in: snapshot)
     guard !isComposing, call.session == selection || source != nil else { return }
+    closeFile(returnToList: false)
     if let activityDetail, activityDetail != call.id { closeSubcallDrawer(restoreFocus: false) }
     findBar.dismiss(restoreFocus: false)
     if subcallDrawer?.call.id == call.id && subcallDrawer?.call.session == call.session {
@@ -1227,7 +1242,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     guard subcallDrawer != nil else { return }
     if activityDetail != nil {
       activityDetail = nil
-      if let origin = returnSession, origin.id == selection {
+      if let origin = returnSession, origin.id == selection, interruptedFile == nil {
         activityOrigin = nil
         updateTitle()
       }
@@ -1262,6 +1277,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       WorkspacePresentation.canVisitActivity(current)
     else { return }
     activityOrigin = .run(.init(current))
+    interruptedFile = fileReading?.point
   }
 
   var canReturnFromActivity: Bool {
@@ -1273,13 +1289,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
     guard canReturnFromActivity else { return }
     if case .unavailable(let issue) = activityOrigin {
       activityOrigin = nil
+      interruptedFile = nil
       updateTitle()
       showCommandError("无法返回原会话", issue)
       return
     }
     guard let session = returnSession else { return }
+    let point = interruptedFile
     revealProject(session.projectID)
     selectSession(session.id)
+    if let point, selection == session.id { restoreFile(point) }
   }
 
   func selectSession(
@@ -1294,11 +1313,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let previousProject = selectedSession?.projectID
     if userInitiated { advanceSelectionRevision() }
     if viaActivity && id != returnSession?.id {
-      if selection != id { rememberActivityOrigin() }
+      if selection != id || fileReading != nil { rememberActivityOrigin() }
     } else if activityOrigin != nil {
       activityOrigin = nil
+      interruptedFile = nil
       if selection == id { updateTitle() }
     }
+    closeFile(returnToList: false)
     if selection != id || activityDetail != nil {
       if selection != id {
         panels.close(.changes)
@@ -1433,7 +1454,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private var readingTarget: WorkspaceSnapshot.Reading? {
     guard mainWindowVisible, window.isKeyWindow, NSApp.isActive, isWindowVisible,
-      window.attachedSheet == nil, panels.open.isEmpty, !subcallDrawerHasFocus,
+      window.attachedSheet == nil, panels.open.isEmpty, !subcallDrawerHasFocus, fileReading == nil,
       snapshotValue?.appActive == true, let session = selectedSession,
       snapshotValue?.focused == session.id, let target = session.reading
     else { return nil }
@@ -1485,6 +1506,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  func fileReadingChanged() {
+    updateReading()
+    companion.updateFlow()
+  }
+
+  func copyPreviewPath(_ path: String) -> Bool { writePathToPasteboard(path) }
+
   private func didPresent(_ target: WorkspaceSnapshot.Reading) {
     guard readingTarget == target, reader?.target != target, let workspace else { return }
     let attempt = UUID()
@@ -1509,6 +1537,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func stop() async {
+    closeFile(returnToList: false)
     withdrawNotification()
     companion.dismissNotice()
     companion.stopFlow()
@@ -1738,7 +1767,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   private func visitActivityDetail(_ call: WorkspaceSnapshot.Subcall) {
-    if selection != call.session {
+    if selection != call.session || fileReading != nil {
       rememberActivityOrigin()
       activityDetail = call.id
       updateTitle()
@@ -1813,6 +1842,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func windowDidDeminiaturize(_ notification: Notification) { updateWindowVisibility() }
 
   func windowWillClose(_ notification: Notification) {
+    closeFile(returnToList: false)
     clearCopyConfirmation()
     advanceSelectionRevision()
     findBar.dismiss(restoreFocus: false)
@@ -1882,6 +1912,10 @@ extension MainWindow {
   }
 
   func restoreTerminalFocusIfNeeded() {
+    if let fileReading {
+      if panels.open.isEmpty { fileReading.view.focusReading() }
+      return
+    }
     // A transient panel has its own responder. Keep the underlying reader
     // and selection intact until the user explicitly returns to the terminal.
     guard subcallDrawer == nil, findBar.isHidden, let terminal, window.firstResponder !== terminal,
@@ -1890,7 +1924,7 @@ extension MainWindow {
     window.makeFirstResponder(terminal)
   }
 
-  func openChanges(_ id: Int64) {
+  func openChanges(_ id: Int64, returning: WorkspaceFileReading.Location? = nil) {
     guard canOpenDirectoryPanel else { return }
     panels.close(.activity)
     guard let workspace, let container = window.contentView,
@@ -1899,9 +1933,30 @@ extension MainWindow {
     else { return }
     if changesPopover?.state.project.id == id { return }
     advanceSelectionRevision()
+    closeFile(returnToList: false)
     panels.closeConflicts(with: .changes)
     let session = selectedSession.flatMap { $0.projectID == id ? $0 : nil }
     let changes = WorkspaceChangesPopover(project: project, owner: window, session: session)
+    if let location = returning ?? selection.flatMap({ recentFiles[$0] }),
+      location.project == id, location.matches(window: self)
+    {
+      changes.state.preferredFile = (location.tree, location.branch, location.file.id)
+    }
+    changes.state.onPreview = { [weak self, weak changes] file in
+      guard let self, let changes, self.changesPopover === changes, self.canOpenDirectoryPanel,
+        self.terminal?.hasPendingInput != true, let snapshot = self.snapshotValue,
+        changes.state.matchesProject(in: snapshot), let list = changes.state.list,
+        let tree = list.worktree, list.revision != 0
+      else { return }
+      let location = WorkspaceFileReading.Location(
+        project: id, root: project.root, cwd: changes.state.cwd, tree: tree,
+        branch: list.branch, file: file,
+        run: self.selectedSession.map(WorkspaceSidebarContent.Run.init))
+      self.closeSubcallDrawer(restoreFocus: false)
+      self.findBar.dismiss(restoreFocus: false)
+      self.panels.close(.changes)
+      self.showFile(location, revision: list.revision)
+    }
     panels.present(changes, as: .changes) { [weak self] in self?.restoreTerminalFocusIfNeeded() }
     changes.state.onOpen = { [weak self, weak changes] file in
       guard let self, let changes, self.changesPopover === changes,
@@ -2074,6 +2129,7 @@ extension MainWindow {
       let source = snapshotValue?.projects.first(where: { $0.id == project })
     else { return nil }
     let state = WorkspaceChangesState(project: source)
+    state.onPreview = { _ in }
     state.receive(list, finished: true)
     let view = WorkspaceChangesHostingView(state: state)
     view.layer?.borderWidth = 1

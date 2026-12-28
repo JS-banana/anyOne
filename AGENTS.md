@@ -19,7 +19,7 @@ anyOne/
 │   │   ├── src/agents/           # 各家 CLI 的启动与恢复参数、厂商 ID、标题与用量解析、tap 注入
 │   │   ├── src/observe/          # libproc 观察：进程树、子调用识别、前台进程、系统指标
 │   │   ├── src/env/              # 登录 shell 环境水合与缓存
-│   │   ├── src/git/              # 只读 git 探测
+│   │   ├── src/git/              # 只读 Git 探测、工作树清单、单文件预览与统一差异
 │   │   ├── src/ffi/              # 给 Swift 的 C ABI；头文件生成到 include/anyone_core.h
 │   │   ├── src/profile.rs        # 启动预设的校验、分词、预览与建议
 │   │   └── tests/                # 集成测试；fixtures/ 是脱敏的真实 CLI 字节流与转录
@@ -31,7 +31,7 @@ anyOne/
 │   │   ├── Terminal/             # 终端视图、键盘、鼠标、粘贴、输入法、查找栏；Render/ 是 Metal 渲染器
 │   │   ├── Workspace/Window/     # 主窗口、顶栏、终端面板、欢迎页、结束页、快捷键
 │   │   ├── Workspace/Sidebar/    # 侧栏、连线与信号、子调用行
-│   │   ├── Workspace/Panels/     # 历史、改动、活动、额度等弹层及其协调，子调用抽屉与时间线
+│   │   ├── Workspace/Panels/     # 历史、改动、活动、额度等弹层，单文件预览与 Diff、子调用抽屉与时间线
 │   │   ├── Workspace/Launch/     # 启动选择器
 │   │   ├── Workspace/Model/      # 工作区快照、运行时桥、展示判定
 │   │   ├── Companion/            # 伙伴形象、提示与「此刻」面板

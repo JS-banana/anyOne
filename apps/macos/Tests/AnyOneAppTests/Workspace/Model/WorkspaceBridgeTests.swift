@@ -190,7 +190,37 @@ import UserNotifications
   @Test func rejectsAMissingCallbackOrAnUnknownVariant() {
     let invalid = UInt32(AnyoneInvalidArgument.rawValue)
     #expect(anyone_workspace_sample(0, nil, nil) == invalid)
-    #expect(anyone_workspace_sample(6, { _, _ in Issue.record("called back") }, nil) == invalid)
+    #expect(anyone_workspace_sample(8, { _, _ in Issue.record("called back") }, nil) == invalid)
+  }
+
+  @Test @MainActor func previewIsCopiedBeforeTheBorrowedCallbackReturns() async throws {
+    var received: [UInt64: Result<WorkspaceFileDocument, WorkspaceFileIssue>] = [:]
+    let commands = DispatchQueue(label: "preview.samples")
+    let callbacks = WorkspaceCallbacks(io: TerminalEvents(), commands: commands) { update in
+      if case .result(let token, .success(.filePreview(let result))) = update {
+        received[token] = result
+      }
+    }
+    let ctx = Unmanaged.passUnretained(callbacks).toOpaque()
+    for variant: UInt32 in [6, 7] {
+      #expect(anyone_workspace_sample(variant, onWorkspaceEvent, ctx) == AnyoneOk.rawValue)
+    }
+    withExtendedLifetime(callbacks) {}
+    // Both callbacks enqueue through this serial queue first. Fence both hops
+    // without treating a busy AppKit run loop as a failed decode.
+    await withCheckedContinuation { done in
+      commands.async { DispatchQueue.main.async { done.resume() } }
+    }
+    #expect(received.count == 2)
+    let doc = try #require(received[UInt64.max - 7]).get()
+    #expect(doc.token == UInt64.max - 7 && doc.mode == .diff)
+    #expect(doc.head == "1a2b3c4" && doc.allowsDiff && !doc.truncated)
+    #expect(doc.previousPath == Array("src/old".utf8) + [0xff])
+    #expect(doc.lines.map(\.kind) == [.hunk, .context, .removed, .added, .note])
+    #expect(doc.lines[1] == .init(kind: .context, old: 3, new: 8, text: "中文 🧭"))
+    #expect(doc.lines[2] == .init(kind: .removed, old: 4, new: 0, text: ""))
+    #expect(doc.lines[3] == .init(kind: .added, old: 0, new: 9, text: "新增"))
+    #expect(received[81] == .failure(.changed))
   }
 
   @Test @MainActor func notificationsKeepTheEmittingRunThroughTheNativeCallbackAndContent()

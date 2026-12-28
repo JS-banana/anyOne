@@ -172,6 +172,12 @@ enum Seen {
     Dirty(u64, bool),
     Notification(Option<AnyoneUuid>, i64, u64, String, String),
     Changes(u64, i64, Option<CopiedChanges>),
+    Preview(
+        u64,
+        AnyonePreviewIssue,
+        AnyonePreviewMode,
+        Vec<(AnyonePreviewLineKind, usize, usize, String)>,
+    ),
     History(u64, Vec<CopiedHistoryRow>),
     SubcallLog(u64, AnyoneSubcallStream, bool, String, u32),
     Timeline(u64, u64, AnyoneTimelineStatus, Vec<String>),
@@ -288,6 +294,25 @@ unsafe extern "C" fn receive(context: *mut c_void, event: *const AnyoneWorkspace
                     running: s.running_count,
                     focused: s.has_focused.then_some(s.focused),
                 })
+            }
+            AnyoneWorkspaceEventKind::AnyoneWorkspaceCommand
+                if event.outcome == AnyoneWorkspaceOutcome::AnyoneWorkspaceFilePreview =>
+            {
+                assert!(event.changes.is_null() && event.snapshot.is_null());
+                let value = event.preview.as_ref().unwrap();
+                let rows = input(value.lines, value.line_count)
+                    .unwrap()
+                    .iter()
+                    .map(|line| {
+                        (
+                            line.kind,
+                            line.old_line,
+                            line.new_line,
+                            read(line.text).unwrap(),
+                        )
+                    })
+                    .collect();
+                Seen::Preview(event.request, value.issue, value.mode, rows)
             }
             AnyoneWorkspaceEventKind::AnyoneWorkspaceCommand
                 if event.outcome == AnyoneWorkspaceOutcome::AnyoneWorkspaceChanges =>
@@ -844,6 +869,53 @@ fn workspace_git_snapshot_and_one_shot_cached_and_fresh_lists() {
                 .iter()
                 .chain(client.rx.try_iter().collect::<Vec<_>>().iter())
                 .any(|e| matches!(e, Seen::Changes(r, ..) if [first, cached, fresh].contains(r)))
+        );
+
+        let read_preview = |client: &mut Client, revision, bytes: &[u8], source, previous| {
+            let command = client.enqueue(|ws, out| {
+                anyone_workspace_preview_change(
+                    ws,
+                    id,
+                    revision,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    source,
+                    previous,
+                    out,
+                )
+            });
+            let Seen::Preview(_, issue, mode, rows) =
+                client.wait(|e| matches!(e, Seen::Preview(r, ..) if *r == command))
+            else {
+                unreachable!()
+            };
+            (command, issue, mode, rows)
+        };
+        use AnyonePreviewIssue::*;
+        use AnyonePreviewMode::*;
+        assert_eq!(
+            read_preview(&mut client, earlier.revision, b"new\nfile", false, 0).1,
+            AnyonePreviewChanged
+        );
+        let (token, issue, mode, rows) =
+            read_preview(&mut client, current.revision, b"new\nfile", false, 0);
+        assert_eq!((issue, mode), (AnyonePreviewOK, AnyonePreviewDiff));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[2],
+            (AnyonePreviewLineKind::AnyoneLineAdded, 0, 2, "two".into())
+        );
+        let (_, issue, mode, rows) =
+            read_preview(&mut client, current.revision, b"new\nfile", true, token);
+        assert_eq!((issue, mode), (AnyonePreviewOK, AnyonePreviewSource));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            read_preview(&mut client, current.revision, b"untracked", true, token).1,
+            AnyonePreviewChanged
+        );
+        assert_eq!(
+            read_preview(&mut client, current.revision, b"new\\nfile", true, 0).1,
+            AnyonePreviewMissing
         );
 
         // The fresh list just completed. A new request waits for the cooldown.

@@ -162,6 +162,10 @@ pub enum Event<'a> {
         revision: u64,
         summary: Option<&'a git::GitSummary>,
     },
+    FilePreview {
+        request: CommandId,
+        result: Result<&'a git::preview::Document, git::preview::Problem>,
+    },
     History {
         request: CommandId,
         sessions: &'a [ArchivedSession],
@@ -219,6 +223,10 @@ enum Message {
     Inspected(CommandId, history::Report),
     ProjectResolved(Result<git::ProjectIdentity, Error>),
     ChangesCollected(i64, std::io::Result<Option<git::GitSummary>>),
+    FileRead(
+        CommandId,
+        Result<git::preview::Document, git::preview::Problem>,
+    ),
     Sessions(Result<Vec<anyoned::protocol::Session>, RuntimeError>),
     Remote(io::RemoteEvent),
 }

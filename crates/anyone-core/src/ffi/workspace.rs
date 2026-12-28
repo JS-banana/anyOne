@@ -166,6 +166,77 @@ fn with_changes(summary: &git::GitSummary, revision: u64, emit: impl FnOnce(&Any
     });
 }
 
+fn with_file_preview(
+    result: Result<&git::preview::Document, git::preview::Problem>,
+    emit: impl FnOnce(&AnyoneFilePreview),
+) {
+    use git::preview::{LineKind, Mode, Problem};
+    let mut value = AnyoneFilePreview {
+        issue: AnyonePreviewIssue::AnyonePreviewOK,
+        mode: AnyonePreviewMode::AnyonePreviewSource,
+        head: optional(None),
+        previous_path: ptr::null(),
+        previous_len: 0,
+        allows_diff: false,
+        truncated: false,
+        lines: ptr::null(),
+        line_count: 0,
+    };
+    let document = match result {
+        Ok(document) => document,
+        Err(reason) => {
+            use AnyonePreviewIssue::*;
+            value.issue = match reason {
+                Problem::Changed => AnyonePreviewChanged,
+                Problem::Missing => AnyonePreviewMissing,
+                Problem::Unsafe => AnyonePreviewUnsafe,
+                Problem::Denied => AnyonePreviewDenied,
+                Problem::Conflict => AnyonePreviewConflict,
+                Problem::Binary => AnyonePreviewBinary,
+                Problem::Encoding => AnyonePreviewEncoding,
+                Problem::Unavailable => AnyonePreviewUnavailable,
+            };
+            return emit(&value);
+        }
+    };
+    let lines: Vec<_> = document
+        .lines
+        .iter()
+        .map(|line| {
+            use AnyonePreviewLineKind::*;
+            AnyonePreviewLine {
+                kind: match line.kind {
+                    LineKind::Text => AnyoneLineText,
+                    LineKind::Context => AnyoneLineContext,
+                    LineKind::Added => AnyoneLineAdded,
+                    LineKind::Removed => AnyoneLineRemoved,
+                    LineKind::Hunk => AnyoneLineHunk,
+                    LineKind::Note => AnyoneLineNote,
+                },
+                old_line: line.old,
+                new_line: line.new,
+                text: AnyoneText::borrowed(&line.text),
+            }
+        })
+        .collect();
+    value.mode = match document.mode {
+        Mode::Diff => AnyonePreviewMode::AnyonePreviewDiff,
+        Mode::Source => AnyonePreviewMode::AnyonePreviewSource,
+        Mode::Base => AnyonePreviewMode::AnyonePreviewBase,
+    };
+    if let Some(previous) = &document.previous_path {
+        let bytes = previous.as_os_str().as_bytes();
+        value.previous_path = bytes.as_ptr();
+        value.previous_len = bytes.len();
+    }
+    value.head = optional(document.head.as_deref());
+    value.allows_diff = document.allows_diff;
+    value.truncated = document.truncated;
+    value.lines = array(&lines);
+    value.line_count = lines.len();
+    emit(&value);
+}
+
 fn subcall_snapshot(call: &state::SubcallSnapshot) -> AnyoneSubcallSnapshot {
     use state::{StdinKind, SubcallWarning};
     let warning = match call.warning {
@@ -490,6 +561,7 @@ impl ForeignCallback {
             subcall_timeline: ptr::null(),
             notification_subcall_id: 0,
             notification_run_us: 0,
+            preview: ptr::null(),
         };
         let send = |event: &_| {
             IN_CALLBACK.with(|flag| {
@@ -632,6 +704,15 @@ impl ForeignCallback {
                         send(&event);
                     });
                 }
+            }
+            state::Event::FilePreview { request, result } => {
+                event.kind = AnyoneWorkspaceCommand;
+                event.request = request;
+                event.outcome = AnyoneWorkspaceFilePreview;
+                return with_file_preview(result, |value| {
+                    event.preview = value;
+                    send(&event);
+                });
             }
             state::Event::Warning(error) => {
                 crate::diag::report(crate::diag::Stage::Workspace, &error, None);

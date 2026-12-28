@@ -60,7 +60,7 @@ anyoned ── 薄 PTY 宿主（Rust）
 | `env` | 登录 shell 的环境水合，带缓存与超时（§4.3） |
 | `store` | `rusqlite`，WAL，`foreign_keys=ON`（§6.3） |
 | `observe` | 进程退出、进程树、打开的文件句柄（libproc）、系统指标 |
-| `git` | 仓库归并与 `+/-` 统计，遵守 §8 的 git 纪律 |
+| `git` | 仓库归并、工作树清单与 `+/-` 统计，`changes/preview` 负责单文件只读预览和统一差异，遵守 §8 的 Git 纪律 |
 | `ffi` | C ABI 导出（§2.3） |
 | `diag` | 写入系统日志的诊断（§10） |
 
@@ -224,6 +224,8 @@ Starting → Running ⇄ WaitingInput(permission | question | auth) ⇄ Ready �
 7. git 一律 `--no-optional-locks`，设 `diff.autoRefreshIndex=false`、`GIT_NO_LAZY_FETCH=1`，清掉 `GIT_TRACE*`。探测进程禁用远程协议、文件系统监视器、外部 Diff、文本转换和已配置的 clean、process 过滤器。摘要按仓库冷却 3 秒，优先显式清单和当前工作树。目录探测和采集共用 2 个并发名额，单轮 2 秒超时。不用 FSEvents，仅在工作树切换、一轮结束或退出、App 变为活跃、展开项目或打开改动列表时刷新，有运行中会话的项目每 30 秒采集。
 8. 后台线程用 utility QoS；整个 App 不用 WebView。
 9. 系统指标只在开启且主窗口可见时每 2 秒采样。
+10. 预览只能读取清单中原始路径字节精确匹配的文件。读取前后核对工作树、分支、HEAD 和文件身份，拒绝路径中的软链接与非普通文件。工作树内容从经核验的文件描述符读取，基准内容按清单保存的原始对象 ID 用 `git cat-file blob` 取得。比较在内存中完成。单次展示最多 1 MiB 或 5,000 行，先到即截断。输入不完整时退回单侧文本。
+11. 预览共用 Git 的两个并发名额，每窗只允许一个读取任务在途，只保留最新等待请求。Swift 在专用命令回调内拷贝借用的数据，正文不进快照、日志、SQLite 或守护进程。`state` 只保留最近 16 次阅读的元数据。返回时用前次请求号核对原文件与版本，无法核实时提示重读。
 
 ### 8.2 预算
 

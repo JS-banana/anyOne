@@ -208,6 +208,8 @@ final class WorkspaceChangesState {
   @ObservationIgnored private var copyTask: Task<Void, Never>?
   @ObservationIgnored weak var owner: WorkspaceWindow?
   @ObservationIgnored var onOpen: (WorkspaceGitChanges.File) -> Void = { _ in }
+  @ObservationIgnored var onPreview: ((WorkspaceGitChanges.File) -> Void)?
+  @ObservationIgnored var preferredFile: (tree: String, branch: String?, path: [UInt8])?
   @ObservationIgnored var onClose: () -> Void = {}
 
   init(project: WorkspaceSnapshot.Project, session: WorkspaceSnapshot.Session? = nil) {
@@ -249,7 +251,7 @@ final class WorkspaceChangesState {
       }
       return
     }
-    let firstResult = self.list?.files.contains(where: \.available) != true
+    let firstResult = self.list?.files.isEmpty != false
     let changedScope =
       self.list.map { old in
         old.revision != list?.revision
@@ -260,9 +262,14 @@ final class WorkspaceChangesState {
     if finished { loading = false }
     if changedScope {
       selected = nil
+    } else if firstResult, let preferredFile {
+      selected =
+        list?.worktree?.utf8.elementsEqual(preferredFile.tree.utf8) == true
+          && list?.branch == preferredFile.branch
+        ? list?.files.first(where: { $0.id == preferredFile.path })?.id : nil
     } else if firstResult {
-      selected = list?.files.first(where: \.available)?.id
-    } else if list?.files.contains(where: { $0.id == selected && $0.available }) != true {
+      selected = list?.files.first(where: selectable)?.id
+    } else if list?.files.contains(where: { $0.id == selected && selectable($0) }) != true {
       // The refresh must not retarget an imminent Return to another file.
       selected = nil
     }
@@ -280,6 +287,12 @@ final class WorkspaceChangesState {
       event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
     else { return false }
     switch event.keyCode {
+    case 49:
+      guard onPreview != nil else { return false }
+      owner?.holdPopoverKey(event.keyCode)
+      if !event.isARepeat, let file = list?.files.first(where: { $0.id == selected }) {
+        preview(file)
+      }
     case 125, 126:
       let step = event.keyCode == 125 ? 1 : -1
       owner?.holdPopoverKey(event.keyCode) { [weak self] in self?.move(step) }
@@ -299,6 +312,18 @@ final class WorkspaceChangesState {
     if !opening, let current = list?.files.first(where: { $0 == file && $0.available }) {
       onOpen(current)
     }
+  }
+
+  func preview(_ file: WorkspaceGitChanges.File) {
+    guard !opening, let onPreview,
+      let current = list?.files.first(where: { $0 == file })
+    else { return }
+    selected = current.id
+    onPreview(current)
+  }
+
+  private func selectable(_ file: WorkspaceGitChanges.File) -> Bool {
+    file.available || onPreview != nil
   }
 
   func copyPath(
@@ -327,7 +352,7 @@ final class WorkspaceChangesState {
   }
 
   private func move(_ step: Int) {
-    let selectable = list?.files.filter(\.available) ?? []
+    let selectable = list?.files.filter(self.selectable) ?? []
     guard !selectable.isEmpty else { return }
     let index =
       selectable.firstIndex(where: { $0.id == selected }) ?? (step > 0 ? -1 : selectable.count)
@@ -338,11 +363,12 @@ final class WorkspaceChangesState {
 struct WorkspaceChangesView: View {
   static let width: CGFloat = 420
   let state: WorkspaceChangesState
+  @State private var hovered: WorkspaceGitChanges.File.ID?
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   static func height(for list: WorkspaceGitChanges?) -> CGFloat {
     guard let list, !list.files.isEmpty else { return 94 }
-    return 68 + min(CGFloat(list.files.count) * 26, 312) + (list.omitted > 0 ? 22 : 0)
+    return 90 + min(CGFloat(list.files.count) * 26, 312)
   }
 
   var body: some View {
@@ -411,11 +437,13 @@ struct WorkspaceChangesView: View {
             if let selected { scroll.scrollTo(selected) }
           }
         }
-        if list.omitted > 0 {
-          Text("另有 \(list.omitted) 个文件未列出")
-            .font(.system(size: 11))
-            .foregroundStyle(DesignTokens.Text.tertiary.color)
+        HStack {
+          Text("空格 预览    ↩ 外部打开")
+          Spacer()
+          if list.omitted > 0 { Text("另有 \(list.omitted) 个文件未列出") }
         }
+        .font(.system(size: 11))
+        .foregroundStyle(DesignTokens.Text.tertiary.color)
       } else {
         Text(
           state.openError ?? (state.list != nil ? "没有改动" : state.loading ? "正在读取改动…" : "暂时无法读取改动")
@@ -444,10 +472,36 @@ struct WorkspaceChangesView: View {
   }
 
   private func row(_ file: WorkspaceGitChanges.File) -> some View {
+    let showEye = hovered == file.id || state.selected == file.id
+    return HStack(spacing: 2) {
+      fileButton(file)
+      Button {
+        state.preview(file)
+      } label: {
+        Image(systemName: "eye")
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(DesignTokens.Text.secondary.color)
+          .frame(width: 24, height: 24)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.chip))
+      .focusable(false)
+      .help("预览（空格）")
+      .accessibilityLabel("预览 \(file.displayPath)")
+      .opacity(showEye ? 1 : 0)
+      .animation(MotionTokens.animation(.hover, reduceMotion: reduceMotion), value: showEye)
+    }
+    .contentShape(Rectangle())
+    .onHover { inside in
+      if inside { hovered = file.id } else if hovered == file.id { hovered = nil }
+    }
+  }
+
+  private func fileButton(_ file: WorkspaceGitChanges.File) -> some View {
     let selected = file.id == state.selected
     let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.compact, style: .continuous)
     return Button {
-      state.open(file)
+      if file.available { state.open(file) } else { state.preview(file) }
     } label: {
       HStack(spacing: 8) {
         Text(file.status.letter)
@@ -487,8 +541,9 @@ struct WorkspaceChangesView: View {
       }
     }
     .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact, pressScale: 0.994))
-    .disabled(!file.available)
+    .disabled(!file.available && state.onPreview == nil)
     .contextMenu {
+      Button("预览") { state.preview(file) }
       if file.available {
         let canCopy = String(bytes: file.path, encoding: .utf8) != nil
         Button("拷贝工作树相对路径") { state.copyPath(of: file, relative: true) }
@@ -497,7 +552,8 @@ struct WorkspaceChangesView: View {
           .disabled(!canCopy)
       }
     }
-    .help(file.displayPath)
+    .help(file.displayPath + (file.available ? "\n点按在外部打开，空格预览" : "\n点按预览"))
+    .accessibilityAction(named: "预览") { state.preview(file) }
     .accessibilityLabel("\(file.displayPath)，\(file.status.accessibility)")
     .accessibilityValue(file.accessibilityLineCounts)
     .accessibilityAddTraits(selected ? .isSelected : [])
@@ -570,6 +626,15 @@ final class WorkspaceChangesPopover: NSObject, NSPopoverDelegate, WorkspacePanel
   }
 
   func close() { popover.close() }
+
+  func handle(_ event: NSEvent) -> Bool {
+    if event.keyCode == 49 {
+      guard let responder = hosting.window?.firstResponder as? NSView,
+        responder === hosting || responder.isDescendant(of: hosting)
+      else { return false }
+    }
+    return state.handle(event)
+  }
 
   func popoverDidShow(_ notification: Notification) {
     hosting.window?.makeFirstResponder(hosting)

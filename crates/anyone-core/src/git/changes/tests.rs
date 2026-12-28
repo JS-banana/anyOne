@@ -4,6 +4,8 @@ mod slow_git;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
+mod reading;
+
 #[test]
 fn parses_porcelain_and_numstat_records() {
     let mut status = parse_status(
@@ -252,6 +254,10 @@ fn conflicts_survive_a_clean_worktree_and_never_count_conflict_markers() {
         let summary = repo.collect();
         assert_eq!(summary.changed_files, 1);
         assert_eq!(summary.files[0].kind, ChangeKind::Conflicted);
+        assert!(matches!(
+            summary.preview_request(Path::new("both")),
+            Err(preview::Problem::Conflict)
+        ));
         assert_eq!((summary.lines_added, summary.lines_removed), (0, 0));
     }
 }
@@ -351,6 +357,14 @@ fn working_tree_probes_do_not_invoke_clean_filters_textconv_or_external_diff() {
     assert!(!repo.path().join(".git/ran-filter").exists());
     let summary = result.unwrap().unwrap();
     assert_eq!((summary.lines_added, summary.lines_removed), (2, 2));
+    for file in &summary.files {
+        summary
+            .preview_request(&file.path)
+            .unwrap()
+            .read(preview::Mode::Diff, &repo.env)
+            .unwrap();
+    }
+    assert!(!repo.path().join(".git/ran-filter").exists());
 }
 
 #[test]

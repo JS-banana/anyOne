@@ -253,6 +253,63 @@ pub enum AnyoneGitChangeKind {
     AnyoneGitUntracked = 6,
 }
 
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnyonePreviewIssue {
+    AnyonePreviewOK = 0,
+    AnyonePreviewChanged = 1,
+    AnyonePreviewMissing = 2,
+    AnyonePreviewUnsafe = 3,
+    AnyonePreviewDenied = 4,
+    AnyonePreviewConflict = 5,
+    AnyonePreviewBinary = 6,
+    AnyonePreviewEncoding = 7,
+    AnyonePreviewUnavailable = 8,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnyonePreviewMode {
+    AnyonePreviewDiff = 0,
+    AnyonePreviewSource = 1,
+    AnyonePreviewBase = 2,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnyonePreviewLineKind {
+    AnyoneLineText = 0,
+    AnyoneLineContext = 1,
+    AnyoneLineAdded = 2,
+    AnyoneLineRemoved = 3,
+    AnyoneLineHunk = 4,
+    AnyoneLineNote = 5,
+}
+
+#[repr(C)]
+pub struct AnyonePreviewLine {
+    pub kind: AnyonePreviewLineKind,
+    /// One-based. An absent side has line number zero.
+    pub old_line: usize,
+    pub new_line: usize,
+    pub text: AnyoneText,
+}
+
+/// On failure only issue is meaningful. No document data is retained.
+#[repr(C)]
+pub struct AnyoneFilePreview {
+    pub issue: AnyonePreviewIssue,
+    pub mode: AnyonePreviewMode,
+    pub head: AnyoneText,
+    /// Original relative filesystem bytes for a rename or copy.
+    pub previous_path: *const u8,
+    pub previous_len: usize,
+    pub allows_diff: bool,
+    pub truncated: bool,
+    pub lines: *const AnyonePreviewLine,
+    pub line_count: usize,
+}
+
 #[repr(C)]
 pub struct AnyoneGitChange {
     /// Relative filesystem path bytes, not NUL terminated. May be non-UTF-8.
@@ -693,6 +750,7 @@ pub enum AnyoneWorkspaceOutcome {
     AnyoneWorkspaceLaunchReview = 6,
     AnyoneWorkspaceRecoveryPlan = 7,
     AnyoneWorkspaceDirectory = 8,
+    AnyoneWorkspaceFilePreview = 9,
 }
 
 /// All pointers are valid only for the callback. Inactive fields are zero/NULL.
@@ -734,6 +792,8 @@ pub struct AnyoneWorkspaceEvent {
     pub notification_subcall_id: u64,
     /// Notification only. Matches the parent session's run_us at emission.
     pub notification_run_us: i64,
+    /// FilePreview command only. All nested data is borrowed for this callback.
+    pub preview: *const AnyoneFilePreview,
 }
 
 /// True for an explicit, nonempty ANYONE_HOME. No file or process queries.
@@ -780,7 +840,8 @@ pub unsafe extern "C" fn anyone_workspace_open(
 }
 
 /// Synchronously calls back once with a fixed snapshot (variants 0 to 3)
-/// or session/subcall notification (4 or 5). No I/O or workspace state;
+/// or session/subcall notification (4 or 5) or file preview (6 or 7).
+/// No I/O or workspace state;
 /// checks that the Swift side decodes this header's layout. As for a live
 /// update, the event, its arrays and all nested strings are borrowed only
 /// until the callback returns. An unknown variant is an invalid argument.
@@ -978,6 +1039,45 @@ pub unsafe extern "C" fn anyone_workspace_check_change(
                 project_id,
                 revision,
                 std::ffi::OsStr::from_bytes(bytes).into(),
+            )
+        })
+    }
+}
+
+/// Preview a raw path from a specific change list. Use source to request
+/// the current text instead of a diff. Pass the previous successful command
+/// ID to restore a reading position only if the file identity still matches.
+/// Pass zero on an explicit fresh read. Replies once unless the workspace closes.
+///
+/// # Safety
+/// Pass a live workspace or NULL, readable path bytes and writable request.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_preview_change(
+    ws: *const AnyoneWorkspace,
+    project_id: i64,
+    revision: u64,
+    path: *const u8,
+    len: usize,
+    source: bool,
+    previous: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    use crate::git::preview::Mode;
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: the caller lends the path only for this call. Queue an owned copy.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            let bytes = input(path, len).map_err(state::Error::Runtime)?;
+            if bytes.is_empty() || bytes.contains(&0) || revision == 0 {
+                return Err(state::Error::Invalid);
+            }
+            let mode = if source { Mode::Source } else { Mode::Diff };
+            ws.preview_change(
+                project_id,
+                revision,
+                std::ffi::OsStr::from_bytes(bytes).into(),
+                mode,
+                previous,
             )
         })
     }
