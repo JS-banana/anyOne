@@ -118,6 +118,8 @@ struct UISnapshotTests {
         let points =
           switch name {
           case "workspace-launch-empty.png": 110...155
+          // The unavailable-tool warning can wrap to a second line with different system fonts.
+          case "workspace-launch-missing.png", "workspace-launch-node.png": 270...294
           case "workspace-launch-shell.png": 210...250
           case "workspace-launch-invalid.png": 275...330
           case "workspace-launch-search.png": 310...340
@@ -125,7 +127,7 @@ struct UISnapshotTests {
           case "workspace-launch-agy.png": 275...310
           default: 245...280
           }
-        #expect(points.contains(image.height / 2))
+        #expect(points.contains(image.height / 2), "\(name)")
         continue
       }
       if name.hasPrefix("workspace-settings") || name == "workspace-isolated-settings.png" {
