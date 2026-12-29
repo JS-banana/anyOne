@@ -439,11 +439,12 @@ struct WorkspacePresentationTests {
     #expect(WorkspaceShortcut.action(key: "/", modifiers: .command) == .shortcuts)
     #expect(WorkspaceShortcut.action(key: "/", modifiers: [.control, .command]) == nil)
     #expect(WorkspaceShortcut.guide.keyLabel == "⌘/")
+    #expect(WorkspaceShortcut.companion.keyLabel == "⌥⌘J")
     #expect(WorkspaceShortcut.sessionMenu.first { $0.action == .activity }?.keyLabel == "⇧⌘J")
     #expect(WorkspaceShortcut.viewMenu.map(\.keyLabel) == ["⌘+ / ⌘=", "⌘-", "⌘0", "⌘F", "⌘↓"])
     let all =
       WorkspaceShortcut.projectMenu + WorkspaceShortcut.sessionMenu + WorkspaceShortcut.viewMenu + [
-        .guide
+        .guide, .companion,
       ]
     for item in all {
       #expect(WorkspaceShortcut.action(key: item.key, modifiers: item.modifiers) == item.action)

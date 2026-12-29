@@ -302,11 +302,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.selectSession = { [weak self] id in self?.selectSession(id) }
     sidebarHost.rootView.visitBridge = { [weak self] in self?.visitBridge($0) }
     sidebarHost.rootView.openNotice = { [weak self] in self?.companion.openNotice($0) }
+    sidebarHost.rootView.canInteract = { [weak self] in self?.companion.canInteract == true }
     sidebarHost.rootView.stroll = { [weak self] in self?.companion.stroll() }
     sidebarHost.rootView.showCompanion = { [weak self] in self?.showCompanion() }
-    sidebarHost.rootView.setCompanionMotion = { [weak self] enabled in
-      self?.setCompanionMotion(enabled)
-    }
+    sidebarHost.rootView.companionMenu = { [weak self] in self?.companionMenu() }
     window.cancelTransientActions = { [weak self] in
       self?.withdrawNotification()
       self?.companion.guide.cancel()

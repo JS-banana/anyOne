@@ -242,4 +242,34 @@ struct CompanionPlaybackTests {
     main.updateWorkspace(workspace(AnyoneReady.rawValue))
     #expect(!stage.isWandering && !stage.isPlaying)
   }
+
+  @Test func theKeyboardAndAccessibilityMenuRespectTheSameVisibilityAndInputGuards() throws {
+    _ = NSApplication.shared
+    let terminal = TerminalView(argv: [])
+    let main = window(terminal)
+    defer { main.window.close() }
+    let stage = try #require(main.sidebarState.companion)
+    #expect(stage.accessibilityRole() == .button)
+    #expect(stage.accessibilityLabel() == "小卷，查看此刻")
+    let menu = try #require(stage.menuProvider())
+    let overview = try #require(menu.item(withTitle: "查看此刻"))
+    let locate = try #require(menu.item(withTitle: "定位当前会话"))
+    let motion = try #require(menu.item(withTitle: "伙伴动效"))
+    #expect(
+      overview.keyEquivalent == "j" && overview.keyEquivalentModifierMask == [.option, .command])
+    #expect(main.validateMenuItem(overview) && main.validateMenuItem(locate))
+    #expect(main.validateMenuItem(motion) && motion.state == .on)
+    main.setCompanionMotion(false)
+    #expect(main.validateMenuItem(motion) && motion.state == .off)
+    #expect(main.validateMenuItem(overview))
+    terminal.setMarkedText(
+      "zhong", selectedRange: NSRange(location: 5, length: 0), replacementRange: .init())
+    #expect(!main.validateMenuItem(overview) && !main.validateMenuItem(locate))
+    #expect(!main.perform(.companion))
+    #expect(main.panels.open.isEmpty && terminal.hasMarkedText())
+    terminal.unmarkText()
+    main.setCompanionVisible(false)
+    #expect(!main.validateMenuItem(overview) && !main.validateMenuItem(locate))
+    #expect(!main.validateMenuItem(motion))
+  }
 }

@@ -61,9 +61,9 @@ struct CompanionWalkTests {
     for action in CompanionAction.allCases where action.isLeisure {
       let to = action.origin(width: art.width)
       let path = CompanionCrossing(previous: .fish, from: 48, to: to, width: art.width)
-      art.cross(path, toward: action, at: 0)
+      art.cross(path, toward: action.field, at: 0)
       #expect(art.position.x == 96)
-      art.cross(path, toward: action, at: path.duration)
+      art.cross(path, toward: action.field, at: path.duration)
       let landing = art.position
       art.perform(action, at: 0, from: to)
       #expect(landing.x == art.position.x, "\(action.rawValue)")

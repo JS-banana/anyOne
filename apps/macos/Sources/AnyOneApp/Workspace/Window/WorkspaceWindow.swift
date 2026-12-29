@@ -30,6 +30,7 @@ class WorkspaceWindow: NSWindow {
   var cancelTransientActions: (() -> Void)?
   private(set) var lastTerminalInput = -Double.infinity
   var draggingSelection = false
+  weak var companionPress: CompanionView?
   var onWorkspaceInteraction: (() -> Void)?
   func noteWorkspaceInteraction() {
     lastTerminalInput = CACurrentMediaTime()
@@ -75,6 +76,24 @@ class WorkspaceWindow: NSWindow {
         }
       }
     }
+    // AppKit delivers a drag to its mouse-down view. A captured companion
+    // gesture must not masquerade as terminal selection or scrolling.
+    if let owner = companionPress {
+      if event.type == .leftMouseDragged || event.type == .leftMouseUp {
+        super.sendEvent(event)
+        return
+      }
+      if event.type == .keyDown || event.type == .leftMouseDown || event.type == .rightMouseDown {
+        let wasCarrying = owner.touch != nil
+        owner.cancelPlayback()
+        if wasCarrying && event.type == .keyDown && event.keyCode == 53 && !event.isARepeat
+          && event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+        {
+          holdPopoverKey(event.keyCode)
+          return
+        }
+      }
+    }
     if event.type == .leftMouseDragged {
       draggingSelection = true
     } else if draggingSelection && (event.type == .leftMouseUp || event.type == .leftMouseDown) {
@@ -112,7 +131,9 @@ class WorkspaceWindow: NSWindow {
       let action = WorkspaceShortcut.action(key: key, modifiers: event.modifierFlags),
       handleShortcut?(action) == true
     {
-      if action == .activity || action == .returnFromActivity || action == .close {
+      if action == .activity || action == .returnFromActivity || action == .close
+        || action == .companion
+      {
         holdPopoverKey(event.keyCode)
       }
       return true

@@ -178,8 +178,9 @@ struct WorkspaceSidebar: View {
   var visitBridge: (BridgePoint) -> Void = { _ in }
   var showCompanion: () -> Void = {}
   var stroll: () -> Void = {}
+  var canInteract: () -> Bool = { false }
   var openNotice: (CompanionNotice) -> Void = { _ in }
-  var setCompanionMotion: @MainActor @Sendable (Bool) -> Void = { _ in }
+  var companionMenu: () -> NSMenu? = { nil }
   var cancelGuide: () -> Void = {}
   var renameSession: (UUID) -> Void = { _ in }
   var closeSession: (UUID) -> Void = { _ in }
@@ -216,15 +217,12 @@ struct WorkspaceSidebar: View {
             open: state.canManage ? showCompanion : nil
           ) { view in
             state.companion = view
+            view.canInteract = canInteract
+            view.menuProvider = companionMenu
             view.wanderChanged = { [weak sidebar = state] in sidebar?.wandering = $0 }
           }
           .frame(width: width, height: stage.height)
-          .help("点小卷查看「此刻」")
-          .contextMenu {
-            Button(state.wandering ? "停止漫游" : "自由漫游", action: stroll)
-              .disabled(!state.companionMotion || state.lowPower || reduceMotion || lane != nil)
-            Toggle("伙伴动效", isOn: Binding(get: { state.companionMotion }, set: setCompanionMotion))
-          }
+          .help("点小卷查看「此刻」（⌥⌘J）。点空地投橡果，右键可开启自由漫游。")
           SidebarSignal(
             points: state.content.bridge, selected: state.content.selectedProjectID,
             visit: visitBridge

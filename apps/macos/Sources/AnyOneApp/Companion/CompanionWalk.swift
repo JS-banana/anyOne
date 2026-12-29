@@ -34,21 +34,21 @@ struct CompanionCrossing {
 extension CompanionArtwork {
   /// Sweep the new background across the sky, keeping one character on
   /// the same ridge. Only the two small grids of this transition are needed.
-  func cross(_ path: CompanionCrossing, toward next: CompanionAction, at time: Double) {
+  func cross(_ path: CompanionCrossing, toward field: CompanionAction.Field, at time: Double) {
     let p = phase(time, 0, path.duration)
     let facing = path.to > path.from ? 1.0 : -1
     let old = path.previous?.field ?? .meadow
     let priorTime = path.previous?.timing.duration ?? 0
     let drift = path.previous?.drift(at: priorTime) ?? 0
     if p >= 0.93 {
-      landscape(next.field)
-    } else if old == next.field && drift == 0 {
+      landscape(field)
+    } else if old == field && drift == 0 {
       landscape(old, at: move(p, 0, 0.93, priorTime, 0))
     } else {
       landscape(old, at: priorTime + time, drift: drift)
       if p > 0.18 {
         let before = pixels
-        landscape(next.field)
+        landscape(field)
         let edge = move(p, 0.18, 0.93, -7, width + 7)
         for i in 0..<columns {
           let x = facing > 0 ? Double(i) : Double(columns - 1 - i)

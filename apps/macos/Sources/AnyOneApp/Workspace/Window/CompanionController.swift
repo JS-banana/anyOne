@@ -251,7 +251,7 @@ final class CompanionController {
     }
   }
 
-  private var canInteract: Bool {
+  var canInteract: Bool {
     allowsMotion && permitsNotice && main.panels.open.isEmpty
       && CACurrentMediaTime() - main.window.lastTerminalInput > 1
   }

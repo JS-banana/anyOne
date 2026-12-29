@@ -21,6 +21,17 @@ final class CompanionView: NSView {
   private(set) var action: CompanionAction?
   private(set) var started = 0.0
   private var frameIndex = -1
+  private(set) var touch: CompanionTouch?
+  private var press: CompanionPress?
+  private var tracking: NSTrackingArea?
+  private var gaze = 0.0
+  private var greeted = false
+  private var strokeX: CGFloat?
+  private var strokeTime = -Double.infinity
+  private var strokeDirection = 0
+  private var reversals = 0
+  private var pats = 0
+  var canInteract: () -> Bool = { false }
   private var from = 0.0
   private var target: Double?
   var isPlaying: Bool { timer?.isValid == true }
@@ -29,6 +40,7 @@ final class CompanionView: NSView {
   private var style = CompanionStyle()
   private var paintedSize = CGSize.zero
   var open: (() -> Void)?
+  var menuProvider: () -> NSMenu? = { nil }
   override var isFlipped: Bool { true }
 
   override init(frame frameRect: NSRect) {
@@ -38,6 +50,7 @@ final class CompanionView: NSView {
     setAccessibilityElement(true)
     setAccessibilityRole(.button)
     setAccessibilityLabel("小卷，查看此刻")
+    setAccessibilityHelp("显示菜单可定位当前会话或关闭动效")
   }
 
   required init?(coder: NSCoder) { nil }
@@ -73,15 +86,27 @@ final class CompanionView: NSView {
     paint()
   }
 
+  private var interactive: Bool { open != nil && lane == nil && canInteract() }
+  private var restingX: Double {
+    guard let artwork else { return bounds.width / 4 }
+    return lane?.center(in: artwork) ?? artwork.center + (pose == .working ? -4 : 4)
+  }
+
   private func paint() {
     guard bounds.width > 0, bounds.height > 0 else { return }
     let art = CompanionArtwork(
       size: bounds.size, night: Theme.isDark(effectiveAppearance), contrast: highContrast,
       style: style)
-    if let action {
-      let t = Double(frameIndex) / MotionTokens.companionFPS
+    let t = Double(max(0, frameIndex)) / MotionTokens.companionFPS
+    if let touch {
+      if let path = crossing {
+        art.cross(path, toward: .meadow, at: t)
+      } else {
+        art.react(touch, at: t, from: from)
+      }
+    } else if let action {
       if let crossing {
-        art.cross(crossing, toward: action, at: t)
+        art.cross(crossing, toward: action.field, at: t)
       } else {
         art.perform(action, at: t, from: from, target: target, lane: lane)
       }
@@ -89,8 +114,8 @@ final class CompanionView: NSView {
       art.landscape(behindNotice: lane != nil)
       let x = lane?.center(in: art) ?? art.center + (pose == .working ? -4 : 4)
       let heading = pose == .low ? 1 : lane?.direction ?? 1
-      let gaze = lookingRight.map { ($0 ? 1.0 : -1.0) * heading } ?? 0
-      art.resting(pose, x: x, facing: heading, gaze: gaze)
+      let eyes = lookingRight.map { ($0 ? 1.0 : -1.0) * heading } ?? gaze
+      art.resting(pose, x: x, facing: heading, gaze: eyes)
     }
     artwork = art
     paintedSize = bounds.size
@@ -152,10 +177,24 @@ final class CompanionView: NSView {
     RunLoop.main.add(timer, forMode: .common)
   }
 
+  private func react(_ value: CompanionTouch, from x: Double) {
+    reset()
+    touch = value
+    from = x
+    started = CACurrentMediaTime()
+    frameIndex = 0
+    paint()
+    if value.duration > 0 { startClock() }
+  }
+
   func advance(to instant: Double) {
-    guard let action else { return }
+    guard action != nil || touch != nil else { return }
     let elapsed = max(0, instant - started)
     if let path = crossing, elapsed >= path.duration {
+      if touch != nil {
+        cancelPlayback()
+        return
+      }
       crossing = nil
       from = path.to
       started = instant
@@ -163,7 +202,18 @@ final class CompanionView: NSView {
       paint()
       return
     }
-    if crossing == nil && elapsed >= action.timing.duration {
+    if crossing == nil, let touch, elapsed >= touch.duration {
+      if let x = touch.landing, abs(x - restingX) > 3, let artwork {
+        crossing = CompanionCrossing(previous: nil, from: x, to: restingX, width: artwork.width)
+        started = instant
+        frameIndex = 0
+        paint()
+      } else {
+        cancelPlayback()
+      }
+      return
+    }
+    if crossing == nil, let action, elapsed >= action.timing.duration {
       if isWandering { nextLeg(at: instant) } else { cancelPlayback() }
       return
     }
@@ -179,6 +229,9 @@ final class CompanionView: NSView {
     timer?.invalidate()
     timer = nil
     crossing = nil
+    touch = nil
+    gaze = 0
+    releasePress()
     isWandering = false
     action = nil
     target = nil
@@ -186,13 +239,16 @@ final class CompanionView: NSView {
   }
 
   func cancelPlayback() {
-    guard action != nil else { return }
+    guard action != nil || touch != nil || press != nil || gaze != 0 else { return }
     reset()
     paint()
   }
 
   override func viewWillMove(toWindow newWindow: NSWindow?) {
-    if newWindow == nil { reset() }
+    if newWindow == nil {
+      reset()
+      clearHover()
+    }
     super.viewWillMove(toWindow: newWindow)
   }
 
@@ -207,16 +263,163 @@ final class CompanionView: NSView {
     paint()
   }
 
+  // Leave the entire lamp strip (including overflow) to SwiftUI. Neither a
+  // transparent corner nor a flying prop should act like a click on the pet.
+  private func inSky(_ p: CGPoint) -> Bool {
+    bounds.contains(p) && p.y < bounds.height - 28
+  }
+
   override func hitTest(_ point: NSPoint) -> NSView? {
     guard let artwork, open != nil, !isHiddenOrHasHiddenAncestor else { return nil }
     let p = convert(point, from: superview)
-    return bounds.contains(p) && artwork.footprint.contains(p) ? self : nil
+    guard inSky(p), lane == nil || artwork.hitRect.contains(p) else { return nil }
+    return self
   }
 
-  override func mouseDown(with event: NSEvent) {}
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if open != nil && tracking == nil {
+      let area = NSTrackingArea(
+        rect: .zero,
+        options: [.activeInKeyWindow, .mouseEnteredAndExited, .mouseMoved, .inVisibleRect],
+        owner: self)
+      addTrackingArea(area)
+      tracking = area
+    } else if open == nil, let tracking {
+      removeTrackingArea(tracking)
+      self.tracking = nil
+    }
+  }
+
+  private func clearHover() {
+    greeted = false
+    strokeX = nil
+    reversals = 0
+    strokeDirection = 0
+    if gaze != 0 {
+      gaze = 0
+      if !isPlaying && press == nil { paint() }
+    }
+  }
+
+  override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+  override func mouseExited(with event: NSEvent) { clearHover() }
+
+  override func mouseMoved(with event: NSEvent) {
+    guard interactive, press == nil, let art = artwork else { return }
+    let point = convert(event.locationInWindow, from: nil)
+    guard inSky(point) else {
+      clearHover()
+      return
+    }
+    let offset = point.x - art.position.x
+    if !isPlaying {
+      let next = abs(offset) < 8 ? 0.0 : offset > 0 ? 1.0 : -1.0
+      if gaze != next {
+        gaze = next
+        paint()
+      }
+    }
+    guard abs(offset) <= 21, point.y >= art.footprint.minY - 5, point.y < art.position.y - 5,
+      action == nil || isWandering
+    else {
+      strokeX = nil
+      return
+    }
+    if !greeted && !isPlaying {
+      greeted = true
+      react(.wave, from: art.position.x / 2)
+    }
+    if strokeX == nil || event.timestamp - strokeTime > 0.65 {
+      strokeX = point.x
+      strokeTime = event.timestamp
+      strokeDirection = 0
+      reversals = 0
+      return
+    }
+    guard let x = strokeX, abs(point.x - x) > 5 else { return }
+    let direction = point.x > x ? 1 : -1
+    if strokeDirection == -direction { reversals += 1 }
+    strokeDirection = direction
+    strokeX = point.x
+    strokeTime = event.timestamp
+    if reversals >= 2 {
+      strokeX = nil
+      pats = (pats + 1) % 3
+      react(.pat(pats), from: art.safeX(art.position.x / 2))
+    }
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    guard open != nil, let art = artwork else { return }
+    let p = convert(event.locationInWindow, from: nil)
+    guard inSky(p) else { return }
+    let hold = CompanionPress(point: p, timestamp: event.timestamp, art: art)
+    guard hold.body || interactive else { return }
+    // Freeze the exact frame the user pressed. The pointer owns this
+    // gesture until release, even if it leaves the small character.
+    reset()
+    press = hold
+    (window as? WorkspaceWindow)?.companionPress = self
+  }
+
+  private func releasePress() {
+    press = nil
+    if let host = window as? WorkspaceWindow, host.companionPress === self {
+      host.companionPress = nil
+    }
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    guard var hold = press, let art = artwork else { return }
+    hold.move(to: convert(event.locationInWindow, from: nil), time: event.timestamp)
+    press = hold
+    guard hold.body, hold.dragged, interactive else { return }
+    let grip = hold.held(in: art)
+    let frame = CompanionTouch.carry(lift: round(grip.lift), facing: grip.heading)
+    guard touch != frame || from != round(grip.x) else { return }
+    touch = frame
+    from = round(grip.x)
+    paint()
+  }
 
   override func mouseUp(with event: NSEvent) {
-    if artwork?.footprint.contains(convert(event.locationInWindow, from: nil)) == true { open?() }
+    guard var hold = press, let art = artwork else { return }
+    let point = convert(event.locationInWindow, from: nil)
+    hold.move(to: point, time: event.timestamp)
+    releasePress()
+    guard inSky(point) else {
+      reset()
+      paint()
+      return
+    }
+    if !hold.dragged && hold.body {
+      reset()
+      paint()
+      open?()
+    } else if hold.dragged && hold.body && interactive {
+      let grip = hold.held(in: art)
+      let travel = min(art.width * 0.25, max(-art.width * 0.25, hold.velocity * 0.09))
+      let to = art.safeX(grip.x + travel)
+      react(.drop(lift: grip.lift, to: to, facing: grip.heading), from: grip.x)
+    } else if !hold.dragged && !hold.body && interactive {
+      react(
+        .fetch(x: art.safeX(hold.start.x / 2), y: max(5, hold.start.y / 2)),
+        from: art.safeX(art.position.x / 2))
+    } else {
+      reset()
+      paint()
+    }
+  }
+
+  override func menu(for event: NSEvent) -> NSMenu? {
+    guard open != nil, inSky(convert(event.locationInWindow, from: nil)) else { return nil }
+    return menuProvider()
+  }
+
+  override func accessibilityPerformShowMenu() -> Bool {
+    guard open != nil, let menu = menuProvider() else { return false }
+    return menu.popUp(positioning: nil, at: artwork?.position ?? .zero, in: self)
   }
 
   override func accessibilityPerformPress() -> Bool {
