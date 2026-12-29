@@ -39,7 +39,13 @@ final class CompanionView: NSView {
   private var highContrast = false
   private var style = CompanionStyle()
   private var paintedSize = CGSize.zero
-  var open: (() -> Void)?
+  var open: (() -> Void)? {
+    didSet {
+      // SwiftUI can finish the initial layout before the workspace connects.
+      // Installing the action does not itself trigger updateTrackingAreas.
+      if (oldValue == nil) != (open == nil) { refreshTracking() }
+    }
+  }
   var menuProvider: () -> NSMenu? = { nil }
   override var isFlipped: Bool { true }
 
@@ -248,6 +254,7 @@ final class CompanionView: NSView {
     if newWindow == nil {
       reset()
       clearHover()
+      paintedSize = .zero
     }
     super.viewWillMove(toWindow: newWindow)
   }
@@ -276,16 +283,22 @@ final class CompanionView: NSView {
     return self
   }
 
-  override func updateTrackingAreas() {
-    super.updateTrackingAreas()
-    if open != nil && tracking == nil {
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    refreshTracking()
+    if window != nil { needsLayout = true }
+  }
+
+  private func refreshTracking() {
+    if open != nil && window != nil {
+      guard tracking == nil else { return }
       let area = NSTrackingArea(
         rect: .zero,
         options: [.activeInKeyWindow, .mouseEnteredAndExited, .mouseMoved, .inVisibleRect],
         owner: self)
-      addTrackingArea(area)
       tracking = area
-    } else if open == nil, let tracking {
+      addTrackingArea(area)
+    } else if let tracking {
       removeTrackingArea(tracking)
       self.tracking = nil
     }

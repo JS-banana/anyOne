@@ -167,4 +167,46 @@ struct CompanionTouchTests {
     #expect(f.opened == 0 && f.host.companionPress == nil && !f.dock.isPlaying)
     #expect(f.host.firstResponder === terminal)
   }
+
+  @Test func aLateWorkspaceBindingInstallsOneLocalTrackingAreaAndRemovesItOnDetach() throws {
+    _ = NSApplication.shared
+    let frame = NSRect(x: 0, y: 0, width: 300, height: 88)
+    let host = WorkspaceWindow(
+      contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    host.instance = .isolated(getpid())
+    host.isReleasedWhenClosed = false
+    defer { host.close() }
+    let dock = CompanionView(frame: frame)
+    host.contentView?.addSubview(dock)
+    dock.updateTrackingAreas()
+    func areas() -> [NSTrackingArea] {
+      dock.trackingAreas.filter { $0.owner as? CompanionView === dock }
+    }
+    #expect(areas().isEmpty)
+    dock.open = {}
+    let first = try #require(areas().first)
+    #expect(
+      first.options.contains([
+        .mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect,
+      ]))
+    for width in [240, 420, 300] {
+      dock.setFrameSize(.init(width: width, height: 88))
+      dock.open = {}
+      dock.updateTrackingAreas()
+      #expect(areas().count == 1 && areas().first === first)
+    }
+    dock.open = nil
+    #expect(areas().isEmpty)
+    dock.open = {}
+    dock.display(.idle)
+    let parked = try #require(dock.artwork?.pixels)
+    dock.play(.grow)
+    dock.advance(to: dock.started + 2)
+    dock.removeFromSuperview()
+    #expect(areas().isEmpty && !dock.isPlaying)
+    host.contentView?.addSubview(dock)
+    dock.layoutSubtreeIfNeeded()
+    #expect(dock.artwork?.pixels == parked)
+    #expect(areas().count == 1 && !dock.isPlaying)
+  }
 }
