@@ -301,6 +301,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.selectSession = { [weak self] id in self?.selectSession(id) }
     sidebarHost.rootView.visitBridge = { [weak self] in self?.visitBridge($0) }
     sidebarHost.rootView.openNotice = { [weak self] in self?.companion.openNotice($0) }
+    sidebarHost.rootView.stroll = { [weak self] in self?.companion.stroll() }
     sidebarHost.rootView.showCompanion = { [weak self] in self?.showCompanion() }
     sidebarHost.rootView.setCompanionMotion = { [weak self] enabled in
       self?.setCompanionMotion(enabled)
@@ -312,6 +313,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     window.onWorkspaceInteraction = { [weak self] in
       self?.withdrawNotification()
       guard let self, showsCompanion else { return }
+      sidebarState.companion?.cancelPlayback()
       if sidebarState.allowCompanionTransitions {
         sidebarState.allowCompanionTransitions = false
       }
@@ -952,9 +954,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
       focusFailure = nil
       terminal?.bind(to: nil)
     }
+    let oldSidebar = previous == nil ? nil : sidebarState.content
     updateWorkspacePresentation()
     companion.updateFlow()
-    companion.update(snapshot)
+    companion.update(snapshot, previous: oldSidebar)
     if let call = sidebarState.observeSubcalls(in: snapshot, after: previous) {
       offerSubcallDetails(call)
     }
@@ -1598,8 +1601,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
         $0.id == point.id && $0.root.utf8.elementsEqual(point.root.utf8)
       })
     else { return }
+    companion.dismissNotice()
     revealProject(point.id)
     sidebarState.revealProject(point.id)
+    companion.point(to: point.id)
   }
 
   var companionReminders: CompanionReminders { sidebarPreferences.reminders }

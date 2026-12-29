@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 /// The popover is anchored to the stationary stage. Only the pixels and
@@ -9,13 +10,19 @@ final class CompanionView: NSView {
   private(set) var artwork: CompanionArtwork?
   private(set) var lookingRight: Bool?
   private(set) var pose: CompanionArtwork.Pose = .idle
-  private var reserved = false
+  private var lane: CompanionLane?
+  private var timer: Timer?
+  private(set) var action: CompanionAction?
+  private(set) var started = 0.0
+  private var frameIndex = -1
+  private var from = 0.0
+  private var target: Double?
+  var isPlaying: Bool { timer?.isValid == true }
+
   private var highContrast = false
   private var paintedSize = CGSize.zero
   var open: (() -> Void)?
   override var isFlipped: Bool { true }
-
-  static func noticeInset(_ width: CGFloat) -> CGFloat { min(124, round(width * 0.4)) }
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -36,16 +43,17 @@ final class CompanionView: NSView {
   override func layout() {
     super.layout()
     if paintedSize != bounds.size || artwork?.night != Theme.isDark(effectiveAppearance) {
+      reset()
       paint()
     }
   }
 
-  func display(_ value: CompanionArtwork.Pose, notice: Bool = false, contrast: Bool = false) {
-    guard pose != value || reserved != notice || highContrast != contrast || artwork == nil else {
+  func display(_ value: CompanionArtwork.Pose, lane: CompanionLane? = nil, contrast: Bool = false) {
+    guard pose != value || self.lane != lane || highContrast != contrast || artwork == nil else {
       return
     }
     pose = value
-    reserved = notice
+    self.lane = lane
     highContrast = contrast
     setAccessibilityValue(pose.rawValue)
     paint()
@@ -56,8 +64,15 @@ final class CompanionView: NSView {
     let art = CompanionArtwork(
       size: bounds.size, night: Theme.isDark(effectiveAppearance), contrast: highContrast)
     art.landscape()
-    let x = reserved ? Self.noticeInset(bounds.width) / 4 : art.center + (pose == .working ? -4 : 4)
-    art.resting(pose, x: x, gaze: lookingRight.map { $0 ? 1 : -1 } ?? 0)
+    if let action {
+      let t = Double(frameIndex) / MotionTokens.companionFPS
+      art.perform(action, at: t, from: from, target: target, lane: lane)
+    } else {
+      let x = lane?.center(in: art) ?? art.center + (pose == .working ? -4 : 4)
+      let heading = pose == .low ? 1 : lane?.direction ?? 1
+      let gaze = lookingRight.map { ($0 ? 1.0 : -1.0) * heading } ?? 0
+      art.resting(pose, x: x, facing: heading, gaze: gaze)
+    }
     artwork = art
     paintedSize = bounds.size
     picture = art.image()
@@ -67,6 +82,62 @@ final class CompanionView: NSView {
   override func draw(_ dirtyRect: NSRect) {
     guard let context = NSGraphicsContext.current?.cgContext, let picture else { return }
     CompanionArtwork.draw(picture, at: .zero, in: context)
+  }
+
+  /// Sample the current instant, skipping late frames. There is no timer
+  /// when the character is parked, nor a queue to drain after an interruption.
+  func play(_ next: CompanionAction, targetX: CGFloat? = nil) {
+    guard let artwork, bounds.width > 0 else { return }
+    reset()
+    action = next
+    started = CACurrentMediaTime()
+    from = artwork.position.x / CompanionArtwork.cell
+    target = targetX.map { $0 / CompanionArtwork.cell }
+    advance(to: started)
+    let timer = Timer(
+      timeInterval: 1 / MotionTokens.companionFPS, repeats: true
+    ) { [weak self] timer in
+      guard let self else {
+        timer.invalidate()
+        return
+      }
+      // This timer is registered exclusively on RunLoop.main.
+      MainActor.assumeIsolated { self.advance(to: CACurrentMediaTime()) }
+    }
+    self.timer = timer
+    RunLoop.main.add(timer, forMode: .common)
+  }
+
+  func advance(to instant: Double) {
+    guard let action else { return }
+    let elapsed = max(0, instant - started)
+    guard elapsed < action.timing.duration else {
+      cancelPlayback()
+      return
+    }
+    let frame = Int(elapsed * MotionTokens.companionFPS)
+    guard frame != frameIndex else { return }
+    frameIndex = frame
+    paint()
+  }
+
+  private func reset() {
+    timer?.invalidate()
+    timer = nil
+    action = nil
+    target = nil
+    frameIndex = -1
+  }
+
+  func cancelPlayback() {
+    guard action != nil else { return }
+    reset()
+    paint()
+  }
+
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if newWindow == nil { reset() }
+    super.viewWillMove(toWindow: newWindow)
   }
 
   func turn(right: Bool) {
@@ -101,7 +172,7 @@ final class CompanionView: NSView {
 
 struct CompanionBadge: NSViewRepresentable {
   let mood: CompanionArtwork.Pose
-  let notice: Bool
+  let lane: CompanionLane?
   let contrast: Bool
   let open: (() -> Void)?
   let register: (CompanionView) -> Void
@@ -111,11 +182,12 @@ struct CompanionBadge: NSViewRepresentable {
   func updateNSView(_ view: CompanionView, context: Context) {
     register(view)
     view.open = open
-    view.display(mood, notice: notice, contrast: contrast)
+    view.display(mood, lane: lane, contrast: contrast)
   }
 
   static func dismantleNSView(_ view: CompanionView, coordinator: ()) {
     view.open = nil
+    view.cancelPlayback()
     view.stop()
   }
 }

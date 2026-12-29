@@ -175,6 +175,7 @@ struct WorkspaceSidebar: View {
   var selectSession: (UUID) -> Void = { _ in }
   var visitBridge: (BridgePoint) -> Void = { _ in }
   var showCompanion: () -> Void = {}
+  var stroll: () -> Void = {}
   var openNotice: (CompanionNotice) -> Void = { _ in }
   var setCompanionMotion: @MainActor @Sendable (Bool) -> Void = { _ in }
   var cancelGuide: () -> Void = {}
@@ -196,17 +197,7 @@ struct WorkspaceSidebar: View {
 
   private func header(width: CGFloat, stage: Stage) -> some View {
     let badges = state.content.activity.badges
-    let mood: CompanionArtwork.Pose =
-      switch badges.first?.kind {
-      case .waiting: .waiting
-      case .completed: .finished
-      case .working: .working
-      case nil:
-        state.content.bridge.allSatisfy { $0.status == .quiet }
-          && state.content.groups.contains(where: {
-            $0.sessions.contains { $0.status.hollow }
-          }) ? .sleeping : .idle
-      }
+    let lane = state.notice.map { CompanionLane($0, content: state.content, width: width) }
     let inset = SidebarAppearance.inset(for: width)
     let projects = state.content.groups.count
     let sessions = state.content.groups.reduce(0) { $0 + $1.sessions.count }
@@ -218,12 +209,14 @@ struct WorkspaceSidebar: View {
           && !reduceMotion && !state.pointing
         ZStack(alignment: .top) {
           CompanionBadge(
-            mood: state.notice?.pose ?? mood, notice: state.notice != nil,
+            mood: state.notice?.pose ?? state.content.companionPose, lane: lane,
             contrast: contrast == .increased, open: state.canManage ? showCompanion : nil
           ) { state.companion = $0 }
           .frame(width: width, height: stage.height)
           .help("点小卷查看「此刻」")
           .contextMenu {
+            Button("让小卷浇花", action: stroll)
+              .disabled(!state.companionMotion || state.lowPower || reduceMotion || lane != nil)
             Toggle("伙伴动效", isOn: Binding(get: { state.companionMotion }, set: setCompanionMotion))
           }
           SidebarSignal(
@@ -231,13 +224,13 @@ struct WorkspaceSidebar: View {
             visit: visitBridge
           )
           .disabled(!state.canManage)
-          if let notice = state.notice {
-            let start = CompanionView.noticeInset(width)
-            let room = max(0, width - start - 8)
-            CompanionBubble(notice: notice) { openNotice(notice) }
+          if let notice = state.notice, let lane {
+            let inset = CompanionLane.inset(width)
+            let room = max(0, width - inset - 8)
+            CompanionBubble(notice: notice, pointsRight: lane.right) { openNotice(notice) }
               .id(state.noticeID)
-              .frame(width: room, height: stage.sky, alignment: .leading)
-              .position(x: start + room / 2, y: stage.sky / 2)
+              .frame(width: room, height: stage.sky, alignment: lane.right ? .trailing : .leading)
+              .position(x: (lane.right ? 8 : inset) + room / 2, y: stage.sky / 2)
               .transition(
                 !allowCompanionMotion
                   ? .identity

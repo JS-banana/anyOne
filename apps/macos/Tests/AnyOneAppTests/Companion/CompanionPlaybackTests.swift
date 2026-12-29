@@ -63,11 +63,18 @@ struct CompanionPlaybackTests {
     let main = window(input)
     defer { main.window.close() }
     let stage = try #require(main.sidebarState.companion)
+    if !MotionTokens.reduceMotion {
+      main.sidebarHost.rootView.stroll()
+      try #require(stage.action == .grow)
+      stage.advance(to: stage.started + 2.2)
+      #expect(stage.isPlaying)
+    }
     let original = input.frame
     let revision = main.selectionRevision
     let mark = NSRange(location: 3, length: 1)
     input.setMarkedText("小卷zhu", selectedRange: mark, replacementRange: .init())
     try #require(input.hasMarkedText())
+    #expect(!stage.isPlaying)
     let request = workspace(AnyoneWaitingPermission.rawValue, event: .waiting(b))
     main.updateWorkspace(request)
     main.window.contentView?.layoutSubtreeIfNeeded()
@@ -84,18 +91,28 @@ struct CompanionPlaybackTests {
     main.updateWorkspace(
       workspace(AnyoneWaitingPermission.rawValue, version: 2, event: .waiting(b)))
     try await poll { main.sidebarState.notice?.event == .waiting(b) }
+    if !MotionTokens.reduceMotion {
+      #expect(stage.action == .ask)
+      let start = stage.started
+      main.updateWorkspace(
+        workspace(AnyoneWaitingPermission.rawValue, version: 2, event: .waiting(b)))
+      #expect(stage.started == start)
+    }
     let point = try #require(main.sidebarState.content.bridge.first { $0.id == 2 })
     main.visitBridge(point)
     #expect(main.selection == a && main.selectionRevision == revision)
     #expect(main.visibleSessionIDs.contains(b))
+    if !MotionTokens.reduceMotion { #expect(stage.action == .find) }
     main.updateWorkspace(
       workspace(AnyoneReady.rawValue, unread: true, version: 3, event: .finished(b, 180)))
     try await poll { main.sidebarState.notice?.event == .finished(b, 180) }
+    if !MotionTokens.reduceMotion { #expect(stage.action == .mail) }
     #expect(main.sidebarState.content.activity.completed == [b])
     #expect(main.sidebarState.content.activity.working == [c])
     main.updateWorkspace(workspace(AnyoneReady.rawValue, version: 3))
     main.window.contentView?.layoutSubtreeIfNeeded()
     #expect(main.sidebarState.notice == nil && stage.pose == .working)
+    #expect(!stage.isPlaying)
     #expect(input.frame == original && main.selection == a)
   }
 
@@ -139,5 +156,59 @@ struct CompanionPlaybackTests {
     try await Task.sleep(for: .milliseconds(40))
     #expect(main.sidebarState.notice == nil)
     #expect(main.sidebarState.content.activity.waiting == [b])
+  }
+
+  @Test func workStartsOnlyAtObservedEdgesAndReattachmentIsSilent() {
+    let id = a
+    func content(_ phase: UInt32, core: UInt64 = 22, calls: [UInt64] = [], unread: Bool = false)
+      -> WorkspaceSidebarContent
+    {
+      let session = WorkspaceSnapshot.Session.make(
+        id: id, lifecycle: phase, unread: unread, coreID: core)
+      return WorkspaceSidebarContent(
+        snapshot: .make(
+          projects: [.init(id: 1, name: "One", root: "/tmp/one")], sessions: [session],
+          subcallsBySession: [id: calls.map { .make(id: $0, session: id) }]))
+    }
+    let ready = content(AnyoneReady.rawValue)
+    let active = content(AnyoneRunning.rawValue)
+    let team = content(AnyoneRunning.rawValue, calls: [1, 2])
+    #expect(active.action(since: ready) == .keys)
+    #expect(team.action(since: active) == .team)
+    #expect(active.action(since: team) == nil)
+    #expect(team.action(since: team) == nil)
+    #expect(content(AnyoneRunning.rawValue, core: 45, calls: [3]).action(since: team) == nil)
+    #expect(content(AnyoneReady.rawValue, calls: [1], unread: true).companionPose == .finished)
+    #expect(content(AnyoneReady.rawValue, calls: [1]).companionPose == .working)
+    #expect(content(AnyoneDormant.rawValue).action(since: ready) == .nap)
+    #expect(ready.companionPose == .idle)
+  }
+
+  @Test func onlyOneFrameClockAndNoRepaintOnceStill() async throws {
+    let main = window()
+    defer { main.window.close() }
+    let dock = try #require(main.sidebarState.companion)
+    dock.play(.grow)
+    let first = try #require(dock.artwork)
+    dock.advance(to: dock.started + 0.001)
+    #expect(first === dock.artwork)
+    dock.advance(to: dock.started + 1.5)
+    #expect(first !== dock.artwork)
+    dock.play(.find, targetX: 42)
+    dock.advance(to: dock.started + 3)
+    #expect(!dock.isPlaying && dock.action == nil)
+    let still = try #require(dock.artwork)
+    dock.display(dock.pose)
+    dock.advance(to: dock.started + 10)
+    try await Task.sleep(for: .milliseconds(115))
+    #expect(still === dock.artwork)
+    dock.play(.grow)
+    main.setCompanionMotion(false)
+    #expect(!dock.isPlaying && dock.action == nil)
+    main.setCompanionMotion(true)
+    #expect(!dock.isPlaying)
+    dock.play(.grow)
+    main.setCompanionVisible(false)
+    #expect(!dock.isPlaying)
   }
 }

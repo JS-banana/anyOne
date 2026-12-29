@@ -34,6 +34,7 @@ final class CompanionController {
     resumeFlow?.cancel()
     resumeFlow = nil
     guide.cancel()
+    main.sidebarState.companion?.cancelPlayback()
     if main.sidebarState.animateFlow { main.sidebarState.animateFlow = false }
     if main.sidebarState.allowCompanionTransitions {
       main.sidebarState.allowCompanionTransitions = false
@@ -73,6 +74,7 @@ final class CompanionController {
     let calm =
       wait <= 0 && terminal?.hasMarkedText() != true && terminal?.hasPendingInput != true
       && terminal?.confirmingPaste != true
+    if !calm { sidebarState.companion?.cancelPlayback() }
     if sidebarState.allowCompanionTransitions != calm {
       sidebarState.allowCompanionTransitions = calm
     }
@@ -105,6 +107,7 @@ final class CompanionController {
     noticeTask?.cancel()
     noticeTask = nil
     if let notice = main.sidebarState.notice {
+      main.sidebarState.companion?.cancelPlayback()
       main.sidebarState.notice = nil
       if notice.quotaExpiresAt != nil { main.scheduleExpiration() }
     }
@@ -119,7 +122,18 @@ final class CompanionController {
     update(snapshot)
   }
 
-  func update(_ snapshot: WorkspaceSnapshot) {
+  func update(_ snapshot: WorkspaceSnapshot, previous: WorkspaceSidebarContent? = nil) {
+    let state = main.sidebarState
+    if let previous, state.content != previous, state.notice == nil {
+      if state.content.companionPose != previous.companionPose {
+        state.companion?.cancelPlayback()
+      }
+      if snapshot.companionEvent == nil, state.allowCompanionTransitions,
+        let action = state.content.action(since: previous)
+      {
+        state.companion?.play(action)
+      }
+    }
     if let notice = main.sidebarState.notice,
       !permitsNotice
         || CompanionNotice(notice.event, in: snapshot, now: main.clock())
@@ -148,7 +162,11 @@ final class CompanionController {
       guard permitsNotice else { return }
       // Nearby arrivals still update the static badges. Don't start
       // another journey in the middle of the existing one.
-      if notice.cue != nil, guide.current != nil { return }
+      if notice.cue != nil, let current = guide.current,
+        current.mood == .waiting || notice.pose != .waiting
+      {
+        return
+      }
     }
     dismissNotice()
     let revision = noticeRevision
@@ -182,7 +200,15 @@ final class CompanionController {
   }
 
   func present(_ notice: CompanionNotice, preview: Bool = false) {
-    main.sidebarState.notice = notice
+    let state = main.sidebarState
+    state.notice = notice
+    if let dock = state.companion {
+      dock.cancelPlayback()
+      dock.display(
+        notice.pose, lane: CompanionLane(notice, content: state.content, width: dock.bounds.width),
+        contrast: dock.artwork?.contrast ?? false)
+      if !preview && allowsMotion && !reading { dock.play(notice.action) }
+    }
     if notice.quotaExpiresAt != nil { main.scheduleExpiration() }
     if let cue = notice.cue, preview || (allowsMotion && !reading) {
       guide.present(
@@ -225,6 +251,23 @@ final class CompanionController {
     }
   }
 
+  private var canInteract: Bool {
+    allowsMotion && permitsNotice && main.panels.open.isEmpty
+      && CACurrentMediaTime() - main.window.lastTerminalInput > 1
+  }
+
+  func stroll() {
+    guard canInteract, main.sidebarState.notice == nil else { return }
+    main.sidebarState.companion?.play(.grow)
+  }
+
+  func point(to project: Int64) {
+    guard canInteract, let dock = main.sidebarState.companion,
+      let x = main.sidebarState.content.lamp(project, width: dock.bounds.width)
+    else { return }
+    dock.play(.find, targetX: x)
+  }
+
   func locate() {
     guard let selected = main.selectedSession else { return }
     if allowsMotion,
@@ -234,10 +277,12 @@ final class CompanionController {
         in: main.window, sidebar: main.sidebarState, terminal: main.terminal,
         selected: selected.id, drawer: main.subcallDrawer)
     {
+      point(to: selected.projectID)
       return
     }
     dismissNotice()
     main.revealProject(selected.projectID)
     main.sidebarState.revealSelection()
+    point(to: selected.projectID)
   }
 }

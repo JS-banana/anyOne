@@ -934,7 +934,7 @@ struct CompanionTests {
     window.isReleasedWhenClosed = false
     defer { window.close() }
     let host = try #require(window.contentView)
-    let dock = CompanionView(frame: NSRect(x: 9, y: 494, width: 46, height: 46))
+    let dock = CompanionView(frame: NSRect(x: 0, y: 472, width: 300, height: 88))
     dock.display(.waiting)
     let target = NSView(frame: NSRect(x: 14, y: 202, width: 270, height: 52))
     let text = NSTextView(frame: NSRect(x: 300, y: 0, width: 400, height: 400))
@@ -960,9 +960,9 @@ struct CompanionTests {
     #expect(animation.repeatCount == 0 && animation.duration == SidebarFlowView.hintDuration)
     #expect(animation.preferredFrameRateRange.maximum <= 30)
     let stage = dock.frame
-    #expect(dock.lookingRight == true && dock.artwork != nil)
+    #expect(dock.lookingRight == false && dock.artwork != nil)
     dock.display(.finished)
-    #expect(dock.frame == stage && dock.lookingRight == true && dock.pose == .finished)
+    #expect(dock.frame == stage && dock.lookingRight == false && dock.pose == .finished)
     sidebar.companionMotion = false
     guide.cancel()
     #expect(!guide.present(cue, in: window, sidebar: sidebar, terminal: nil, selected: nil))

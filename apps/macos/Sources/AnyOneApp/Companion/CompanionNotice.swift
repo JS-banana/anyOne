@@ -98,6 +98,7 @@ struct CompanionNotice: Equatable {
 
 struct CompanionBubble: View {
   let notice: CompanionNotice
+  var pointsRight = false
   let open: () -> Void
 
   var body: some View {
@@ -109,6 +110,7 @@ struct CompanionBubble: View {
         Text(notice.lines.joined(separator: "\n")).lineLimit(2)
       }
       .font(.system(size: 11, weight: .medium).monospacedDigit())
+      .foregroundStyle(DesignTokens.Text.primary.color)
       .multilineTextAlignment(.leading)
       .padding(.horizontal, 6)
       .padding(.vertical, 4)
@@ -120,9 +122,10 @@ struct CompanionBubble: View {
           Path { path in
             path.addRoundedRect(
               in: CGRect(x: 0, y: 0, width: w, height: h), cornerSize: CGSize(width: 8, height: 8))
-            path.move(to: CGPoint(x: 0, y: h / 2 - 4))
-            path.addLine(to: CGPoint(x: -4, y: h / 2))
-            path.addLine(to: CGPoint(x: 0, y: h / 2 + 4))
+            let edge = pointsRight ? w : 0
+            path.move(to: CGPoint(x: edge, y: h / 2 - 4))
+            path.addLine(to: CGPoint(x: edge + (pointsRight ? 4 : -4), y: h / 2))
+            path.addLine(to: CGPoint(x: edge, y: h / 2 + 4))
             path.closeSubpath()
           }
           .fill(DesignTokens.Surface.elevated.color)
