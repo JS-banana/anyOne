@@ -138,4 +138,33 @@ struct CompanionTouchTests {
     try f.send(.leftMouseUp, at: f.head)
     #expect(f.opened == 1 && !f.dock.isPlaying)
   }
+
+  @Test(arguments: [true, false])
+  func escapeBelongsToACapturedPressEvenBeforeTheFirstDrag(motion: Bool) throws {
+    let f = Stage()
+    defer { f.host.close() }
+    f.enabled = motion
+    let terminal = TerminalView(argv: [])
+    terminal.frame = NSRect(x: 300, y: 0, width: 290, height: 300)
+    f.host.contentView?.addSubview(terminal)
+    try #require(f.host.makeFirstResponder(terminal))
+    var forwarded = 0
+    var interactions = 0
+    f.host.onWorkspaceInteraction = { interactions += 1 }
+    f.host.handlePopoverKey = { _ in
+      forwarded += 1
+      return true
+    }
+    let p = f.head
+    try f.send(.leftMouseDown, at: p)
+    try f.send(.leftMouseDragged, at: CGPoint(x: p.x + (motion ? 2 : 14), y: p.y))
+    try #require(f.host.companionPress === f.dock && f.dock.touch == nil)
+    f.host.sendEvent(try key(53, "\u{1b}", windowNumber: f.host.windowNumber))
+    f.host.sendEvent(try key(53, "\u{1b}", repeatKey: true, windowNumber: f.host.windowNumber))
+    f.host.sendEvent(try key(53, "\u{1b}", type: .keyUp, windowNumber: f.host.windowNumber))
+    try f.send(.leftMouseUp, at: p)
+    #expect(forwarded == 0 && interactions == 0)
+    #expect(f.opened == 0 && f.host.companionPress == nil && !f.dock.isPlaying)
+    #expect(f.host.firstResponder === terminal)
+  }
 }

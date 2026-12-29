@@ -84,9 +84,10 @@ class WorkspaceWindow: NSWindow {
         return
       }
       if event.type == .keyDown || event.type == .leftMouseDown || event.type == .rightMouseDown {
-        let wasCarrying = owner.touch != nil
         owner.cancelPlayback()
-        if wasCarrying && event.type == .keyDown && event.keyCode == 53 && !event.isARepeat
+        // Esc cancels the captured press even before the drag threshold,
+        // and even when motion is off. Keep its repeats and key-up too.
+        if event.type == .keyDown && event.keyCode == 53
           && event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
         {
           holdPopoverKey(event.keyCode)
