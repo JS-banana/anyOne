@@ -16,6 +16,26 @@ final class CompanionController {
   private var reading = false
   private var quietUntil = -Double.infinity
   private var lastCue: CompanionNotice?
+  // Waking a display does not necessarily reactivate the login session.
+  // Keep each independent reason until its matching system notification.
+  static let wakeSignals: [Notification.Name: Notification.Name] = [
+    NSWorkspace.didWakeNotification: NSWorkspace.willSleepNotification,
+    NSWorkspace.screensDidWakeNotification: NSWorkspace.screensDidSleepNotification,
+    NSWorkspace.sessionDidBecomeActiveNotification: NSWorkspace.sessionDidResignActiveNotification,
+  ]
+  private var holds = Set<Notification.Name>()
+
+  func availabilityChanged(_ name: Notification.Name) {
+    if let reason = Self.wakeSignals[name] {
+      guard holds.remove(reason) != nil, holds.isEmpty else { return }
+      updateFlow()
+      retryRecap()
+    } else if Self.wakeSignals.values.contains(name) {
+      holds.insert(name)
+      dismissNotice()
+      stopFlow()
+    }
+  }
 
   init(main: MainWindow) { self.main = main }
 
@@ -23,7 +43,8 @@ final class CompanionController {
 
   var allowsMotion: Bool {
     let window = main.window
-    return main.showsCompanion && main.companionMotion && !main.sidebarState.lowPower
+    return holds.isEmpty && main.showsCompanion && main.companionMotion
+      && !main.sidebarState.lowPower
       && window.isKeyWindow && main.isWindowVisible && !main.sidebar.isCollapsed
       && main.sidebarTarget == nil && !window.inLiveResize && window.attachedSheet == nil
       && main.snapshotValue?.appActive == true
@@ -50,6 +71,7 @@ final class CompanionController {
       !main.panels.open.isEmpty || main.subcallDrawer != nil || main.fileReading != nil
       || !main.findBar.isHidden
     if wasReading && !reading { quietUntil = CACurrentMediaTime() + 1 }
+    if reading && sidebarState.notice != nil && !permitsNotice { dismissNotice() }
     guard allowsMotion, !reading, !main.window.draggingSelection else {
       stopFlow()
       return
@@ -93,7 +115,7 @@ final class CompanionController {
     let window = main.window
     let terminal = main.terminal
     // Only the activity list may stay open; every other panel holds the user's attention.
-    return main.hasVisibleCompanion && window.isKeyWindow
+    return holds.isEmpty && main.hasVisibleCompanion && window.isKeyWindow
       && main.sidebarTarget == nil && !window.inLiveResize && window.attachedSheet == nil
       && main.snapshotValue?.appActive == true
       && main.panels.open.keys.allSatisfy { $0 == .activity }
@@ -116,7 +138,8 @@ final class CompanionController {
 
   // Only a recap is retryable. Other notices belong to their original event.
   func retryRecap() {
-    guard main.showsCompanion, main.companionReminders.recap, let snapshot = main.snapshotValue,
+    guard holds.isEmpty, main.showsCompanion, main.companionReminders.recap,
+      let snapshot = main.snapshotValue,
       case .recap(let day) = snapshot.companionEvent, displayedRecapDay != day
     else { return }
     update(snapshot)
@@ -153,7 +176,8 @@ final class CompanionController {
       let notice = CompanionNotice(event, in: snapshot, now: main.clock())
     else { return }
     if case .recap(let day) = event {
-      guard main.companionReminders.recap, displayedRecapDay != day, main.hasVisibleCompanion,
+      guard holds.isEmpty, main.companionReminders.recap, displayedRecapDay != day,
+        main.hasVisibleCompanion,
         main.window.isKeyWindow, main.sidebarTarget == nil
       else { return }
     } else {
@@ -275,7 +299,7 @@ final class CompanionController {
 
   func locate() {
     guard let selected = main.selectedSession else { return }
-    if allowsMotion,
+    if allowsMotion, main.fileReading == nil, main.findBar.isHidden,
       CACurrentMediaTime() - main.window.lastTerminalInput > 1,
       guide.present(
         .init(id: selected.id, project: selected.projectID, mood: .idle, locateInput: true),

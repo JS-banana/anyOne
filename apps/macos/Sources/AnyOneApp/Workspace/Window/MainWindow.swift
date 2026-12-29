@@ -382,6 +382,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(accessibilityChanged),
       name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+    for (wake, sleep) in CompanionController.wakeSignals {
+      for signal in [wake, sleep] {
+        NSWorkspace.shared.notificationCenter.addObserver(
+          self, selector: #selector(companionAvailabilityChanged(_:)), name: signal, object: nil)
+      }
+    }
     NotificationCenter.default.addObserver(
       self, selector: #selector(powerChanged),
       name: .NSProcessInfoPowerStateDidChange, object: nil)
@@ -830,6 +836,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     refreshTerminalStyle()
     companion.dismissNotice()
     companion.updateFlow()
+  }
+
+  @objc nonisolated private func companionAvailabilityChanged(_ notification: Notification) {
+    let name = notification.name
+    DispatchQueue.main.async { [weak self] in self?.companion.availabilityChanged(name) }
   }
 
   @objc nonisolated private func powerChanged() {
@@ -1840,9 +1851,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     companion.stopFlow()
     sidebarState.watchSubcalls(of: nil)
   }
-  func windowWillStartLiveResize(_ notification: Notification) { companion.stopFlow() }
+  func windowWillStartLiveResize(_ notification: Notification) {
+    companion.dismissNotice()
+    companion.stopFlow()
+  }
   func windowDidEndLiveResize(_ notification: Notification) { companion.updateFlow() }
   func windowWillBeginSheet(_ notification: Notification) {
+    companion.dismissNotice()
     withdrawNotification()
     stopReading()
     companion.stopFlow()

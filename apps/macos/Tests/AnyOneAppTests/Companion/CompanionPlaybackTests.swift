@@ -272,4 +272,36 @@ struct CompanionPlaybackTests {
     #expect(!main.validateMenuItem(overview) && !main.validateMenuItem(locate))
     #expect(!main.validateMenuItem(motion))
   }
+
+  @Test func resumingTheDisplayAloneDoesNotResumeAnInactiveSession() async throws {
+    let main = window()
+    defer { main.window.close() }
+    let stage = try #require(main.sidebarState.companion)
+    let controller = CompanionController(main: main)
+    let initial = controller.allowsMotion
+    let notice = try #require(
+      CompanionNotice(
+        .waiting(b),
+        in: workspace(AnyoneWaitingQuestion.rawValue), now: Date()))
+    controller.present(notice)
+    controller.availabilityChanged(NSWorkspace.willSleepNotification)
+    controller.availabilityChanged(NSWorkspace.sessionDidResignActiveNotification)
+    controller.availabilityChanged(NSWorkspace.screensDidSleepNotification)
+    #expect(!controller.allowsMotion && !stage.isPlaying && main.sidebarState.notice == nil)
+    controller.availabilityChanged(NSWorkspace.didWakeNotification)
+    controller.availabilityChanged(NSWorkspace.screensDidWakeNotification)
+    #expect(!controller.allowsMotion && !main.sidebarState.animateFlow)
+    controller.availabilityChanged(NSWorkspace.screensDidWakeNotification)
+    #expect(!controller.allowsMotion)
+    controller.availabilityChanged(NSWorkspace.sessionDidBecomeActiveNotification)
+    #expect(controller.allowsMotion == initial && !stage.isPlaying)
+    #expect(main.sidebarState.notice == nil)
+    main.sidebarState.lowPower = true
+    stage.play(.kite)
+    controller.updateFlow()
+    #expect(!controller.allowsMotion && !stage.isPlaying && !main.sidebarState.animateFlow)
+    main.sidebarState.lowPower = false
+    controller.updateFlow()
+    #expect(!stage.isPlaying && main.sidebarState.notice == nil)
+  }
 }
