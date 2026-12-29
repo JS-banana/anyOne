@@ -116,7 +116,7 @@ struct UISnapshotTests {
         continue
       }
       if name == "workspace-companion-art.png" {
-        #expect(image.width == 768 * 2 && image.height == 856 * 2)
+        #expect(image.width == 980 * 2 && image.height == 1040 * 2)
         continue
       }
       if name.hasPrefix("workspace-launch") {

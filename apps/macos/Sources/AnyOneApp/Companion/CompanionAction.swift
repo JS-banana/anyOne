@@ -4,19 +4,78 @@ import Foundation
 /// of these one-shot actions. No action generates a workspace event.
 enum CompanionAction: String, CaseIterable {
   case mail, keys, team, ask, hear, power, find, nap
-  case grow
+  case hello, nut, coffee, grow, balls, bubble, music, paper
+  case kite, snow, rain, fish, orbit, wish
 
-  var timing: (duration: Double, poster: Double) {
+  enum Field { case meadow, snow, city, harbor, space, simple }
+
+  var isLeisure: Bool {
     switch self {
-    case .mail: (3.55, 2.68)
-    case .keys: (3.70, 2.40)
-    case .team: (3.60, 2.37)
-    case .ask: (2.90, 2.16)
-    case .hear: (3.60, 2.60)
-    case .power: (3.48, 2.59)
-    case .find: (2.32, 1.60)
-    case .nap: (4.20, 3.30)
-    case .grow: (5.35, 3.58)
+    case .mail, .keys, .team, .ask, .hear, .power, .find, .nap: false
+    default: true
+    }
+  }
+
+  var field: Field {
+    switch self {
+    case .snow: .snow
+    case .rain: .city
+    case .fish: .harbor
+    case .orbit: .space
+    default: .meadow
+    }
+  }
+
+  var timing: (title: String, duration: Double, poster: Double) {
+    switch self {
+    case .mail: ("接住回信", 3.55, 2.68)
+    case .keys: ("敲键开工", 3.70, 2.40)
+    case .team: ("分头跑", 3.60, 2.37)
+    case .ask: ("等你处理", 2.90, 2.16)
+    case .hear: ("侧耳听", 3.60, 2.60)
+    case .power: ("一格电", 3.48, 2.59)
+    case .find: ("带个路", 2.32, 1.60)
+    case .nap: ("尾巴被", 4.20, 3.30)
+    case .hello: ("初次见面", 3.50, 2.63)
+    case .nut: ("橡果逃跑", 4.32, 3.66)
+    case .coffee: ("吹吹热气", 4.10, 1.45)
+    case .grow: ("浇出一朵花", 5.35, 3.58)
+    case .balls: ("三球杂耍", 4.14, 2.12)
+    case .bubble: ("吹泡泡", 4.08, 2.38)
+    case .music: ("踩着拍子", 4.12, 1.65)
+    case .paper: ("折纸飞机", 4.40, 2.48)
+    case .kite: ("风筝起飞", 5.32, 3.27)
+    case .snow: ("飞越雪坡", 4.88, 2.19)
+    case .rain: ("伞被吹走了", 4.80, 2.49)
+    case .fish: ("钓到什么", 5.16, 3.15)
+    case .orbit: ("追上卫星", 5.28, 2.91)
+    case .wish: ("追一颗星", 4.65, 2.86)
+    }
+  }
+
+  func origin(width: Double) -> Double {
+    switch self {
+    case .mail, .keys, .ask, .grow, .kite, .wish: width * 0.21
+    case .hear: width * 0.73
+    case .find, .hello: width * 0.82
+    case .nut: width * 0.19
+    case .coffee: width / 2 - 3
+    case .music: width / 2
+    case .bubble, .rain, .orbit: width * 0.25
+    case .paper: width * 0.34
+    case .snow: max(20, width * 0.14)
+    case .fish: width * 0.39
+    case .power: width / 2 - 24
+    default: width / 2 + 3
+    }
+  }
+
+  func drift(at time: Double) -> Double {
+    switch self {
+    case .snow: 45 * min(1, time / 4.4)
+    case .orbit: 33 * min(1, time / 4.8)
+    case .kite: 10 * min(1, time / 4.7)
+    default: 0
     }
   }
 }
@@ -137,6 +196,8 @@ extension CompanionArtwork {
     _ act: CompanionAction, at t: Double, from: Double, target: Double? = nil,
     lane: CompanionLane? = nil
   ) {
+    landscape(
+      act.field, at: t, drift: act.drift(at: t), behindNotice: lane != nil || !act.isLeisure)
     let end = lane?.center(in: self) ?? center + 4
     let d = lane?.direction ?? (end >= from ? 1.0 : -1)
     switch act {
@@ -211,78 +272,26 @@ extension CompanionArtwork {
         line(spot - 2, y, spot, y + 2, water)
         line(spot, y + 2, spot + 2, y, water)
       }
-    case .keys:
-      let x = move(t, 0, 0.98, from, center - 4)
-      let typing = t > 1.12 && t < 3.15
-      if t < 0.98 && abs(from - center + 4) > 3 {
-        sprint(x, facing: d, time: t)
-      } else {
-        character(
-          x, time: t, crouch: typing && sin(t * 20) > 0.55 ? 1 : 0, gaze: 1, ears: typing ? 0 : 2,
-          paws: typing ? .type : .reach)
-      }
-      laptop(center + 13, ridge, facing: 1, lines: Int(phase(t, 1.05, 2.87) * 4))
-      burst(center + 13, ridge - 11, phase(t, 2.97, 3.65), mint)
-    case .team: character(end, time: t, eyes: .smile, paws: .up)
-    case .nap:
-      let close = (0.8...1.25).contains(t) || t > 1.52
-      character(
-        end, time: t, crouch: move(t, 1.46, 2.27, 0, 4), eyes: close ? .sleep : .open,
-        paws: t > 0.4 && t < 1.27 ? .up : .rest, tail: t < 2 ? .curl : .wrap)
-    case .power: resting(.low, x: end)
-    case .hear: character(end, time: t, crouch: 3, gaze: 1, tail: .lift)
+    case .keys: typeKeys(at: t, from: from)
+    case .team: team(at: t)
+    case .nap: nap(at: t, x: end, stretch: lane != nil)
+    case .power: shakeBattery(at: t, from: from, lane: lane)
+    case .hear: listen(at: t, from: from, lane: lane)
+    case .hello: greet(at: t)
+    case .nut: chaseNut(at: t)
+    case .coffee: coffee(at: t)
     case .grow: garden(at: t)
+    case .balls: juggle(at: t)
+    case .bubble: chaseBubble(at: t)
+    case .music: dance(at: t)
+    case .paper: plane(at: t)
+    case .kite: kite(at: t)
+    case .snow: snowSlide(at: t)
+    case .rain: umbrella(at: t)
+    case .fish: fish(at: t)
+    case .orbit: orbit(at: t)
+    case .wish: wish(at: t)
     }
   }
 
-  func garden(at t: Double) {
-    let x = move(t, 0, 1.27, width * 0.21, width * 0.505) - move(t, 4.26, 4.76, 0, 9)
-    let plant = width * 0.69
-    let h = round(move(t, 2.02, 3.14, 1, 13))
-    let y = floorY(plant) - h
-    rect(plant, y, 2, h, leaf)
-    if h > 4 {
-      rect(plant - 4, y + 3, 4, 2, leaf)
-      rect(plant + 2, y + 5, 4, 2, leaf)
-    }
-    if h > 7 {
-      let radius = move(t, 2.89, 3.38, 1, 4)
-      for i in 0..<5 {
-        let angle = Double(i) * 2 * Double.pi / 5 - 1.5
-        disc(plant + radius * cos(angle), y + radius * sin(angle), Int(round(radius / 2)), berry)
-      }
-      disc(plant, y, 2, gold)
-    }
-    if t < 1.2 {
-      sprint(x, time: t)
-    } else {
-      character(
-        x, lift: 5 * arc(phase(t, 4.18, 4.73)), time: t, crouch: t > 3.8 && t < 4.21 ? 3 : 0,
-        gaze: 1, ears: 2, eyes: t > 4 && t < 4.65 ? .shut : t > 4.72 ? .smile : .open,
-        paws: t < 2.63 ? .reach : .rest)
-    }
-    if t > 0.98 && t < 2.72 {
-      let pour = arc(phase(t, 1.16, 2.62))
-      let u = x + 12
-      let v = ridge - 6 - pour * 3
-      rect(u - 3, v - 2, 8, 6, 0x298979)
-      rect(u - 3, v - 3, 8, 4, mint)
-      line(u + 4, v - 1, u + 8, v - 4 + 5 * pour, 0x34af93, thickness: 2)
-      line(u - 5, v - 4, u + 3, v - 4, leaf)
-      if t > 1.29 && t < 2.6 {
-        for j in 0..<5 {
-          let f = (Double(j) * 0.21 + t * 2).truncatingRemainder(dividingBy: 1)
-          rect(u + 9 + (plant - u - 9) * f, v + (y - v) * f - 3 * arc(f), 1, 2, water)
-        }
-      }
-    }
-    if t > 3.16 && t < 4.36 {
-      for j in 0..<6 {
-        let i = Double(j)
-        let f = phase(t, 3.17 + i * 0.06, 4.07 + i * 0.05)
-        dot(plant - 3 + (x + 6 - plant) * f, y + (ridge - 7 - y) * f + sin(i * 3 + f * 6) * 3, gold)
-      }
-    }
-    burst(x + 5, ridge - 7, phase(t, 4.19, 4.78), cream, count: 6)
-  }
 }

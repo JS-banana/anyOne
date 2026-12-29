@@ -64,7 +64,7 @@ struct CompanionPlaybackTests {
     defer { main.window.close() }
     let stage = try #require(main.sidebarState.companion)
     if !MotionTokens.reduceMotion {
-      main.sidebarHost.rootView.stroll()
+      stage.play(.grow)
       try #require(stage.action == .grow)
       stage.advance(to: stage.started + 2.2)
       #expect(stage.isPlaying)
@@ -210,5 +210,30 @@ struct CompanionPlaybackTests {
     dock.play(.grow)
     main.setCompanionVisible(false)
     #expect(!dock.isPlaying)
+  }
+
+  @Test func aLiveReminderInterruptsAnExplicitWalkAndDoesNotResumeIt() async throws {
+    let main = window()
+    defer { main.window.close() }
+    let state = main.sidebarState
+    let stage = try #require(state.companion)
+    guard !MotionTokens.reduceMotion else { return }
+    main.sidebarHost.rootView.stroll()
+    try #require(stage.isWandering && state.wandering)
+    let anchor = stage.frame
+    for _ in 0..<12 {
+      let action = try #require(stage.action)
+      #expect(action.isLeisure && stage.isWandering && state.notice == nil)
+      stage.advance(to: stage.started + 2)
+      stage.advance(to: stage.started + action.timing.duration + 0.01)
+    }
+    main.updateWorkspace(workspace(AnyoneWaitingPermission.rawValue, event: .waiting(b)))
+    try await poll { state.notice != nil }
+    #expect(!state.wandering && !stage.isWandering && stage.action == .ask)
+    #expect(stage.frame == anchor && main.selection == a)
+    main.window.noteWorkspaceInteraction()
+    #expect(!stage.isPlaying && state.notice == nil)
+    main.updateWorkspace(workspace(AnyoneReady.rawValue))
+    #expect(!stage.isWandering && !stage.isPlaying)
   }
 }

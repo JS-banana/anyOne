@@ -257,8 +257,13 @@ final class CompanionController {
   }
 
   func stroll() {
+    guard let dock = main.sidebarState.companion else { return }
+    if dock.isWandering {
+      dock.cancelPlayback()
+      return
+    }
     guard canInteract, main.sidebarState.notice == nil else { return }
-    main.sidebarState.companion?.play(.grow)
+    dock.wander()
   }
 
   func point(to project: Int64) {

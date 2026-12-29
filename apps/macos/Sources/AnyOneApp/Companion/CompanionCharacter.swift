@@ -4,7 +4,7 @@ extension CompanionArtwork {
   enum Eyes { case open, shut, wide, smile, wink, sleep }
   enum Paws { case rest, up, wave, reach, type }
   enum Tail { case curl, lift, sweep, wrap }
-  enum Keepsake { case none, letter, opened, diamond }
+  enum Keepsake { case none, letter, opened, diamond, acorn }
 
   /// x is between the ears. The spine and all the end effectors share an
   /// integral origin so the eyes, paws and tail never shimmer independently.
@@ -163,6 +163,7 @@ extension CompanionArtwork {
     case .none: return
     case .letter, .opened: letter(px, py - 4, open: holding == .opened)
     case .diamond: diamond(px, py - 4)
+    case .acorn: acorn(px, py - 4)
     }
     for i in [-1.0, 1] {
       block(i * 4 - 1, -5, 3, 2, light)
@@ -185,6 +186,10 @@ extension CompanionArtwork {
   }
 
   func diamond(_ x: Double, _ y: Double) {
+    for i in -4...4 {
+      let r = Double(4 - abs(i))
+      rect(x - r, y + Double(i), 2 * r + 1, 1, 0x763321)
+    }
     for i in -3...3 {
       let r = Double(3 - abs(i))
       rect(x - r, y + Double(i), 2 * r + 1, 1, i > 1 ? 0xd6782d : gold)

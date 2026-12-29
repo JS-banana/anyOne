@@ -25,6 +25,7 @@ final class SidebarState {
   var lowBalances: [UUID: WorkspaceTitleBarContent.Quota] = [:]
   var canManage = false
   var companionMotion = true
+  var wandering = false
   var showsCompanion = true
   var animateFlow = false
   var allowCompanionTransitions = false
@@ -211,11 +212,14 @@ struct WorkspaceSidebar: View {
           CompanionBadge(
             mood: state.notice?.pose ?? state.content.companionPose, lane: lane,
             contrast: contrast == .increased, open: state.canManage ? showCompanion : nil
-          ) { state.companion = $0 }
+          ) { view in
+            state.companion = view
+            view.wanderChanged = { [weak sidebar = state] in sidebar?.wandering = $0 }
+          }
           .frame(width: width, height: stage.height)
           .help("点小卷查看「此刻」")
           .contextMenu {
-            Button("让小卷浇花", action: stroll)
+            Button(state.wandering ? "停止漫游" : "自由漫游", action: stroll)
               .disabled(!state.companionMotion || state.lowPower || reduceMotion || lane != nil)
             Toggle("伙伴动效", isOn: Binding(get: { state.companionMotion }, set: setCompanionMotion))
           }

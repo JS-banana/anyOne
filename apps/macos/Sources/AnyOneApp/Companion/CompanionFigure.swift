@@ -12,6 +12,12 @@ final class CompanionView: NSView {
   private(set) var pose: CompanionArtwork.Pose = .idle
   private var lane: CompanionLane?
   private var timer: Timer?
+  private var walk = CompanionWalk()
+  private var crossing: CompanionCrossing?
+  private(set) var isWandering = false {
+    didSet { if oldValue != isWandering { wanderChanged?(isWandering) } }
+  }
+  var wanderChanged: ((Bool) -> Void)?
   private(set) var action: CompanionAction?
   private(set) var started = 0.0
   private var frameIndex = -1
@@ -63,11 +69,15 @@ final class CompanionView: NSView {
     guard bounds.width > 0, bounds.height > 0 else { return }
     let art = CompanionArtwork(
       size: bounds.size, night: Theme.isDark(effectiveAppearance), contrast: highContrast)
-    art.landscape()
     if let action {
       let t = Double(frameIndex) / MotionTokens.companionFPS
-      art.perform(action, at: t, from: from, target: target, lane: lane)
+      if let crossing {
+        art.cross(crossing, toward: action, at: t)
+      } else {
+        art.perform(action, at: t, from: from, target: target, lane: lane)
+      }
     } else {
+      art.landscape(behindNotice: lane != nil)
       let x = lane?.center(in: art) ?? art.center + (pose == .working ? -4 : 4)
       let heading = pose == .low ? 1 : lane?.direction ?? 1
       let gaze = lookingRight.map { ($0 ? 1.0 : -1.0) * heading } ?? 0
@@ -94,6 +104,31 @@ final class CompanionView: NSView {
     from = artwork.position.x / CompanionArtwork.cell
     target = targetX.map { $0 / CompanionArtwork.cell }
     advance(to: started)
+    startClock()
+  }
+
+  func wander() {
+    guard artwork != nil, lane == nil else { return }
+    reset()
+    isWandering = true
+    nextLeg(at: CACurrentMediaTime())
+    startClock()
+  }
+
+  private func nextLeg(at instant: Double) {
+    guard let art = artwork else { return }
+    var generator = SystemRandomNumberGenerator()
+    let next = walk.next(using: &generator)
+    from = art.position.x / CompanionArtwork.cell
+    crossing = CompanionCrossing(
+      previous: action, from: from, to: next.origin(width: art.width), width: art.width)
+    action = next
+    started = instant
+    frameIndex = -1
+    advance(to: instant)
+  }
+
+  private func startClock() {
     let timer = Timer(
       timeInterval: 1 / MotionTokens.companionFPS, repeats: true
     ) { [weak self] timer in
@@ -111,8 +146,16 @@ final class CompanionView: NSView {
   func advance(to instant: Double) {
     guard let action else { return }
     let elapsed = max(0, instant - started)
-    guard elapsed < action.timing.duration else {
-      cancelPlayback()
+    if let path = crossing, elapsed >= path.duration {
+      crossing = nil
+      from = path.to
+      started = instant
+      frameIndex = 0
+      paint()
+      return
+    }
+    if crossing == nil && elapsed >= action.timing.duration {
+      if isWandering { nextLeg(at: instant) } else { cancelPlayback() }
       return
     }
     let frame = Int(elapsed * MotionTokens.companionFPS)
@@ -124,6 +167,8 @@ final class CompanionView: NSView {
   private func reset() {
     timer?.invalidate()
     timer = nil
+    crossing = nil
+    isWandering = false
     action = nil
     target = nil
     frameIndex = -1
@@ -187,6 +232,7 @@ struct CompanionBadge: NSViewRepresentable {
 
   static func dismantleNSView(_ view: CompanionView, coordinator: ()) {
     view.open = nil
+    view.wanderChanged = nil
     view.cancelPlayback()
     view.stop()
   }

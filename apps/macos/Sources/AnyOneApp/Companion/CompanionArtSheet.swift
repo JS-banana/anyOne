@@ -1,43 +1,53 @@
 import AppKit
 
-/// True-size side-by-side proof. Use the same renderer and nearest-neighbor
-/// sampling as the sidebar at its default width.
+/// Twenty-two representative frames and two resting poses, each shown at
+/// the sidebar's real 300 × 88 pt size. No simulated project lights.
 @MainActor
 final class CompanionArtSheet: NSView {
-  static let size = NSSize(width: 768, height: 856)
+  static let size = NSSize(width: 980, height: 1040)
   override var isFlipped: Bool { true }
   override var isOpaque: Bool { true }
 
   override func draw(_ dirtyRect: NSRect) {
     guard let context = NSGraphicsContext.current?.cgContext else { return }
-    Theme.solid(0x151827).setFill()
+    let night = Theme.isDark(effectiveAppearance)
+    Theme.solid(night ? 0x10121a : 0xf8f7f4).setFill()
     bounds.fill()
-    let size = CGSize(width: 300, height: 88)
-    let style: [NSAttributedString.Key: Any] = [
-      .font: NSFont.systemFont(ofSize: 13, weight: .medium),
-      .foregroundColor: Theme.solid(0xe3e9f8),
-    ]
-    let poses = CompanionArtwork.Pose.allCases
-    for (column, title) in ["夜间", "日间"].enumerated() {
-      let x = 120 + column * 316
-      title.draw(at: CGPoint(x: x, y: 26), withAttributes: style)
-      for (row, label) in (poses.map(\.rawValue) + ["小跑", "急停"]).enumerated() {
-        let y = 60 + row * 98
-        if column == 0 { label.draw(at: CGPoint(x: 18, y: y + 36), withAttributes: style) }
-        let art = CompanionArtwork(size: size, night: column == 0)
+    let text = Theme.solid(night ? 0xf1f3fa : 0x202334)
+    let secondary = Theme.solid(night ? 0xb6c0d9 : 0x586177)
+    func label(_ title: String, x: Int, y: Int, color: NSColor, font: NSFont) {
+      title.draw(at: CGPoint(x: x, y: y), withAttributes: [.font: font, .foregroundColor: color])
+    }
+    label("小卷", x: 20, y: 16, color: text, font: .systemFont(ofSize: 22, weight: .semibold))
+    label(
+      "300 × 88 pt", x: 872, y: 25, color: secondary,
+      font: .monospacedSystemFont(ofSize: 12, weight: .medium))
+    let actions = CompanionAction.allCases
+    for index in 0..<(actions.count + 2) {
+      let x = 20 + 320 * (index % 3)
+      let y = 60 + 122 * (index / 3)
+      let preview = index >= actions.count
+      let dark = preview ? index == actions.count : night
+      let art = CompanionArtwork(size: CGSize(width: 300, height: 88), night: dark)
+      let name: String
+      if preview {
         art.landscape()
-        if row < poses.count {
-          art.resting(poses[row], x: art.center + 4)
-        } else if row == poses.count {
-          art.character(art.width * 0.27, time: 0.47, run: true)
-        } else {
-          art.character(art.width * 0.8, crouch: 3, eyes: .shut, tail: .lift)
-        }
-        if let image = art.image() {
-          CompanionArtwork.draw(image, at: CGPoint(x: x, y: y), in: context)
-        }
+        art.resting(.idle, x: art.center + 4)
+        name = dark ? "夜间" : "日间"
+      } else {
+        let action = actions[index]
+        name = action.timing.title
+        art.perform(action, at: action.timing.poster, from: action.origin(width: art.width))
+        label(
+          String(format: "%02d", index + 1), x: x, y: y + 1, color: secondary,
+          font: .monospacedDigitSystemFont(ofSize: 11, weight: .medium))
+      }
+      label(
+        name, x: preview ? x : x + 22, y: y, color: text,
+        font: .systemFont(ofSize: 13, weight: .medium))
+      if let image = art.image() {
+        CompanionArtwork.draw(image, at: CGPoint(x: x, y: y + 22), in: context)
       }
     }
-    "小卷".draw(at: CGPoint(x: 18, y: 26), withAttributes: style)
   }
 }
