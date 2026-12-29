@@ -41,6 +41,11 @@ final class CompanionController {
 
   var resumesFlow: Bool { resumeFlow != nil }
 
+  private var readingHistory: Bool {
+    guard let view = main.terminal, !view.isHiddenOrHasHiddenAncestor else { return false }
+    return view.cursor?.atLiveEdge == false
+  }
+
   var allowsMotion: Bool {
     let window = main.window
     return holds.isEmpty && main.showsCompanion && main.companionMotion
@@ -69,7 +74,7 @@ final class CompanionController {
     let wasReading = reading
     reading =
       !main.panels.open.isEmpty || main.subcallDrawer != nil || main.fileReading != nil
-      || !main.findBar.isHidden
+      || !main.findBar.isHidden || readingHistory
     if wasReading && !reading { quietUntil = CACurrentMediaTime() + 1 }
     if reading && sidebarState.notice != nil && !permitsNotice { dismissNotice() }
     guard allowsMotion, !reading, !main.window.draggingSelection else {
@@ -115,7 +120,7 @@ final class CompanionController {
     let window = main.window
     let terminal = main.terminal
     // Only the activity list may stay open; every other panel holds the user's attention.
-    return holds.isEmpty && main.hasVisibleCompanion && window.isKeyWindow
+    return holds.isEmpty && !readingHistory && main.hasVisibleCompanion && window.isKeyWindow
       && main.sidebarTarget == nil && !window.inLiveResize && window.attachedSheet == nil
       && main.snapshotValue?.appActive == true
       && main.panels.open.keys.allSatisfy { $0 == .activity }
@@ -145,6 +150,28 @@ final class CompanionController {
     update(snapshot)
   }
 
+  private func playWhenSafe(_ action: CompanionAction) {
+    let state = main.sidebarState
+    guard let stage = state.companion else { return }
+    guard let terminal = main.terminal, terminal.hasUsableWorkspaceBinding else {
+      stage.play(action)
+      return
+    }
+    // Use the terminal's existing queued live-edge and selection check.
+    // An offer belongs to the original projection and never waits for a
+    // selection to clear. New input and binding changes cancel it too.
+    let content = state.content
+    let revision = noticeRevision
+    terminal.whenSafeToPresent { [weak self, weak stage] in
+      guard let self, let stage, self.noticeRevision == revision else { return }
+      let latest = self.main.sidebarState
+      guard latest.companion === stage, latest.allowCompanionTransitions,
+        latest.notice == nil, latest.content == content, self.canInteract
+      else { return }
+      stage.play(action)
+    }
+  }
+
   func update(_ snapshot: WorkspaceSnapshot, previous: WorkspaceSidebarContent? = nil) {
     let state = main.sidebarState
     if let previous, state.content != previous, state.notice == nil {
@@ -154,7 +181,7 @@ final class CompanionController {
       if snapshot.companionEvent == nil, state.allowCompanionTransitions,
         let action = state.content.action(since: previous)
       {
-        state.companion?.play(action)
+        playWhenSafe(action)
       }
     }
     if let notice = main.sidebarState.notice,

@@ -901,7 +901,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
       self.updateSessionBanner()
     }
     terminal.onWorkspaceStatusChanged = { [weak self] in self?.updateSessionBanner() }
-    terminal.onReadingFocusChanged = { [weak self] in self?.updateReading() }
+    terminal.onReadingFocusChanged = { [weak self] in
+      self?.updateReading()
+      self?.companion.updateFlow()
+    }
     workspace.onDaemonCompatibilityChanged = { [weak self] in self?.updateSessionBanner() }
     workspace.onLaunchReview = { [weak self] review, reply in
       guard let self, self.window.isVisible, self.canOpenDirectoryPanel,
