@@ -10,6 +10,9 @@ struct CompanionNotice: Equatable {
   private(set) var cue: CompanionCue?
   private(set) var quotaExpiresAt: Date?
   private var attachment: UInt64?
+  // A new unread result or a second warning can replace the same text,
+  // in the same invocation, between mouse down and mouse up.
+  private var evidence: UInt64?
   private(set) var target: WorkspaceNotificationTarget?
   var message: String { detail.isEmpty ? headline : headline + " · " + detail }
 
@@ -30,22 +33,26 @@ struct CompanionNotice: Equatable {
       case .waiting:
         let status = WorkspaceSessionStatus(session.displayedStatus)
         guard status.needsInput else { return nil }
+        evidence = session.readVersion
         pose = .waiting
         lines = [name, status.text]
         detail = ""
       case .finished(_, let seconds):
         guard session.unread, session.lifecycle == AnyoneReady.rawValue, snapshot.focused != id
         else { return nil }
+        evidence = session.readVersion
         pose = .finished
         lines = ["\(name) 已完成"]
         detail =
           seconds < 3600 ? "\(seconds / 60) 分钟" : "\(seconds / 3600) 小时 \(seconds / 60 % 60) 分钟"
       case .stalled(_, let callID):
         guard let call = snapshot.subcallsBySession[id]?.first(where: { $0.id == callID }),
-          call.isRunning, WorkspacePresentation.pendingSubcallWarning(call) == .waitingStdin,
+          call.session == id, call.isRunning,
+          WorkspacePresentation.pendingSubcallWarning(call) == .waitingStdin,
           AgentAppearance.kinds.contains(call.agentKind)
         else { return nil }
         subcall = call.id
+        evidence = call.pendingWarning
         pose = .waiting
         lines = [AgentAppearance.name(call.agentKind) + " 子调用"]
         detail = "可能在等输入"

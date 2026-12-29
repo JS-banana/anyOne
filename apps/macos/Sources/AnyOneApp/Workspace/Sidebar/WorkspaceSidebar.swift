@@ -29,7 +29,10 @@ final class SidebarState {
   var animateFlow = false
   var allowCompanionTransitions = false
   var pointing = false
-  var notice: CompanionNotice?
+  private(set) var noticeID: UInt64 = 0
+  var notice: CompanionNotice? {
+    didSet { if oldValue != notice { noticeID &+= 1 } }
+  }
   var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
   private(set) var tracksVisible = false
   var daemonRestartRequested = false
@@ -172,7 +175,7 @@ struct WorkspaceSidebar: View {
   var selectSession: (UUID) -> Void = { _ in }
   var visitBridge: (BridgePoint) -> Void = { _ in }
   var showCompanion: () -> Void = {}
-  var openNotice: () -> Void = {}
+  var openNotice: (CompanionNotice) -> Void = { _ in }
   var setCompanionMotion: @MainActor @Sendable (Bool) -> Void = { _ in }
   var cancelGuide: () -> Void = {}
   var renameSession: (UUID) -> Void = { _ in }
@@ -231,7 +234,8 @@ struct WorkspaceSidebar: View {
           if let notice = state.notice {
             let start = CompanionView.noticeInset(width)
             let room = max(0, width - start - 8)
-            CompanionBubble(notice: notice, open: openNotice)
+            CompanionBubble(notice: notice) { openNotice(notice) }
+              .id(state.noticeID)
               .frame(width: room, height: stage.sky, alignment: .leading)
               .position(x: start + room / 2, y: stage.sky / 2)
               .transition(

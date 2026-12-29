@@ -95,7 +95,7 @@ final class CompanionController {
       && main.sidebarTarget == nil && !window.inLiveResize && window.attachedSheet == nil
       && main.snapshotValue?.appActive == true
       && main.panels.open.keys.allSatisfy { $0 == .activity }
-      && main.subcallDrawer == nil && !window.draggingSelection
+      && main.fileReading == nil && main.subcallDrawer == nil && !window.draggingSelection
       && terminal?.hasMarkedText() != true && main.findBar.isHidden
       && terminal?.hasPendingInput != true && terminal?.confirmingPaste != true
   }
@@ -120,7 +120,6 @@ final class CompanionController {
   }
 
   func update(_ snapshot: WorkspaceSnapshot) {
-    guard main.showsCompanion else { return }
     if let notice = main.sidebarState.notice,
       !permitsNotice
         || CompanionNotice(notice.event, in: snapshot, now: main.clock())
@@ -128,28 +127,28 @@ final class CompanionController {
     {
       dismissNotice()
     }
+    // Consume edges even when the window cannot present them. A later
+    // refresh must not resurrect a cue missed during preedit or reading.
     if let previous = lastCue,
       CompanionNotice(previous.event, in: snapshot, now: main.clock()) != previous
+        || (previous.event == .rest && snapshot.companionEvent != .rest)
     {
       lastCue = nil
     }
-    guard let event = snapshot.companionEvent else { return }
+    guard let event = snapshot.companionEvent,
+      let notice = CompanionNotice(event, in: snapshot, now: main.clock())
+    else { return }
     if case .recap(let day) = event {
       guard main.companionReminders.recap, displayedRecapDay != day, main.hasVisibleCompanion,
         main.window.isKeyWindow, main.sidebarTarget == nil
       else { return }
-    } else if !permitsNotice {
-      return
-    }
-    guard let notice = CompanionNotice(event, in: snapshot, now: main.clock()) else {
-      return
-    }
-    if notice.cue != nil {
+    } else {
       guard notice != lastCue else { return }
       lastCue = notice
-      // Nearby arrivals still update the static badges; never play two
-      // journeys for one burst or replay the last one on a refresh.
-      guard guide.current == nil else { return }
+      guard permitsNotice else { return }
+      // Nearby arrivals still update the static badges. Don't start
+      // another journey in the middle of the existing one.
+      if notice.cue != nil, guide.current != nil { return }
     }
     dismissNotice()
     let revision = noticeRevision
@@ -202,8 +201,8 @@ final class CompanionController {
     }
   }
 
-  func openNotice() {
-    guard let notice = main.sidebarState.notice, let snapshot = main.snapshotValue else {
+  func openNotice(_ notice: CompanionNotice) {
+    guard main.sidebarState.notice == notice, let snapshot = main.snapshotValue else {
       return
     }
     dismissNotice()
