@@ -86,6 +86,7 @@ struct UISnapshotTests {
       "workspace-sidebar-bridge-individual.png",
       "workspace-sidebar-bridge-hidden.png",
       "workspace-sidebar-standard.png", "workspace-sidebar-idle.png",
+      "workspace-sidebar-expanded.png", "workspace-sidebar-499.png", "workspace-sidebar-500.png",
       "workspace-sidebar-collapsed.png", "workspace-sidebar-overflow.png",
       "workspace-sidebar-contrast.png", "workspace-sidebar-deep.png",
       "workspace-sidebar-deep-narrow.png", "workspace-sidebar-repeated.png",
@@ -109,8 +110,13 @@ struct UISnapshotTests {
         #expect(image.width == 336 * 2 && (160...215).contains(image.height))
         continue
       }
+      if ["workspace-sidebar-499.png", "workspace-sidebar-500.png"].contains(name) {
+        #expect(image.width == 300 * 2)
+        #expect(image.height == (name.contains("499") ? 499 : 500) * 2)
+        continue
+      }
       if name == "workspace-companion-art.png" {
-        #expect(image.width == 1120 * 2 && image.height == 828 * 2)
+        #expect(image.width == 768 * 2 && image.height == 856 * 2)
         continue
       }
       if name.hasPrefix("workspace-launch") {
@@ -191,6 +197,7 @@ struct UISnapshotTests {
           "workspace-sidebar-narrow.png", "workspace-sidebar-collapsed.png",
           "workspace-sidebar-deep-narrow.png", "workspace-sidebar-repeated.png":
           240
+        case "workspace-sidebar-expanded.png": 390
         case "workspace-sidebar-wide.png", "workspace-sidebar-deep.png",
           "workspace-sidebar-bridge-individual.png":
           420

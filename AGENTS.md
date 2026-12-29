@@ -34,7 +34,7 @@ anyOne/
 │   │   ├── Workspace/Panels/     # 历史、改动、活动、额度等弹层，单文件预览与 Diff、子调用抽屉与时间线
 │   │   ├── Workspace/Launch/     # 启动选择器
 │   │   ├── Workspace/Model/      # 工作区快照、运行时桥、展示判定
-│   │   ├── Companion/            # 伙伴形象、提示与「此刻」面板
+│   │   ├── Companion/            # 小卷像素舞台、项目引导、提示与「此刻」面板
 │   │   ├── Settings/             # 设置窗口各页、启动预设表单
 │   │   ├── Shared/               # 主题与 Agent 外观
 │   │   ├── DevTools/             # --snapshot-ui、--render-fixture 离屏出图

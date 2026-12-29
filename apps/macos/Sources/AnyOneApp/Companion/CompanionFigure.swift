@@ -1,22 +1,29 @@
 import AppKit
-import QuartzCore
 import SwiftUI
 
-/// The figure stays at the crown. Only the face turns toward a guide light.
+/// The popover is anchored to the stationary stage. Only the pixels and
+/// the character's hit rectangle change while it crosses the sidebar.
 @MainActor
 final class CompanionView: NSView {
+  private var picture: CGImage?
   private(set) var artwork: CompanionArtwork?
-  private var pose: CompanionArtwork.Pose = .idle
-  private var allowsMotion = true
-  private var dark: Bool?
-  private var small = false
+  private(set) var lookingRight: Bool?
+  private(set) var pose: CompanionArtwork.Pose = .idle
+  private var reserved = false
+  private var highContrast = false
+  private var paintedSize = CGSize.zero
+  var open: (() -> Void)?
   override var isFlipped: Bool { true }
-  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  static func noticeInset(_ width: CGFloat) -> CGFloat { min(124, round(width * 0.4)) }
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
     wantsLayer = true
-    setAccessibilityElement(false)
+    layerContentsRedrawPolicy = .onSetNeedsDisplay
+    setAccessibilityElement(true)
+    setAccessibilityRole(.button)
+    setAccessibilityLabel("小卷，查看此刻")
   }
 
   required init?(coder: NSCoder) { nil }
@@ -28,76 +35,87 @@ final class CompanionView: NSView {
 
   override func layout() {
     super.layout()
-    display(pose, allowsMotion: allowsMotion)
+    if paintedSize != bounds.size || artwork?.night != Theme.isDark(effectiveAppearance) {
+      paint()
+    }
   }
 
-  func display(_ value: CompanionArtwork.Pose, allowsMotion: Bool = true) {
-    self.allowsMotion = allowsMotion
-    let side = min(bounds.width, bounds.height)
-    let night = Theme.isDark(effectiveAppearance)
-    CATransaction.begin()
-    defer { CATransaction.commit() }
-    CATransaction.setDisableActions(true)
-    if !allowsMotion {
-      layer?.removeAnimation(forKey: "poseCrossfade")
+  func display(_ value: CompanionArtwork.Pose, notice: Bool = false, contrast: Bool = false) {
+    guard pose != value || reserved != notice || highContrast != contrast || artwork == nil else {
+      return
     }
-    if pose != value || night != dark || small != (side <= 32) || artwork == nil {
-      let shouldCrossfade =
-        allowsMotion && artwork != nil && pose != value && !MotionTokens.reduceMotion
-        && window?.isVisible == true
-      pose = value
-      dark = night
-      small = side <= 32
-      // SwiftUI may deliver a new pose just after the guide starts.
-      let turn = artwork?.face.animation(forKey: "look")
-      artwork?.root.removeFromSuperlayer()
-      let parts = CompanionArtwork(pose, dark: night, size: side)
-      artwork = parts
-      layer?.addSublayer(parts.root)
-      if let turn { parts.face.add(turn, forKey: "look") }
-      if shouldCrossfade {
-        let fade = CATransition()
-        fade.type = .fade
-        fade.duration = MotionTokens.poseCrossfadeDuration
-        fade.timingFunction = MotionTokens.timingFunction(.selection)
-        layer?.add(fade, forKey: "poseCrossfade")
-      }
-    }
-    guard let root = artwork?.root else { return }
-    root.position = CGPoint(x: bounds.midX, y: bounds.midY)
-    root.setAffineTransform(
-      CGAffineTransform(scaleX: side / root.bounds.width, y: side / root.bounds.height))
+    pose = value
+    reserved = notice
+    highContrast = contrast
+    setAccessibilityValue(pose.rawValue)
+    paint()
+  }
+
+  private func paint() {
+    guard bounds.width > 0, bounds.height > 0 else { return }
+    let art = CompanionArtwork(
+      size: bounds.size, night: Theme.isDark(effectiveAppearance), contrast: highContrast)
+    art.landscape()
+    let x = reserved ? Self.noticeInset(bounds.width) / 4 : art.center + (pose == .working ? -4 : 4)
+    art.resting(pose, x: x, gaze: lookingRight.map { $0 ? 1 : -1 } ?? 0)
+    artwork = art
+    paintedSize = bounds.size
+    picture = art.image()
+    needsDisplay = true
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    guard let context = NSGraphicsContext.current?.cgContext, let picture else { return }
+    CompanionArtwork.draw(picture, at: .zero, in: context)
   }
 
   func turn(right: Bool) {
-    guard let face = artwork?.face else { return }
-    let look = CAKeyframeAnimation(keyPath: "transform.translation.x")
-    let distance: CGFloat = right ? 3.5 : -3.5
-    look.values = [0, distance, distance, 0]
-    look.keyTimes = [0, 0.19, 0.76, 1]
-    look.beginTime = face.convertTime(CACurrentMediaTime(), from: nil)
-    look.duration = SidebarFlowView.hintDuration
-    look.preferredFrameRateRange = SidebarFlowView.ambientRate
-    face.add(look, forKey: "look")
+    lookingRight = right
+    paint()
   }
 
   func stop() {
-    artwork?.face.removeAnimation(forKey: "look")
-    layer?.removeAnimation(forKey: "poseCrossfade")
+    guard lookingRight != nil else { return }
+    lookingRight = nil
+    paint()
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    guard let artwork, open != nil, !isHiddenOrHasHiddenAncestor else { return nil }
+    let p = convert(point, from: superview)
+    return bounds.contains(p) && artwork.footprint.contains(p) ? self : nil
+  }
+
+  override func mouseDown(with event: NSEvent) {}
+
+  override func mouseUp(with event: NSEvent) {
+    if artwork?.footprint.contains(convert(event.locationInWindow, from: nil)) == true { open?() }
+  }
+
+  override func accessibilityPerformPress() -> Bool {
+    guard let open else { return false }
+    open()
+    return true
   }
 }
 
 struct CompanionBadge: NSViewRepresentable {
   let mood: CompanionArtwork.Pose
-  var allowsMotion = true
+  let notice: Bool
+  let contrast: Bool
+  let open: (() -> Void)?
   let register: (CompanionView) -> Void
 
   func makeNSView(context: Context) -> CompanionView { CompanionView(frame: .zero) }
 
   func updateNSView(_ view: CompanionView, context: Context) {
     register(view)
-    view.display(mood, allowsMotion: allowsMotion)
+    view.open = open
+    view.display(mood, notice: notice, contrast: contrast)
   }
 
-  static func dismantleNSView(_ view: CompanionView, coordinator: ()) { view.stop() }
+  static func dismantleNSView(_ view: CompanionView, coordinator: ()) {
+    view.open = nil
+    view.stop()
+  }
 }

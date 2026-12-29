@@ -154,9 +154,8 @@ struct WorkspaceSidebar: View {
   enum ProjectAction { case chooseDirectory, reveal, copy, archive, remove }
   struct Stage {
     let compact: Bool
-    var badgeSize: CGFloat { compact ? 28 : 34 }
-    var badgeInset: CGFloat { 4 }
-    var height: CGFloat { badgeInset + badgeSize + 30 }
+    var height: CGFloat { compact ? 76 : 88 }
+    var sky: CGFloat { height - 28 }
   }
   let state: SidebarState
   var addProject: () -> Void = {}
@@ -208,7 +207,6 @@ struct WorkspaceSidebar: View {
     let inset = SidebarAppearance.inset(for: width)
     let projects = state.content.groups.count
     let sessions = state.content.groups.reduce(0) { $0 + $1.sessions.count }
-    let hasArchDots = state.content.bridge.count > 1
 
     return VStack(spacing: 0) {
       if state.showsCompanion {
@@ -216,25 +214,26 @@ struct WorkspaceSidebar: View {
           state.allowCompanionTransitions && state.companionMotion && !state.lowPower
           && !reduceMotion && !state.pointing
         ZStack(alignment: .top) {
-          badge(state.notice?.pose ?? mood, size: stage.badgeSize)
-            .padding(.top, stage.badgeInset)
-          if hasArchDots {
-            SidebarSignal(
-              points: state.content.bridge, selected: state.content.selectedProjectID,
-              visit: visitBridge
-            )
-            .disabled(!state.canManage)
-          } else {
-            SidebarHorizon()
-              .frame(height: stage.badgeInset + stage.badgeSize + 24)
-              .opacity(0.65)
+          CompanionBadge(
+            mood: state.notice?.pose ?? mood, notice: state.notice != nil,
+            contrast: contrast == .increased, open: state.canManage ? showCompanion : nil
+          ) { state.companion = $0 }
+          .frame(width: width, height: stage.height)
+          .help("点小卷查看「此刻」")
+          .contextMenu {
+            Toggle("伙伴动效", isOn: Binding(get: { state.companionMotion }, set: setCompanionMotion))
           }
+          SidebarSignal(
+            points: state.content.bridge, selected: state.content.selectedProjectID,
+            visit: visitBridge
+          )
+          .disabled(!state.canManage)
           if let notice = state.notice {
-            let start = (width + stage.badgeSize) / 2 + 7
+            let start = CompanionView.noticeInset(width)
             let room = max(0, width - start - 8)
             CompanionBubble(notice: notice, open: openNotice)
-              .frame(width: room, height: stage.badgeSize, alignment: .leading)
-              .position(x: start + room / 2, y: stage.badgeInset + stage.badgeSize / 2)
+              .frame(width: room, height: stage.sky, alignment: .leading)
+              .position(x: start + room / 2, y: stage.sky / 2)
               .transition(
                 !allowCompanionMotion
                   ? .identity
@@ -244,10 +243,7 @@ struct WorkspaceSidebar: View {
                     removal: .opacity))
           }
         }
-        .frame(
-          height: hasArchDots ? stage.height : stage.badgeInset + stage.badgeSize + 18,
-          alignment: .top
-        )
+        .frame(height: stage.height, alignment: .top)
         .animation(
           allowCompanionMotion ? MotionTokens.animation(.panel, reduceMotion: false) : nil,
           value: state.notice)
@@ -442,27 +438,6 @@ struct WorkspaceSidebar: View {
     .accessibilityLabel("添加项目")
     .help("添加项目（⇧⌘O）")
     .disabled(!state.canManage)
-  }
-
-  private func badge(_ mood: CompanionArtwork.Pose, size: CGFloat) -> some View {
-    let title = "查看此刻"
-    let allowsMotion =
-      state.allowCompanionTransitions && state.companionMotion && !state.lowPower && !reduceMotion
-      && !state.pointing
-    return Button(action: showCompanion) {
-      CompanionBadge(mood: mood, allowsMotion: allowsMotion) { state.companion = $0 }
-        .frame(width: size, height: size)
-        .allowsHitTesting(false)
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .disabled(!state.canManage)
-    .help(title)
-    .accessibilityLabel("a 精灵，" + title)
-    .accessibilityValue(mood.rawValue)
-    .contextMenu {
-      Toggle("伙伴动效", isOn: Binding(get: { state.companionMotion }, set: setCompanionMotion))
-    }
   }
 
   var body: some View {

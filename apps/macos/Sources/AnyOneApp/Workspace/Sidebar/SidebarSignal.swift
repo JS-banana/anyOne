@@ -102,7 +102,7 @@ struct SidebarArch {
   }
 }
 
-/// Calm luminous horizon curve drawn beneath the centered companion mark.
+/// The lamps follow the ridge but never move with the character.
 struct SidebarHorizon: View {
   var body: some View {
     GeometryReader { proxy in

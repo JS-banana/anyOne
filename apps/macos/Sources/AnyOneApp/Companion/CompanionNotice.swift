@@ -96,8 +96,8 @@ struct CompanionBubble: View {
   var body: some View {
     Button(action: open) {
       ViewThatFits {
-        Text(notice.message).fixedSize()
-        Text((notice.lines + [notice.detail]).filter { !$0.isEmpty }.joined(separator: "\n"))
+        Text(notice.message).fixedSize().lineLimit(1)
+        Text([notice.headline, notice.detail].filter { !$0.isEmpty }.joined(separator: "\n"))
           .fixedSize(horizontal: false, vertical: true)
         Text(notice.lines.joined(separator: "\n")).lineLimit(2)
       }

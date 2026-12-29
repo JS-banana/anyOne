@@ -597,9 +597,19 @@ struct UISnapshot: Sendable {
       sample, selected: parent, collapsed: [3], now: now, expandedSubcalls: [parent], preview: nil)
     guard let narrow = window.snapshotSidebarPNG(width: 240),
       let standard = window.snapshotSidebarPNG(width: 300),
+      let expanded = window.snapshotSidebarPNG(width: 390),
       let wide = window.snapshotSidebarPNG(width: 420),
       let contrast = window.snapshotSidebarPNG(width: 300, contrast: .increased)
     else { throw Failure.window }
+
+    func boundary(_ height: Int) throws -> Data {
+      let short = MainWindow(size: NSSize(width: 1100, height: height + 40))
+      short.showSnapshot(
+        sample, selected: parent, collapsed: [3], now: now, expandedSubcalls: [parent], preview: nil
+      )
+      guard let png = short.snapshotSidebarPNG(width: 300) else { throw Failure.window }
+      return png
+    }
 
     let idle = sample.sessions.first { $0.lifecycle == AnyoneReady.rawValue }
     window.showSnapshot(
@@ -670,6 +680,8 @@ struct UISnapshot: Sendable {
       ("sidebar-bridge-individual", individual),
       ("sidebar-bridge-hidden", hidden),
       ("sidebar-narrow", narrow), ("sidebar-standard", standard), ("sidebar-wide", wide),
+      ("sidebar-expanded", expanded),
+      ("sidebar-499", try boundary(499)), ("sidebar-500", try boundary(500)),
       ("sidebar-idle", idlePNG), ("sidebar-overflow", many),
       ("sidebar-collapsed", collapsed), ("sidebar-contrast", contrast),
       ("sidebar-deep", deep), ("sidebar-deep-narrow", deepNarrow),

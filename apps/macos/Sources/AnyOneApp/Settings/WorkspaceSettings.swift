@@ -276,7 +276,7 @@ struct WorkspaceSettings: View {
     case .companion:
       Section {
         Toggle(isOn: $state.showsCompanion) {
-          SettingCaption("显示伙伴", "点 a 精灵查看「此刻」。隐藏后暂停伙伴提醒和完成计数。")
+          SettingCaption("显示伙伴", "点小卷查看「此刻」。隐藏后暂停伙伴提醒和完成计数。")
         }.toggleStyle(.switch).accessibilityLabel("显示伙伴")
         Toggle(isOn: $state.motion) {
           SettingCaption("伙伴动效", "输入、滚动、低电量模式或开启「减少动态效果」时保持静止。")

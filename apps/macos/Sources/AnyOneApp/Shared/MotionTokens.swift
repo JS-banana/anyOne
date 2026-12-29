@@ -17,7 +17,6 @@ enum MotionTokens {
   static let filamentPeriod: CFTimeInterval = 3.6
   static let guideDuration: CFTimeInterval = 1.05
   static let popoverEntryDuration: CFTimeInterval = 0.14
-  static let poseCrossfadeDuration: CFTimeInterval = 0.16
   static let confirmationDwell: Duration = .milliseconds(1350)
 
   static func duration(_ role: MotionRole) -> CFTimeInterval {
