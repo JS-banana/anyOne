@@ -26,6 +26,7 @@ final class CompanionView: NSView {
   var isPlaying: Bool { timer?.isValid == true }
 
   private var highContrast = false
+  private var style = CompanionStyle()
   private var paintedSize = CGSize.zero
   var open: (() -> Void)?
   override var isFlipped: Bool { true }
@@ -48,10 +49,17 @@ final class CompanionView: NSView {
 
   override func layout() {
     super.layout()
-    if paintedSize != bounds.size || artwork?.night != Theme.isDark(effectiveAppearance) {
+    if paintedSize != bounds.size || artwork?.railIsDark != Theme.isDark(effectiveAppearance) {
       reset()
       paint()
     }
+  }
+
+  func setStyle(_ style: CompanionStyle) {
+    guard self.style != style else { return }
+    reset()
+    self.style = style
+    paint()
   }
 
   func display(_ value: CompanionArtwork.Pose, lane: CompanionLane? = nil, contrast: Bool = false) {
@@ -68,7 +76,8 @@ final class CompanionView: NSView {
   private func paint() {
     guard bounds.width > 0, bounds.height > 0 else { return }
     let art = CompanionArtwork(
-      size: bounds.size, night: Theme.isDark(effectiveAppearance), contrast: highContrast)
+      size: bounds.size, night: Theme.isDark(effectiveAppearance), contrast: highContrast,
+      style: style)
     if let action {
       let t = Double(frameIndex) / MotionTokens.companionFPS
       if let crossing {
@@ -221,6 +230,7 @@ struct CompanionBadge: NSViewRepresentable {
   let mood: CompanionArtwork.Pose
   let lane: CompanionLane?
   let contrast: Bool
+  var style = CompanionStyle()
   let open: (() -> Void)?
   let register: (CompanionView) -> Void
 
@@ -229,6 +239,7 @@ struct CompanionBadge: NSViewRepresentable {
   func updateNSView(_ view: CompanionView, context: Context) {
     register(view)
     view.open = open
+    view.setStyle(style)
     view.display(mood, lane: lane, contrast: contrast)
   }
 

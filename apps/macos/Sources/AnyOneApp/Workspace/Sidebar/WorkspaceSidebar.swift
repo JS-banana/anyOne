@@ -25,6 +25,7 @@ final class SidebarState {
   var lowBalances: [UUID: WorkspaceTitleBarContent.Quota] = [:]
   var canManage = false
   var companionMotion = true
+  var companionStyle = CompanionStyle()
   var wandering = false
   var showsCompanion = true
   var animateFlow = false
@@ -211,7 +212,8 @@ struct WorkspaceSidebar: View {
         ZStack(alignment: .top) {
           CompanionBadge(
             mood: state.notice?.pose ?? state.content.companionPose, lane: lane,
-            contrast: contrast == .increased, open: state.canManage ? showCompanion : nil
+            contrast: contrast == .increased, style: state.companionStyle,
+            open: state.canManage ? showCompanion : nil
           ) { view in
             state.companion = view
             view.wanderChanged = { [weak sidebar = state] in sidebar?.wandering = $0 }

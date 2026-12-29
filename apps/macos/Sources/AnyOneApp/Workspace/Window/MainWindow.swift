@@ -94,6 +94,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   var quotaPreferences: QuotaPreferences { sidebarPreferences.quotas }
   var showsCompanion: Bool { sidebarPreferences.showsCompanion }
   var companionMotion: Bool { sidebarPreferences.companionMotion }
+  var companionStyle: CompanionStyle { sidebarPreferences.companionStyle }
   var onCompanionMotionChanged: ((Bool) -> Void)?
   private var expirationTimer: Timer?
   private var mainWindowVisible = false
@@ -460,6 +461,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
     companion.updateFlow()
   }
 
+  func setCompanionStyle(_ style: CompanionStyle) {
+    guard style != companionStyle else { return }
+    sidebarPreferences.companionStyle = style
+    sidebarState.companionStyle = style
+    sidebarState.companion?.setStyle(style)
+    if savesSidebar { SidebarPreferences.save(companionStyle: style, for: window.instance) }
+  }
+
   func setCompanionMotion(_ enabled: Bool) {
     guard enabled != companionMotion else { return }
     companion.dismissNotice()
@@ -799,6 +808,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     savesSidebar = persist && window.instance == .standard
     sidebarState.showsCompanion = preferences.showsCompanion
     sidebarState.companionMotion = preferences.companionMotion
+    sidebarState.companionStyle = preferences.companionStyle
     if titleBarState.showSystemMetrics != preferences.systemMetrics {
       titleBarState.showSystemMetrics = preferences.systemMetrics
     }

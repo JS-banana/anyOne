@@ -313,7 +313,7 @@ struct UISnapshot: Sendable {
     pages.append(
       ("settings-quotas-narrow", try await settingsPNG(error: false, page: .quotas, compact: true)))
     pages.append(("settings-profiles-narrow", try await settingsPNG(error: true, compact: true)))
-    for page in [SettingsPage.appearance, .terminal, .about] {
+    for page in [SettingsPage.appearance, .terminal, .companion, .about] {
       let png = try await settingsPNG(error: false, page: page, compact: true)
       pages.append(("settings-" + String(describing: page) + "-narrow", png))
     }

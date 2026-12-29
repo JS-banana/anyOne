@@ -22,6 +22,8 @@ final class CompanionArtwork {
   var center: Double { width / 2 }
   var ridge: Double { Double(rows) - 15 }
   let night: Bool
+  let railIsDark: Bool
+  let style: CompanionStyle
   let contrast: Bool
   var pixels: [Ink]
   private(set) var footprint = CGRect.zero
@@ -37,10 +39,12 @@ final class CompanionArtwork {
   var water: Ink { night ? aqua : 0x337dab }
   var leaf: Ink { night ? 0x7be2a4 : 0x28745a }
 
-  init(size: CGSize, night: Bool, contrast: Bool = false) {
+  init(size: CGSize, night: Bool, contrast: Bool = false, style: CompanionStyle = .init()) {
     columns = max(1, Int(ceil(size.width / Self.cell)))
     rows = max(1, Int(ceil(size.height / Self.cell)))
-    self.night = night
+    self.style = style
+    self.railIsDark = night
+    self.night = style.light == .automatic ? night : style.light == .night
     self.contrast = contrast
     pixels = Array(repeating: 0, count: columns * rows)
   }

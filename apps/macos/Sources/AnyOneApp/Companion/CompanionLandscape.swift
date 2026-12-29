@@ -29,8 +29,9 @@ extension CompanionArtwork {
     _ field: CompanionAction.Field = .meadow, at t: Double = 0, drift: Double = 0,
     behindNotice: Bool = false
   ) {
+    let field: CompanionAction.Field = style.simple ? .simple : field
     let colors = Horizon(field, night: night)
-    let base: Ink = night ? (contrast ? 0x12141c : 0x191d2a) : (contrast ? 0xeceef2 : 0xf3f4f7)
+    let base: Ink = railIsDark ? (contrast ? 0x12141c : 0x191d2a) : (contrast ? 0xeceef2 : 0xf3f4f7)
     for row in 0..<rows {
       let v = max(0, Double(row) - 3) / max(1, ridge)
       rect(0, Double(row), width, 1, blend(colors.sky, colors.haze, v * v))

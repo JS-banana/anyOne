@@ -59,6 +59,9 @@ final class SettingsState: ObservableObject {
   @Published var reminders = CompanionReminders() {
     didSet { main?.setCompanionReminders(reminders) }
   }
+  @Published var companionStyle = CompanionStyle() {
+    didSet { main?.setCompanionStyle(companionStyle) }
+  }
   @Published var motion = true {
     didSet { main?.setCompanionMotion(motion) }
   }
@@ -82,6 +85,7 @@ final class SettingsState: ObservableObject {
     metrics = window.showsSystemMetrics
     showsCompanion = window.showsCompanion
     motion = window.companionMotion
+    companionStyle = window.companionStyle
     reminders = window.companionReminders
     fontSize = window.terminalFont
     main = window
@@ -278,8 +282,9 @@ struct WorkspaceSettings: View {
         Toggle(isOn: $state.showsCompanion) {
           SettingCaption("显示伙伴", "点小卷查看「此刻」。隐藏后暂停伙伴提醒和完成计数。")
         }.toggleStyle(.switch).accessibilityLabel("显示伙伴")
+        CompanionStyleEditor(style: $state.companionStyle).disabled(!state.showsCompanion)
         Toggle(isOn: $state.motion) {
-          SettingCaption("伙伴动效", "输入、滚动、低电量模式或开启「减少动态效果」时保持静止。")
+          SettingCaption("伙伴动效", "右键可开启自由漫游。输入、滚动、低电量或减少动态时静止。")
         }.toggleStyle(.switch).accessibilityLabel("伙伴动效").disabled(!state.showsCompanion)
       }
       Section("可选提醒") {

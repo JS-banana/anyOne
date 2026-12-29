@@ -1,5 +1,20 @@
 import Foundation
 
+extension CompanionStyle.Coat {
+  func palette(night: Bool) -> (body: UInt32, shadow: UInt32, light: UInt32, tip: UInt32) {
+    switch (self, night) {
+    case (.persimmon, true): (0xfc8655, 0xca5035, 0xffac6e, 0xfff0cb)
+    case (.persimmon, false): (0xee692f, 0xbf4428, 0xfb9250, 0xfff0cb)
+    case (.mint, true): (0x60ccad, 0x258785, 0x9be3bd, 0xfff5d8)
+    case (.mint, false): (0x23ad90, 0x117673, 0x86dcac, 0xfff5d8)
+    case (.iris, true): (0x9a98fc, 0x6c5bcb, 0xc1bcff, 0xfff4df)
+    case (.iris, false): (0x887bf0, 0x6252c3, 0xbcb3ff, 0xfff4df)
+    case (.butter, true): (0xffcd56, 0xd88935, 0xffe486, 0xfffae7)
+    case (.butter, false): (0xebaf2c, 0xbf6922, 0xffd163, 0xfffae7)
+    }
+  }
+}
+
 extension CompanionArtwork {
   enum Eyes { case open, shut, wide, smile, wink, sleep }
   enum Paws { case rest, up, wave, reach, type }
@@ -14,10 +29,7 @@ extension CompanionArtwork {
     gaze: Double = 0, ears: Int = 0, eyes: Eyes = .open, paws: Paws = .rest,
     tail: Tail = .curl, holding: Keepsake = .none
   ) {
-    let body: Ink = night ? 0xfc8655 : 0xee692f
-    let shadow: Ink = night ? 0xca5035 : 0xbf4428
-    let light: Ink = night ? 0xffac6e : 0xfb9250
-    let tip: Ink = 0xfff0cb
+    let (body, shadow, light, tip) = style.coat.palette(night: night)
     let px = round(x)
     let foot = floorY(px)
     let py = foot - round(lift)
