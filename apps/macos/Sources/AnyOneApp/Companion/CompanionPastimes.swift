@@ -250,7 +250,9 @@ extension CompanionArtwork {
       for (row, length) in [2, 5, 8, 9, 5, 3].enumerated() {
         for i in 0..<length {
           let dx = Double(i) - 5 + (row > 2 ? 2 : 0)
-          dot(u + dx * d, v + Double(row) - 2, row < 3 || (i > 1 && row == 4) ? cream : 0x6ba6d7)
+          let fold: Ink = night ? 0x6ba6d7 : 0x427aa3
+          let paper: Ink = night ? cream : 0xc0d8ee
+          dot(u + dx * d, v + Double(row) - 2, row < 3 || (i > 1 && row == 4) ? paper : fold)
         }
       }
     }

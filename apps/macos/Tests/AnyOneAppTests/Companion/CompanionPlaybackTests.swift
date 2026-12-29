@@ -192,6 +192,12 @@ struct CompanionPlaybackTests {
     let first = try #require(dock.artwork)
     dock.advance(to: dock.started + 0.001)
     #expect(first === dock.artwork)
+    let tick = 1 / MotionTokens.companionFPS
+    dock.advance(to: dock.started + tick - 0.001)
+    let second = try #require(dock.artwork)
+    #expect(first !== second)
+    dock.advance(to: dock.started + tick + 0.001)
+    #expect(dock.artwork === second)
     dock.advance(to: dock.started + 1.5)
     #expect(first !== dock.artwork)
     dock.play(.find, targetX: 42)

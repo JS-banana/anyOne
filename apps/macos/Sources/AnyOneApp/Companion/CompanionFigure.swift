@@ -158,8 +158,10 @@ final class CompanionView: NSView {
       if isWandering { nextLeg(at: instant) } else { cancelPlayback() }
       return
     }
-    let frame = Int(elapsed * MotionTokens.companionFPS)
-    guard frame != frameIndex else { return }
+    // Small variations on either side of a tick must still sample the same
+    // nominal instant. Truncating would alternate duplicate and skipped frames.
+    let frame = Int((elapsed * MotionTokens.companionFPS).rounded())
+    guard frame > frameIndex else { return }
     frameIndex = frame
     paint()
   }
