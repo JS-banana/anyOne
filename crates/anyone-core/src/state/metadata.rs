@@ -27,8 +27,6 @@ fn agy_proof(row: &store::Session, vendor: &str) -> Option<(i64, agents::lines::
     let path = row
         .vendor_data_dir
         .as_ref()?
-        .canonicalize()
-        .ok()?
         .join("conversations")
         .join(format!("{vendor}.db"));
     let file = observe::processes::primary_database(

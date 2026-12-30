@@ -97,8 +97,12 @@ fn open(path: &Path) -> Result<(File, Stamp), Problem> {
 }
 
 impl Source {
-    fn path_in(&self, directory: &Path) -> Result<PathBuf, Problem> {
+    fn primary(&self) -> Result<&Path, Problem> {
         if !self.directory.is_absolute()
+            || self
+                .directory
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
             || !Path::new(&self.cwd).is_absolute()
             || self
                 .vendor
@@ -113,7 +117,6 @@ impl Source {
         let relative = self
             .path
             .strip_prefix(&self.directory)
-            .or_else(|_| self.path.strip_prefix(directory))
             .map_err(|_| Problem::Invalid)?;
         if relative
             .components()
@@ -121,16 +124,19 @@ impl Source {
         {
             return Err(Problem::Invalid);
         }
-        let path = directory.join(relative);
         let primary = match self.kind {
             AgentKind::Claude => {
                 relative.starts_with("projects") && relative.components().count() == 3
             }
             AgentKind::Codex | AgentKind::Pi => relative.starts_with("sessions"),
-            AgentKind::Agy => agy_transcript(directory, &self.vendor).as_ref() == Some(&path),
+            AgentKind::Agy => {
+                agy_transcript(&self.directory, &self.vendor).as_ref() == Some(&self.path)
+            }
             AgentKind::Shell => false,
         };
-        primary.then_some(path).ok_or(Problem::Invalid)
+        primary
+            .then_some(self.path.as_path())
+            .ok_or(Problem::Invalid)
     }
 
     pub(crate) fn read(
@@ -146,8 +152,10 @@ impl Source {
             }
         };
         check()?;
-        let directory = self.directory.canonicalize()?;
-        let path = self.path_in(&directory)?;
+        // Start from the configured spelling. Resolving a vendor-directory
+        // symlink up front would leave that redirect outside the watch.
+        let directory = &self.directory;
+        let path = self.primary()?;
         // An ancestor rename or a revoked directory permission also
         // invalidates a view. Directory watches never enumerate children.
         for (depth, parent) in path.ancestors().skip(1).enumerate() {
@@ -162,7 +170,7 @@ impl Source {
                     .open(parent)?,
             )?;
         }
-        let (file, before) = open(&path)?;
+        let (file, before) = open(path)?;
         if !self.position.matches(&file.metadata()?) {
             return Err(Problem::Changed);
         }
@@ -215,7 +223,7 @@ impl Source {
                 Problem::Invalid
             });
         }
-        if !matches_recovery(self.kind, &path, header.as_slice(), &self.vendor, &self.cwd) {
+        if !matches_recovery(self.kind, path, header.as_slice(), &self.vendor, &self.cwd) {
             return Err(Problem::Invalid);
         }
         records::header(self, &header)?;
@@ -236,10 +244,7 @@ impl Source {
         };
         let result = records::read(self, tail, offset > 0, check)?;
         check()?;
-        if Stamp::checked(file.metadata()?)? != before
-            || open(&path)?.1 != before
-            || self.directory.canonicalize()? != directory
-        {
+        if Stamp::checked(file.metadata()?)? != before || open(path)?.1 != before {
             return Err(Problem::Changed);
         }
         if let Some((database, original)) = database

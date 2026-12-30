@@ -22,6 +22,9 @@ impl Session {
         {
             return None;
         }
+        if !Path::new(row.transcript_path.as_deref()?).starts_with(row.vendor_data_dir.as_ref()?) {
+            return None;
+        }
         let vendor = row.vendor_session_id.as_deref()?;
         Uuid::new(vendor.as_bytes().try_into().ok()?)?;
         match kind {

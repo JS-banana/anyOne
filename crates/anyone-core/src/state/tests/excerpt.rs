@@ -1,5 +1,11 @@
 use super::*;
 
+// macOS aliases /tmp to /private/tmp. Use the actual directory for
+// positive cases. The configured path may not pass through a symlink.
+fn real_home(daemon: &Embedded) -> Fixture {
+    Fixture::new(&daemon.home.path().canonicalize().unwrap())
+}
+
 struct Run {
     uuid: Uuid,
     time: i64,
@@ -82,7 +88,7 @@ fn receive(results: &mpsc::Receiver<Delivery>) -> Delivery {
 #[test]
 fn explicit_request_tracks_its_run_and_revokes_on_permission_loss() {
     let daemon = Embedded::new();
-    let f = Fixture::new(daemon.home.path());
+    let f = real_home(&daemon);
     let (mut client, events) = open(&f);
     let project = client.project(&f.project);
     let run = Run::launch(&mut client, &f, project, "private reply");
@@ -114,7 +120,7 @@ fn explicit_request_tracks_its_run_and_revokes_on_permission_loss() {
 #[test]
 fn returning_to_the_same_run_cannot_reuse_an_old_request() {
     let daemon = Embedded::new();
-    let f = Fixture::new(daemon.home.path());
+    let f = real_home(&daemon);
     let (mut client, events) = open(&f);
     let project = client.project(&f.project);
     let a = Run::launch(&mut client, &f, project, "first");
@@ -161,7 +167,7 @@ fn returning_to_the_same_run_cannot_reuse_an_old_request() {
 #[test]
 fn both_an_append_and_a_longer_rewrite_withdraw_instead_of_publishing() {
     let daemon = Embedded::new();
-    let f = Fixture::new(daemon.home.path());
+    let f = real_home(&daemon);
     let (mut client, events) = open(&f);
     let project = client.project(&f.project);
     let run = Run::launch(&mut client, &f, project, "read once");
@@ -216,7 +222,7 @@ fn foreground_events_withdraw_before_the_ordered_inventory_barrier() {
 #[test]
 fn a_revocation_overtakes_a_body_still_waiting_in_the_inbox() {
     let daemon = Embedded::new();
-    let f = Fixture::new(daemon.home.path());
+    let f = real_home(&daemon);
     let (mut client, events) = open(&f);
     let project = client.project(&f.project);
     let run = Run::launch(&mut client, &f, project, "old");
@@ -302,7 +308,7 @@ fn launch_agy(f: &Fixture, client: &mut Client, project: i64, eligible: bool) ->
 #[test]
 fn agy_checks_the_process_vnode_and_the_database_directory() {
     let daemon = Embedded::new();
-    let f = Fixture::new(daemon.home.path());
+    let f = real_home(&daemon);
     let database = agy(&f, false);
     let (mut client, events) = open(&f);
     let project = client.project(&f.project);
@@ -324,7 +330,7 @@ fn agy_checks_the_process_vnode_and_the_database_directory() {
 fn two_agy_runs_never_authorize_a_shared_or_old_database() {
     for preexisting in [true, false] {
         let daemon = Embedded::new();
-        let f = Fixture::new(daemon.home.path());
+        let f = real_home(&daemon);
         agy(&f, preexisting);
         let (mut client, events) = open(&f);
         let project = client.project(&f.project);
@@ -342,7 +348,7 @@ fn two_agy_runs_never_authorize_a_shared_or_old_database() {
 #[test]
 fn withdrawing_permission_above_the_vendor_directory_also_retires_the_body() {
     let daemon = Embedded::new();
-    let f = Fixture::new(daemon.home.path());
+    let f = real_home(&daemon);
     let (mut client, events) = open(&f);
     let project = client.project(&f.project);
     let run = Run::launch(&mut client, &f, project, "old");

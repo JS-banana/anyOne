@@ -379,3 +379,17 @@ fn pi_rejects_spliced_sessions_including_a_header_outside_the_read_budget() {
         Some(Problem::TooLong)
     );
 }
+
+#[test]
+fn vendor_directory_must_be_the_original_unredirected_root() {
+    let (_source, original) = fixture(AgentKind::Pi, PI);
+    let home = crate::test_support::temp();
+    let alias = home.path().canonicalize().unwrap().join("agent");
+    std::os::unix::fs::symlink(&original.directory, &alias).unwrap();
+    let mut redirected = original.clone();
+    redirected.directory = alias.clone();
+    assert_eq!(read(&redirected).err(), Some(Problem::Invalid));
+    redirected.path = alias.join(original.path.strip_prefix(&original.directory).unwrap());
+    assert!(read(&redirected).is_err());
+    assert_eq!(read(&original).unwrap().len(), 2);
+}
