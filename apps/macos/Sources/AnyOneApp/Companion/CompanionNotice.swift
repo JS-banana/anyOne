@@ -10,6 +10,9 @@ struct CompanionNotice: Equatable {
   private(set) var cue: CompanionCue?
   private(set) var quotaExpiresAt: Date?
   private var attachment: UInt64?
+  // A new unread result or a second warning can replace the same text,
+  // in the same invocation, between mouse down and mouse up.
+  private var evidence: UInt64?
   private(set) var target: WorkspaceNotificationTarget?
   var message: String { detail.isEmpty ? headline : headline + " · " + detail }
 
@@ -30,22 +33,26 @@ struct CompanionNotice: Equatable {
       case .waiting:
         let status = WorkspaceSessionStatus(session.displayedStatus)
         guard status.needsInput else { return nil }
+        evidence = session.readVersion
         pose = .waiting
         lines = [name, status.text]
         detail = ""
       case .finished(_, let seconds):
         guard session.unread, session.lifecycle == AnyoneReady.rawValue, snapshot.focused != id
         else { return nil }
+        evidence = session.readVersion
         pose = .finished
         lines = ["\(name) 已完成"]
         detail =
           seconds < 3600 ? "\(seconds / 60) 分钟" : "\(seconds / 3600) 小时 \(seconds / 60 % 60) 分钟"
       case .stalled(_, let callID):
         guard let call = snapshot.subcallsBySession[id]?.first(where: { $0.id == callID }),
-          call.isRunning, WorkspacePresentation.pendingSubcallWarning(call) == .waitingStdin,
+          call.session == id, call.isRunning,
+          WorkspacePresentation.pendingSubcallWarning(call) == .waitingStdin,
           AgentAppearance.kinds.contains(call.agentKind)
         else { return nil }
         subcall = call.id
+        evidence = call.pendingWarning
         pose = .waiting
         lines = [AgentAppearance.name(call.agentKind) + " 子调用"]
         detail = "可能在等输入"
@@ -91,17 +98,19 @@ struct CompanionNotice: Equatable {
 
 struct CompanionBubble: View {
   let notice: CompanionNotice
+  var pointsRight = false
   let open: () -> Void
 
   var body: some View {
     Button(action: open) {
       ViewThatFits {
-        Text(notice.message).fixedSize()
-        Text((notice.lines + [notice.detail]).filter { !$0.isEmpty }.joined(separator: "\n"))
+        Text(notice.message).fixedSize().lineLimit(1)
+        Text([notice.headline, notice.detail].filter { !$0.isEmpty }.joined(separator: "\n"))
           .fixedSize(horizontal: false, vertical: true)
         Text(notice.lines.joined(separator: "\n")).lineLimit(2)
       }
       .font(.system(size: 11, weight: .medium).monospacedDigit())
+      .foregroundStyle(DesignTokens.Text.primary.color)
       .multilineTextAlignment(.leading)
       .padding(.horizontal, 6)
       .padding(.vertical, 4)
@@ -113,9 +122,10 @@ struct CompanionBubble: View {
           Path { path in
             path.addRoundedRect(
               in: CGRect(x: 0, y: 0, width: w, height: h), cornerSize: CGSize(width: 8, height: 8))
-            path.move(to: CGPoint(x: 0, y: h / 2 - 4))
-            path.addLine(to: CGPoint(x: -4, y: h / 2))
-            path.addLine(to: CGPoint(x: 0, y: h / 2 + 4))
+            let edge = pointsRight ? w : 0
+            path.move(to: CGPoint(x: edge, y: h / 2 - 4))
+            path.addLine(to: CGPoint(x: edge + (pointsRight ? 4 : -4), y: h / 2))
+            path.addLine(to: CGPoint(x: edge, y: h / 2 + 4))
             path.closeSubpath()
           }
           .fill(DesignTokens.Surface.elevated.color)

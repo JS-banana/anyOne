@@ -9,7 +9,9 @@ enum MotionRole {
 /// Shared motion timing, curves, frame-rate ceilings, and Reduce Motion degradation.
 /// Zero timers, zero SwiftUI clocks; ambient layers stop completely when idle or paused.
 enum MotionTokens {
-  static let ambientFrameRate = CAFrameRateRange(minimum: 12, maximum: 30, preferred: 24)
+  static let companionFPS = 24.0
+  static let ambientFrameRate = CAFrameRateRange(
+    minimum: 12, maximum: 30, preferred: Float(companionFPS))
   static let interactiveFrameRate = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 60)
 
   static let rowPressScale: CGFloat = 0.992
@@ -17,7 +19,6 @@ enum MotionTokens {
   static let filamentPeriod: CFTimeInterval = 3.6
   static let guideDuration: CFTimeInterval = 1.05
   static let popoverEntryDuration: CFTimeInterval = 0.14
-  static let poseCrossfadeDuration: CFTimeInterval = 0.16
   static let confirmationDwell: Duration = .milliseconds(1350)
 
   static func duration(_ role: MotionRole) -> CFTimeInterval {

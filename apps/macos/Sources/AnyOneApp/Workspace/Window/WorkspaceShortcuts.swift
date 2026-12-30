@@ -7,7 +7,7 @@ struct WorkspaceShortcut {
     case activity, returnFromActivity, find, bottom
     case select(Int)
     case cycle(Int)
-    case close, addProject, sidebar, changes, history, reopenLatest, shortcuts
+    case close, addProject, sidebar, companion, changes, history, reopenLatest, shortcuts
   }
 
   let action: Action
@@ -46,7 +46,9 @@ struct WorkspaceShortcut {
     Self(action: .bottom, title: "回到终端底部", key: "\u{F701}"),
   ]
 
-  private static let all = sessionMenu + numbered + projectMenu + viewMenu + [guide]
+  static let companion = Self(
+    action: .companion, title: "查看此刻", key: "j", modifiers: [.option, .command])
+  private static let all = sessionMenu + numbered + projectMenu + viewMenu + [guide, companion]
 
   static func action(key: String, modifiers: NSEvent.ModifierFlags) -> Action? {
     let flags = modifiers.intersection([.command, .control, .shift, .option])
@@ -88,8 +90,27 @@ extension MainWindow: NSMenuItemValidation {
     let quotas = NSMenuItem(title: "订阅额度…", action: #selector(toggleQuotas), keyEquivalent: "")
     quotas.target = self
     display.submenu?.addItem(quotas)
+    display.submenu?.addItem(menuItem(companionMenu()))
     return [menuItem(sessions), menuItem(projects), display, menuItem(help)]
   }
+
+  func companionMenu() -> NSMenu {
+    let menu = NSMenu(title: "伙伴")
+    menu.addItem(makeItem(.companion))
+    func add(_ title: String, _ selector: Selector) {
+      let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: "")
+      item.target = self
+    }
+    add("定位当前会话", #selector(locateWithCompanion))
+    menu.addItem(.separator())
+    add("自由漫游", #selector(toggleCompanionWalk))
+    add("伙伴动效", #selector(toggleCompanionMotion))
+    return menu
+  }
+
+  @objc private func locateWithCompanion() { performCompanionAction(.locate) }
+  @objc private func toggleCompanionWalk() { sidebarHost.rootView.stroll() }
+  @objc private func toggleCompanionMotion() { setCompanionMotion(!companionMotion) }
 
   private func menuItem(_ menu: NSMenu) -> NSMenuItem {
     let item = NSMenuItem()
@@ -123,6 +144,15 @@ extension MainWindow: NSMenuItemValidation {
 
   func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
     switch menuItem.action {
+    case #selector(locateWithCompanion):
+      return canPerform(.companion) && selectedSession != nil
+    case #selector(toggleCompanionWalk):
+      menuItem.title = sidebarState.wandering ? "停止漫游" : "自由漫游"
+      return sidebarState.wandering
+        || (sidebarHost.rootView.canInteract() && sidebarState.notice == nil)
+    case #selector(toggleCompanionMotion):
+      menuItem.state = companionMotion ? .on : .off
+      return showsCompanion && window.isKeyWindow && window.attachedSheet == nil
     case #selector(toggleQuotas):
       return window.attachedSheet == nil && window.isKeyWindow
     case #selector(runShortcut(_:)):
@@ -184,9 +214,14 @@ extension MainWindow: NSMenuItemValidation {
     guard window.attachedSheet == nil,
       window.isKeyWindow || (historyShortcut && historyHasKeyWindow)
     else { return false }
-    guard workspace != nil || WorkspaceShortcut.viewMenu.contains(where: { $0.action == action })
+    guard
+      workspace != nil || action == .companion
+        || WorkspaceShortcut.viewMenu.contains(where: { $0.action == action })
     else { return false }
     switch action {
+    case .companion:
+      return hasVisibleCompanion && sidebarTarget == nil && sidebarState.canManage && !isComposing
+        && terminal?.hasPendingInput != true && snapshotValue != nil
     case .find, .bottom: return canFind
     case .fontSize(let change):
       return terminal != nil && terminalFont.applying(change) != terminalFont
@@ -213,6 +248,7 @@ extension MainWindow: NSMenuItemValidation {
   func perform(_ action: WorkspaceShortcut.Action) -> Bool {
     guard canPerform(action) else { return false }
     switch action {
+    case .companion: showCompanion()
     case .find: openFind()
     case .bottom:
       findBar.dismiss(restoreFocus: true)

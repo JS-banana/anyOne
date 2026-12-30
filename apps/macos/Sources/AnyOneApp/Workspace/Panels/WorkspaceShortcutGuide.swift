@@ -71,7 +71,7 @@ struct WorkspaceShortcutGuide: View {
       }
       HStack(alignment: .top, spacing: 21) {
         VStack(alignment: .leading, spacing: 18) {
-          section("会话", sessionRows)
+          section("会话", sessionRows + [Entry(.companion)])
           section("切换", switchRows)
         }
         Rectangle()

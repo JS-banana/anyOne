@@ -10,6 +10,48 @@ struct CompanionReminders: Equatable, Sendable {
   var recap = false
 }
 
+struct CompanionStyle: Equatable, Sendable {
+  enum Coat: String, CaseIterable, Sendable {
+    case persimmon, mint, iris, butter
+
+    var title: String {
+      switch self {
+      case .persimmon: "柿橙"
+      case .mint: "薄荷"
+      case .iris: "鸢尾"
+      case .butter: "奶黄"
+      }
+    }
+  }
+
+  enum Light: String, CaseIterable, Sendable {
+    case automatic, day, night
+
+    var title: String {
+      switch self {
+      case .automatic: "跟随外观"
+      case .day: "日间"
+      case .night: "夜间"
+      }
+    }
+  }
+
+  var coat: Coat = .persimmon
+  var light: Light = .automatic
+  var simple = false
+
+  init() {}
+
+  init(saved: [String: Any]?) {
+    guard let saved else { return }
+    if let raw = saved["coat"] as? String, let value = Coat(rawValue: raw) { coat = value }
+    if let raw = saved["light"] as? String, let value = Light(rawValue: raw) { light = value }
+    simple = saved["simple"] as? Bool ?? false
+  }
+
+  var saved: [String: Any] { ["coat": coat.rawValue, "light": light.rawValue, "simple": simple] }
+}
+
 struct SidebarPreferences: Sendable {
   private static let autoArchiveKey = "workspaceAutoArchiveAgents"
   private static let metricsKey = "workspaceSystemMetrics"
@@ -17,6 +59,7 @@ struct SidebarPreferences: Sendable {
   private static let breaksKey = "workspaceCompanionBreaks"
   private static let recapKey = "workspaceCompanionRecap"
   private static let motionKey = "workspaceCompanionMotion"
+  private static let styleKey = "workspaceCompanionStyle"
   private static let autoOpenKey = "workspaceSubcallAutoOpen"
   private static let alertsKey = "workspaceSubcallAlerts"
   private static let widthKey = "workspaceSidebarWidth"
@@ -29,6 +72,7 @@ struct SidebarPreferences: Sendable {
   var quotas = QuotaPreferences()
   var showsCompanion = true
   var companionMotion = true
+  var companionStyle = CompanionStyle()
   var reminders = CompanionReminders()
   var collapsed: Set<Int64> = []
   var subcalls = SubcallPreferences()
@@ -45,6 +89,7 @@ struct SidebarPreferences: Sendable {
       quotas: QuotaPreferences.load(for: instance),
       showsCompanion: defaults.object(forKey: companionKey) as? Bool ?? true,
       companionMotion: defaults.object(forKey: motionKey) as? Bool ?? true,
+      companionStyle: .init(saved: defaults.dictionary(forKey: styleKey)),
       reminders: .init(
         breaks: defaults.bool(forKey: breaksKey), recap: defaults.bool(forKey: recapKey)),
       collapsed: Set(ids.compactMap { Int64($0) }),
@@ -80,6 +125,11 @@ struct SidebarPreferences: Sendable {
 
   static func save(showsCompanion: Bool) {
     queue.async { UserDefaults.standard.set(showsCompanion, forKey: companionKey) }
+  }
+
+  static func save(companionStyle: CompanionStyle, for instance: WorkspaceInstance) {
+    guard instance == .standard else { return }
+    queue.async { UserDefaults.standard.set(companionStyle.saved, forKey: styleKey) }
   }
 
   static func save(companionMotion: Bool) {

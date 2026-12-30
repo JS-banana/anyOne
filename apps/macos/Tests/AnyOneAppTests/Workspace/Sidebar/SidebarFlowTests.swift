@@ -83,7 +83,7 @@ struct SidebarFlowTests {
     #expect(!state.showsFlow(reduceMotion: false))
   }
 
-  @Test(arguments: [true, false], [(240.0, 9), (300, 12), (420, 16)])
+  @Test(arguments: [true, false], [(240.0, 9), (300, 12), (390, 16), (420, 16)])
   func bridgeTargetsStayBetweenTheCompanionAndActivityButtons(
     compact: Bool, dimensions: (CGFloat, Int)
   ) {
@@ -102,7 +102,7 @@ struct SidebarFlowTests {
         #expect(target.width >= 22 && target.height >= 22)
         if index == visible { #expect(target.width >= 66) }
         #expect(target.minX >= edge - 0.001 && target.maxX <= width)
-        #expect(target.minY >= stage.badgeInset + stage.badgeSize + 2)
+        #expect(target.minY >= stage.sky)
         #expect(target.maxY <= stage.height)
         edge = target.maxX
       }

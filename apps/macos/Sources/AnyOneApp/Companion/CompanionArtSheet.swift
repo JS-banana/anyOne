@@ -1,72 +1,52 @@
 import AppKit
 
-/// Render the same layer tree at the three target sizes, on both sidebar backgrounds.
+/// Twenty-two representative frames and two resting poses, each shown at
+/// the sidebar's real 300 × 88 pt size. No simulated project lights.
 @MainActor
 final class CompanionArtSheet: NSView {
-  static let size = NSSize(width: 1120, height: 828)
+  static let size = NSSize(width: 980, height: 1040)
   override var isFlipped: Bool { true }
   override var isOpaque: Bool { true }
 
   override func draw(_ dirtyRect: NSRect) {
     guard let context = NSGraphicsContext.current?.cgContext else { return }
-    let night = Theme.solid(0x151827)
-    let day = Theme.solid(0xf0f2f8)
-    night.setFill()
+    let night = Theme.isDark(effectiveAppearance)
+    Theme.solid(night ? 0x10121a : 0xf8f7f4).setFill()
     bounds.fill()
-    day.setFill()
-    NSRect(x: 0, y: 452, width: bounds.width, height: 376).fill()
-
-    func label(
-      _ text: String, x: CGFloat, y: CGFloat, size: CGFloat,
-      ink: NSColor, weight: NSFont.Weight, center: Bool = false
-    ) {
-      let style: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: size, weight: weight),
-        .foregroundColor: ink,
-      ]
-      let value = text as NSString
-      let box = value.size(withAttributes: style)
-      value.draw(
-        at: CGPoint(
-          x: (x - (center ? box.width / 2 : 0)).rounded(),
-          y: (y - box.height / 2).rounded()), withAttributes: style)
+    let text = Theme.solid(night ? 0xf1f3fa : 0x202334)
+    let secondary = Theme.solid(night ? 0xb6c0d9 : 0x586177)
+    func label(_ title: String, x: Int, y: Int, color: NSColor, font: NSFont) {
+      title.draw(at: CGPoint(x: x, y: y), withAttributes: [.font: font, .foregroundColor: color])
     }
-    func rule(_ y: CGFloat, _ ink: NSColor) {
-      ink.withAlphaComponent(0.13).setFill()
-      NSRect(x: 34, y: y, width: bounds.width - 68, height: 0.5).fill()
-    }
-
-    let ivory = Theme.solid(0xf5f7ff)
-    Bundle.module.image(forResource: "AnyOneMark")?.draw(
-      in: CGRect(x: 29, y: 13, width: 49, height: 49), from: .zero, operation: .sourceOver,
-      fraction: 1, respectFlipped: true, hints: nil)
-    label("a 精灵", x: 87, y: 37, size: 25, ink: ivory, weight: .semibold)
-    label("anyOne  /  侧栏伙伴", x: 929, y: 37, size: 15, ink: Theme.solid(0xb4bdd8), weight: .medium)
-    rule(75, ivory)
-
-    for dark in [true, false] {
-      let top: CGFloat = dark ? 76 : 452
-      let title = dark ? ivory : Theme.solid(0x171c30)
-      let secondary = Theme.solid(dark ? 0xa8b3d0 : 0x58657b)
-      label(dark ? "深色" : "浅色", x: 40, y: top + 32, size: 16, ink: title, weight: .semibold)
-      rule(top + 180, title)
-      let rows: [(String, CGFloat, CGFloat)] = [
-        ("放大", 112, 108), ("48 pt", 48, 220), ("32 pt", 32, 283), ("24 pt", 24, 337),
-      ]
-      for (text, _, center) in rows {
-        label(text, x: 40, y: top + center, size: 14, ink: secondary, weight: .medium)
+    label("小卷", x: 20, y: 16, color: text, font: .systemFont(ofSize: 22, weight: .semibold))
+    label(
+      "300 × 88 pt", x: 872, y: 25, color: secondary,
+      font: .monospacedSystemFont(ofSize: 12, weight: .medium))
+    let actions = CompanionAction.allCases
+    for index in 0..<(actions.count + 2) {
+      let x = 20 + 320 * (index % 3)
+      let y = 60 + 122 * (index / 3)
+      let preview = index >= actions.count
+      let dark = preview ? index == actions.count : night
+      let art = CompanionArtwork(size: CGSize(width: 300, height: 88), night: dark)
+      let name: String
+      if preview {
+        art.landscape()
+        art.resting(.idle, x: art.center + 4)
+        name = dark ? "夜间" : "日间"
+      } else {
+        let action = actions[index]
+        name = action.timing.title
+        art.perform(action, at: action.timing.poster, from: action.origin(width: art.width))
+        label(
+          String(format: "%02d", index + 1), x: x, y: y + 1, color: secondary,
+          font: .monospacedDigitSystemFont(ofSize: 11, weight: .medium))
       }
-      for (index, pose) in CompanionArtwork.Pose.allCases.enumerated() {
-        let x = CGFloat(198 + index * 162)
-        label(pose.rawValue, x: x, y: top + 32, size: 16, ink: title, weight: .medium, center: true)
-        for (_, size, center) in rows {
-          let art = CompanionArtwork(pose, dark: dark, size: size)
-          context.saveGState()
-          context.translateBy(x: x - size / 2, y: top + center - size / 2)
-          context.scaleBy(x: size / 128, y: size / 128)
-          art.root.render(in: context)
-          context.restoreGState()
-        }
+      label(
+        name, x: preview ? x : x + 22, y: y, color: text,
+        font: .systemFont(ofSize: 13, weight: .medium))
+      if let image = art.image() {
+        CompanionArtwork.draw(image, at: CGPoint(x: x, y: y + 22), in: context)
       }
     }
   }

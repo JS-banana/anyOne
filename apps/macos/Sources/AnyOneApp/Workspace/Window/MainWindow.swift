@@ -94,6 +94,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   var quotaPreferences: QuotaPreferences { sidebarPreferences.quotas }
   var showsCompanion: Bool { sidebarPreferences.showsCompanion }
   var companionMotion: Bool { sidebarPreferences.companionMotion }
+  var companionStyle: CompanionStyle { sidebarPreferences.companionStyle }
   var onCompanionMotionChanged: ((Bool) -> Void)?
   private var expirationTimer: Timer?
   private var mainWindowVisible = false
@@ -300,11 +301,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     sidebarHost.rootView.selectSession = { [weak self] id in self?.selectSession(id) }
     sidebarHost.rootView.visitBridge = { [weak self] in self?.visitBridge($0) }
-    sidebarHost.rootView.openNotice = { [weak self] in self?.companion.openNotice() }
+    sidebarHost.rootView.openNotice = { [weak self] in self?.companion.openNotice($0) }
+    sidebarHost.rootView.canInteract = { [weak self] in self?.companion.canInteract == true }
+    sidebarHost.rootView.stroll = { [weak self] in self?.companion.stroll() }
     sidebarHost.rootView.showCompanion = { [weak self] in self?.showCompanion() }
-    sidebarHost.rootView.setCompanionMotion = { [weak self] enabled in
-      self?.setCompanionMotion(enabled)
-    }
+    sidebarHost.rootView.companionMenu = { [weak self] in self?.companionMenu() }
     window.cancelTransientActions = { [weak self] in
       self?.withdrawNotification()
       self?.companion.guide.cancel()
@@ -312,6 +313,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     window.onWorkspaceInteraction = { [weak self] in
       self?.withdrawNotification()
       guard let self, showsCompanion else { return }
+      sidebarState.companion?.cancelPlayback()
       if sidebarState.allowCompanionTransitions {
         sidebarState.allowCompanionTransitions = false
       }
@@ -380,6 +382,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(accessibilityChanged),
       name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+    for (wake, sleep) in CompanionController.wakeSignals {
+      for signal in [wake, sleep] {
+        NSWorkspace.shared.notificationCenter.addObserver(
+          self, selector: #selector(companionAvailabilityChanged(_:)), name: signal, object: nil)
+      }
+    }
     NotificationCenter.default.addObserver(
       self, selector: #selector(powerChanged),
       name: .NSProcessInfoPowerStateDidChange, object: nil)
@@ -456,6 +464,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
     if savesSidebar { SidebarPreferences.save(showsCompanion: enabled) }
     updateSidebar()
     companion.updateFlow()
+  }
+
+  func setCompanionStyle(_ style: CompanionStyle) {
+    guard style != companionStyle else { return }
+    sidebarPreferences.companionStyle = style
+    sidebarState.companionStyle = style
+    sidebarState.companion?.setStyle(style)
+    if savesSidebar { SidebarPreferences.save(companionStyle: style, for: window.instance) }
   }
 
   func setCompanionMotion(_ enabled: Bool) {
@@ -797,6 +813,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     savesSidebar = persist && window.instance == .standard
     sidebarState.showsCompanion = preferences.showsCompanion
     sidebarState.companionMotion = preferences.companionMotion
+    sidebarState.companionStyle = preferences.companionStyle
     if titleBarState.showSystemMetrics != preferences.systemMetrics {
       titleBarState.showSystemMetrics = preferences.systemMetrics
     }
@@ -819,6 +836,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     refreshTerminalStyle()
     companion.dismissNotice()
     companion.updateFlow()
+  }
+
+  @objc nonisolated private func companionAvailabilityChanged(_ notification: Notification) {
+    let name = notification.name
+    DispatchQueue.main.async { [weak self] in self?.companion.availabilityChanged(name) }
   }
 
   @objc nonisolated private func powerChanged() {
@@ -879,7 +901,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
       self.updateSessionBanner()
     }
     terminal.onWorkspaceStatusChanged = { [weak self] in self?.updateSessionBanner() }
-    terminal.onReadingFocusChanged = { [weak self] in self?.updateReading() }
+    terminal.onReadingFocusChanged = { [weak self] in
+      self?.updateReading()
+      self?.companion.updateFlow()
+    }
     workspace.onDaemonCompatibilityChanged = { [weak self] in self?.updateSessionBanner() }
     workspace.onLaunchReview = { [weak self] review, reply in
       guard let self, self.window.isVisible, self.canOpenDirectoryPanel,
@@ -952,9 +977,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
       focusFailure = nil
       terminal?.bind(to: nil)
     }
+    let oldSidebar = previous == nil ? nil : sidebarState.content
     updateWorkspacePresentation()
     companion.updateFlow()
-    companion.update(snapshot)
+    companion.update(snapshot, previous: oldSidebar)
     if let call = sidebarState.observeSubcalls(in: snapshot, after: previous) {
       offerSubcallDetails(call)
     }
@@ -1598,8 +1624,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
         $0.id == point.id && $0.root.utf8.elementsEqual(point.root.utf8)
       })
     else { return }
+    companion.dismissNotice()
     revealProject(point.id)
     sidebarState.revealProject(point.id)
+    companion.point(to: point.id)
   }
 
   var companionReminders: CompanionReminders { sidebarPreferences.reminders }
@@ -1826,9 +1854,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     companion.stopFlow()
     sidebarState.watchSubcalls(of: nil)
   }
-  func windowWillStartLiveResize(_ notification: Notification) { companion.stopFlow() }
+  func windowWillStartLiveResize(_ notification: Notification) {
+    companion.dismissNotice()
+    companion.stopFlow()
+  }
   func windowDidEndLiveResize(_ notification: Notification) { companion.updateFlow() }
   func windowWillBeginSheet(_ notification: Notification) {
+    companion.dismissNotice()
     withdrawNotification()
     stopReading()
     companion.stopFlow()

@@ -112,7 +112,9 @@ final class CompanionGuide {
       overlay.point(along: path, color: tint.native, preview: preview)
     }
     guard !preview else { return true }
-    dock.turn(right: path.currentPoint.x > frame(dock).midX)
+    let face = dock.artwork?.position ?? CGPoint(x: dock.bounds.midX, y: dock.bounds.midY)
+    let source = dock.convert(face, to: host).x - host.bounds.minX
+    dock.turn(right: path.currentPoint.x > source)
     dismiss = Task { @MainActor [weak self] in
       do { try await Task.sleep(for: .seconds(SidebarFlowView.hintDuration)) } catch { return }
       self?.cancel()
