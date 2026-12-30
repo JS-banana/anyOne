@@ -136,6 +136,20 @@ fn codex_uses_the_final_answer_on_the_same_user_turn_only() {
     let turns = render(&rows).unwrap();
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].reply.as_deref(), Some("visible final"));
+    let mut cross = rows.clone();
+    let assistant = cross.len() - 2;
+    let payload = &mut cross[assistant]["payload"];
+    let id = payload.as_object_mut().unwrap().remove("turn_id").unwrap();
+    payload["internal_chat_message_metadata_passthrough"] = json!({"turn_id": "foreign"});
+    assert!(render(&cross).unwrap()[0].reply.is_none());
+    cross[assistant]["payload"]["internal_chat_message_metadata_passthrough"]["turn_id"] = id;
+    assert_eq!(
+        render(&cross).unwrap()[0].reply.as_deref(),
+        Some("visible final")
+    );
+    let mut synthetic = rows.clone();
+    synthetic[8]["isSynthetic"] = json!(true);
+    assert!(render(&synthetic).unwrap().is_empty());
     rows.last_mut().unwrap()["payload"]["last_agent_message"] = json!("unverified");
     assert!(render(&rows).unwrap()[0].reply.is_none());
     rows.last_mut().unwrap()["payload"]["last_agent_message"] = json!("visible final");
@@ -209,6 +223,11 @@ fn pi_uses_the_active_branch_without_system_or_hidden_blocks() {
     assert_eq!(turns.len(), 2);
     assert_eq!(turns[1].reply.as_deref(), Some("ok"));
     assert!(turns[0].prompt.starts_with("What exact word"));
+    for key in ["origin", "source"] {
+        let mut other = rows.clone();
+        other[5]["message"][key] = json!({"kind":"tool"});
+        assert!(render(&other).unwrap()[1].reply.is_none());
+    }
     rows[5]["message"]["content"][1]["textSignature"] = json!("{\"phase\":\"commentary\"}");
     assert!(render(&rows).unwrap()[1].reply.is_none());
     for key in [
@@ -341,4 +360,22 @@ fn empty_corrupt_and_oversized_are_distinct_from_partial_prompts() {
     wrong = source.clone();
     wrong.kind = AgentKind::Shell;
     assert_eq!(read(&wrong).err(), Some(Problem::Invalid));
+}
+
+#[test]
+fn pi_rejects_spliced_sessions_including_a_header_outside_the_read_budget() {
+    let (_temp, source) = fixture(AgentKind::Pi, PI);
+    let foreign = PI
+        .replace(&source.vendor, "64baeca7-ce03-4b20-b586-1309dbfb5d4e")
+        .replace(&source.cwd, "/other")
+        .replace("Reply with exactly: ok", "not this session");
+    fs::write(&source.path, format!("{PI}{foreign}")).unwrap();
+    assert_eq!(read(&source).err(), Some(Problem::Invalid));
+    let over = format!("{PI}{}\n{foreign}", "0".repeat(TAIL));
+    fs::write(&source.path, over).unwrap();
+    assert_eq!(read(&source).err(), Some(Problem::TooLong));
+    assert_eq!(
+        records::read(&source, foreign.as_bytes(), true, || Ok(())).err(),
+        Some(Problem::TooLong)
+    );
 }

@@ -152,7 +152,7 @@ impl Source {
         // invalidates a view. Directory watches never enumerate children.
         for (depth, parent) in path.ancestors().skip(1).enumerate() {
             check()?;
-            if depth >= 12 {
+            if depth >= 32 {
                 return Err(Problem::Invalid);
             }
             watch(
@@ -161,9 +161,6 @@ impl Source {
                     .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_EVTONLY)
                     .open(parent)?,
             )?;
-            if parent == directory {
-                break;
-            }
         }
         let (file, before) = open(&path)?;
         if !self.position.matches(&file.metadata()?) {

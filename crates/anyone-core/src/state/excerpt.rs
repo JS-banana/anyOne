@@ -267,9 +267,8 @@ fn read_and_watch(job: &Job, queue: &Queue, mailbox: &Mailbox) -> ExcerptProblem
             | libc::NOTE_DELETE
             | libc::NOTE_RENAME
             | libc::NOTE_REVOKE
-            | libc::NOTE_LINK
             | if meta.is_file() {
-                libc::NOTE_WRITE | libc::NOTE_EXTEND
+                libc::NOTE_LINK | libc::NOTE_WRITE | libc::NOTE_EXTEND
             } else {
                 0
             };

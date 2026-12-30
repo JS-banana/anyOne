@@ -90,17 +90,33 @@ fn hidden(record: &Value) -> bool {
     .any(|key| record.get(*key).is_some_and(|value| value != false))
 }
 
+fn generated(value: &Value) -> bool {
+    hidden(value) || !value["origin"].is_null() || !value["source"].is_null()
+}
+
+fn codex_origin(value: &Value, source: &Source, turn: &str) -> bool {
+    [value, &value["internal_chat_message_metadata_passthrough"]]
+        .into_iter()
+        .all(|part| {
+            (part.is_null() || part.is_object())
+                && !generated(part)
+                && ["thread_id", "session_id"]
+                    .into_iter()
+                    .all(|field| part.get(field).is_none_or(|v| v == &source.vendor))
+                && ["turn_id", "root_turn_id"]
+                    .into_iter()
+                    .all(|field| part.get(field).is_none_or(|v| v == turn))
+        })
+}
+
 fn blocks(value: &Value, user: bool) -> Result<Option<String>, Problem> {
     if let Some(raw) = value.as_str() {
         return if user { prompt(raw) } else { text(raw) };
     }
     let mut joined = String::new();
     for part in value.as_array().into_iter().flatten() {
-        if hidden(part) {
-            return Ok(None);
-        }
         match part["type"].as_str() {
-            Some("text") => {
+            Some("text") if !generated(part) => {
                 let raw = part["text"].as_str().ok_or(Problem::Invalid)?;
                 // A reminder is a separate, machine-supplied block in some
                 // Claude prompts. Never copy the wrapper or its contents.
@@ -230,17 +246,16 @@ impl Codex {
                 && self.turn.is_some()
                 && message["type"] == "message"
                 && message["phase"] == "final_answer"
-                && message
-                    .get("thread_id")
-                    .is_none_or(|key| key == &source.vendor)
-                && message
-                    .get("turn_id")
-                    .is_none_or(|key| key.as_str() == self.turn.as_deref())
-                && !hidden(message)
-                && !hidden(row)
+                && let Some(turn) = self.turn.as_deref()
+                && codex_origin(row, source, turn)
+                && codex_origin(message, source, turn)
+                && (message["turn_id"] == turn
+                    || message["internal_chat_message_metadata_passthrough"]["turn_id"] == turn)
                 && let Some(parts) = message["content"].as_array()
                 && parts.iter().all(|part| {
-                    part["type"] == "output_text" && part["text"].is_string() && !hidden(part)
+                    part["type"] == "output_text"
+                        && part["text"].is_string()
+                        && codex_origin(part, source, turn)
                 })
             {
                 let body = parts
@@ -268,6 +283,9 @@ impl Codex {
             self.turn = id
                 .filter(|id| {
                     !id.is_empty()
+                        && codex_origin(row, source, id)
+                        && codex_origin(event, source, id)
+                        && codex_origin(attribution, source, id)
                         && event["root_turn_id"] == *id
                         && attribution["turn_id"] == *id
                         && attribution["turn_trigger"] == "user"
@@ -275,7 +293,20 @@ impl Codex {
                         && attribution["initiating_agent_path"].is_null()
                 })
                 .map(str::to_owned);
-        } else if id.is_some() && id == self.turn.as_deref() {
+        } else if let Some(turn) = id
+            && id == self.turn.as_deref()
+        {
+            if event
+                .get("thread_id")
+                .is_some_and(|key| key != &source.vendor)
+            {
+                return Err(Problem::Invalid);
+            }
+            if !codex_origin(row, source, turn) || !codex_origin(event, source, turn) {
+                self.turn = None;
+                dialog.waiting = false;
+                return Ok(());
+            }
             match kind {
                 Some("item_completed") if event["item"]["type"] == "UserMessage" => {
                     if event["thread_id"] != source.vendor {
@@ -288,10 +319,10 @@ impl Codex {
                         .ok_or(Problem::Invalid)?;
                     if self.user.as_deref() != Some(key) {
                         self.final_text = None;
-                        if hidden(item)
-                            || hidden(event)
-                            || !item["origin"].is_null()
-                            || !item["source"].is_null()
+                        if !codex_origin(item, source, turn)
+                            || item["content"].as_array().is_none_or(|parts| {
+                                parts.iter().any(|part| !codex_origin(part, source, turn))
+                            })
                         {
                             dialog.waiting = false;
                             return Ok(());
@@ -345,7 +376,7 @@ fn claude(
     if row["isSidechain"] != false
         || row["cwd"] != source.cwd
         || hidden(row)
-        || hidden(&row["message"])
+        || generated(&row["message"])
         || !row["agentId"].is_null()
         || !row["toolUseResult"].is_null()
     {
@@ -365,6 +396,8 @@ fn claude(
     } else if dialog.waiting
         && parent.is_some()
         && row["parentUuid"].as_str() == parent.as_deref()
+        && row["origin"].is_null()
+        && row["source"].is_null()
         && message["role"] == "assistant"
         && message["type"] == "message"
         && message["stop_reason"] == "end_turn"
@@ -425,13 +458,23 @@ fn pi_branch(
     clipped: bool,
     check: impl Fn() -> Result<(), Problem>,
 ) -> Result<Vec<&[u8]>, Problem> {
+    // Only the header carries session identity. A clipped tail cannot
+    // exclude a second session inserted between that header and its leaf.
+    if clipped {
+        return Err(Problem::TooLong);
+    }
+    let total = lines.len();
+    let mut rooted = false;
     let mut wanted: Option<String> = None;
     let mut chain = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for line in lines {
+    for (index, line) in lines.into_iter().enumerate() {
         check()?;
         let row = decode(line)?;
         if row["type"] == "session" {
+            if index + 1 != total {
+                return Err(Problem::Invalid);
+            }
             break;
         }
         let id = row["id"]
@@ -441,19 +484,19 @@ fn pi_branch(
         if !seen.insert(id.to_owned()) {
             return Err(Problem::Invalid);
         }
-        if wanted.as_deref().is_some_and(|parent| parent != id) {
+        if rooted || wanted.as_deref().is_some_and(|parent| parent != id) {
             continue;
         }
         chain.push(line);
         match row.get("parentId") {
-            Some(Value::Null) => return Ok(chain),
+            Some(Value::Null) => rooted = true,
             Some(Value::String(parent)) if !parent.is_empty() && parent.len() <= 64 => {
                 wanted = Some(parent.clone());
             }
             _ => return Err(Problem::Invalid),
         }
     }
-    if !clipped && wanted.is_some() {
+    if !rooted && wanted.is_some() {
         return Err(Problem::Invalid);
     }
     Ok(chain)
@@ -473,19 +516,13 @@ fn pi(dialog: &mut Dialog, row: &Value) -> Result<(), Problem> {
     match message["role"].as_str() {
         Some("user") => {
             dialog.waiting = false;
-            if row["source"].is_null()
-                && message["source"].is_null()
-                && row["origin"].is_null()
-                && message["origin"].is_null()
-                && !hidden(row)
-                && !hidden(message)
-            {
+            if !generated(row) && !generated(message) {
                 dialog.ask(blocks(&message["content"], true)?, row);
             }
         }
         Some("assistant") if dialog.waiting && message["stopReason"] == "stop" => {
-            let visible = !hidden(row)
-                && !hidden(message)
+            let visible = !generated(row)
+                && !generated(message)
                 && message["content"].as_array().is_some_and(|parts| {
                     parts.iter().all(|part| {
                         if part["type"] != "text" {

@@ -338,3 +338,20 @@ fn two_agy_runs_never_authorize_a_shared_or_old_database() {
         assert_eq!(receive(&events), (token, Err(ExcerptProblem::Unavailable)));
     }
 }
+
+#[test]
+fn withdrawing_permission_above_the_vendor_directory_also_retires_the_body() {
+    let daemon = Embedded::new();
+    let f = Fixture::new(daemon.home.path());
+    let (mut client, events) = open(&f);
+    let project = client.project(&f.project);
+    let run = Run::launch(&mut client, &f, project, "old");
+    run.select(&mut client);
+    let request = run.read(&client);
+    assert_eq!(receive(&events), (request, Ok(vec!["old".into()])));
+    let parent = f.home.join(".pi");
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = receive(&events);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result, (request, Err(ExcerptProblem::Changed)));
+}
