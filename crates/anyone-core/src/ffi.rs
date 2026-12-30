@@ -1174,6 +1174,22 @@ pub unsafe extern "C" fn anyone_workspace_read_excerpt(
     }
 }
 
+/// Lock-free final check before showing or copying a delivered body.
+///
+/// # Safety
+/// Pass a live workspace or NULL, excluding concurrent close/free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_excerpt_current(
+    ws: *const AnyoneWorkspace,
+    request: u64,
+) -> bool {
+    if ws.is_null() || !ws.is_aligned() {
+        return false;
+    }
+    // SAFETY: the handle is live and immutably borrowed for this call.
+    unsafe { &(*ws).workspace }.excerpt_is_current(request)
+}
+
 /// Withdraw a particular read and its file watch. An older ID cannot
 /// withdraw a newer request. Discard late callbacks on the receiving side.
 ///

@@ -26,7 +26,11 @@ impl Session {
         Uuid::new(vendor.as_bytes().try_into().ok()?)?;
         match kind {
             AgentKind::Shell => return None,
-            AgentKind::Agy if self.vendor_lookup.live_agy_run != row.dispatched_at => return None,
+            AgentKind::Agy
+                if self.vendor_lookup.live_agy.map(|(run, _)| run) != row.dispatched_at =>
+            {
+                return None;
+            }
             AgentKind::Claude | AgentKind::Pi if vendor != row.id => return None,
             _ => {}
         }
@@ -56,6 +60,7 @@ impl Job {
             && position.dev == source.position.dev
             && position.inode == source.position.inode
             && position.offset >= source.position.offset
+            && session.vendor_lookup.live_agy == source.database
             && row.vendor_session_id.as_ref() == Some(&source.vendor)
             && row.vendor_data_dir.as_ref() == Some(&source.directory)
             && row.transcript_path.as_deref().map(Path::new) == Some(source.path.as_path())
@@ -126,6 +131,7 @@ impl State {
         let source = Source {
             kind,
             position,
+            database: session.vendor_lookup.live_agy,
             cwd: row.cwd.clone(),
             vendor: row.vendor_session_id.clone().unwrap(),
             directory: row.vendor_data_dir.clone().unwrap(),
@@ -166,7 +172,10 @@ impl State {
             .name("anyone-excerpt".into())
             .spawn(move || {
                 let reason = read_and_watch(&reading, &events, &inbox);
-                let _ = inbox.send(Message::ExcerptEnded(request, reason));
+                // Invalidate any body already queued for a busy state or UI
+                // thread before posting the revocation itself.
+                let notify = inbox.expire_excerpt(request).then_some(reason);
+                let _ = inbox.send(Message::ExcerptEnded(request, notify));
             });
         match result {
             Ok(worker) => {
@@ -220,22 +229,22 @@ impl State {
         }
     }
 
-    pub(super) fn excerpt_ended(&mut self, request: CommandId, reason: ExcerptProblem) {
+    pub(super) fn excerpt_ended(&mut self, request: CommandId, reason: Option<ExcerptProblem>) {
         let Some(active) = self.excerpt.active.take_if(|a| a.job.request == request) else {
             return;
         };
         let _ = active.worker.join();
-        self.revoke_excerpt(request, reason);
+        if let Some(reason) = reason {
+            (self.events)(Event::Excerpt {
+                request,
+                result: Err(reason),
+            });
+        }
         self.start_excerpt();
     }
 
     fn revoke_excerpt(&self, request: CommandId, reason: ExcerptProblem) {
-        if self
-            .mailbox
-            .excerpt
-            .compare_exchange(request, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        if self.mailbox.expire_excerpt(request) {
             (self.events)(Event::Excerpt {
                 request,
                 result: Err(reason),
@@ -272,7 +281,7 @@ fn read_and_watch(job: &Job, queue: &Queue, mailbox: &Mailbox) -> ExcerptProblem
             0,
             files.len() as u64,
         ))?;
-        files.push((file, meta.len()));
+        files.push(file);
         Ok(())
     });
     let mut turns = match result {
@@ -284,30 +293,14 @@ fn read_and_watch(job: &Job, queue: &Queue, mailbox: &Mailbox) -> ExcerptProblem
         let Ok(events) = queue.wait(&mut buffer, turns.is_some()) else {
             return ExcerptProblem::Unavailable;
         };
-        for notification in events {
-            if notification.filter == libc::EVFILT_USER {
-                return ExcerptProblem::Cancelled;
-            }
-            if notification.flags & libc::EV_ERROR != 0 {
-                return ExcerptProblem::Unavailable;
-            }
-            let index = notification.udata.addr();
-            let Some((file, previous)) = files.get_mut(index) else {
-                return ExcerptProblem::Changed;
+        // NOTE_EXTEND can be coalesced with truncation and replacement
+        // writes. A new size alone cannot prove the old bytes survived.
+        if let Some(notification) = events.first() {
+            return if notification.filter == libc::EVFILT_USER {
+                ExcerptProblem::Cancelled
+            } else {
+                ExcerptProblem::Changed
             };
-            let flags = notification.fflags;
-            if flags & !(libc::NOTE_EXTEND | libc::NOTE_WRITE) != 0
-                || flags & libc::NOTE_EXTEND == 0
-            {
-                return ExcerptProblem::Changed;
-            }
-            let Ok(current) = file.metadata() else {
-                return ExcerptProblem::Changed;
-            };
-            if current.len() <= *previous {
-                return ExcerptProblem::Changed;
-            }
-            *previous = current.len();
         }
         if let Some(body) = turns.take()
             && (cancelled()

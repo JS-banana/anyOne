@@ -574,7 +574,15 @@ impl State {
                 Message::FileRead(request, result) => self.preview_finished(request, result),
                 Message::ExcerptReady(request, turns) => self.excerpt_ready(request, &turns),
                 Message::ExcerptEnded(request, reason) => self.excerpt_ended(request, reason),
-                Message::WithdrawExcerpt(request) => self.stop_excerpt(request),
+                Message::WithdrawExcerpt(request, notify) => {
+                    self.stop_excerpt(request);
+                    if notify {
+                        (self.events)(Event::Excerpt {
+                            request,
+                            result: Err(ExcerptProblem::Changed),
+                        });
+                    }
+                }
                 Message::ChangesCollected(project, result) => {
                     self.changes_collected(project, result)
                 }

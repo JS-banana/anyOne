@@ -54,6 +54,7 @@ pub(crate) struct Source {
     pub directory: PathBuf,
     pub path: PathBuf,
     pub position: Position,
+    pub database: Option<(i64, Position)>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -173,7 +174,25 @@ impl Source {
             let path = directory
                 .join("conversations")
                 .join(format!("{}.db", self.vendor));
+            let (run, expected) = self.database.ok_or(Problem::Invalid)?;
+            watch(
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_EVTONLY)
+                    .open(directory.join("conversations"))?,
+            )?;
             let (db, stamp) = open(&path)?;
+            let created = file
+                .metadata()?
+                .created()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| Problem::Invalid)?
+                .as_micros();
+            if !expected.matches(&db.metadata()?)
+                || created < u128::try_from(run).map_err(|_| Problem::Invalid)?
+            {
+                return Err(Problem::Changed);
+            }
             watch(db)?;
             if stamp.position.offset == 0 {
                 return Err(Problem::Invalid);

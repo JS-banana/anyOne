@@ -570,6 +570,11 @@ final class WorkspaceRuntime {
     return request
   }
 
+  func excerptIsCurrent(_ request: UInt64) -> Bool {
+    guard let handle, excerpt?.request == request else { return false }
+    return anyone_workspace_excerpt_current(handle.raw, request)
+  }
+
   func withdrawExcerpt(_ request: UInt64) {
     guard let handle, excerpt?.request == request else { return }
     excerpt = nil
@@ -683,6 +688,7 @@ final class WorkspaceRuntime {
       onSystemMetrics?(metrics)
     case .excerpt(let request, let body):
       guard let excerpt, excerpt.request == request else { return }
+      if case .ready = body, !excerptIsCurrent(request) { return }
       excerpt.receive(body)
     case .result(let id, let outcome):
       let completion = pending.removeValue(forKey: id)

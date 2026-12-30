@@ -75,12 +75,30 @@ fn prompt(value: &str) -> Result<Option<String>, Problem> {
     text(value)
 }
 
+fn hidden(record: &Value) -> bool {
+    [
+        "isMeta",
+        "isSynthetic",
+        "isSidechain",
+        "isCompactSummary",
+        "isVisibleInTranscriptOnly",
+        "isApiErrorMessage",
+        "hidden",
+        "internal",
+    ]
+    .iter()
+    .any(|key| record.get(*key).is_some_and(|value| value != false))
+}
+
 fn blocks(value: &Value, user: bool) -> Result<Option<String>, Problem> {
     if let Some(raw) = value.as_str() {
         return if user { prompt(raw) } else { text(raw) };
     }
     let mut joined = String::new();
     for part in value.as_array().into_iter().flatten() {
+        if hidden(part) {
+            return Ok(None);
+        }
         match part["type"].as_str() {
             Some("text") => {
                 let raw = part["text"].as_str().ok_or(Problem::Invalid)?;
@@ -192,6 +210,7 @@ pub(super) fn read(
 struct Codex {
     turn: Option<String>,
     user: Option<String>,
+    final_text: Option<String>,
 }
 
 impl Codex {
@@ -204,6 +223,35 @@ impl Codex {
             dialog.waiting = false;
             return Ok(());
         }
+        if row["type"] == "response_item" && row["payload"]["role"] == "assistant" {
+            self.final_text = None;
+            let message = &row["payload"];
+            if dialog.waiting
+                && self.turn.is_some()
+                && message["type"] == "message"
+                && message["phase"] == "final_answer"
+                && message
+                    .get("thread_id")
+                    .is_none_or(|key| key == &source.vendor)
+                && message
+                    .get("turn_id")
+                    .is_none_or(|key| key.as_str() == self.turn.as_deref())
+                && !hidden(message)
+                && !hidden(row)
+                && let Some(parts) = message["content"].as_array()
+                && parts.iter().all(|part| {
+                    part["type"] == "output_text" && part["text"].is_string() && !hidden(part)
+                })
+            {
+                let body = parts
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.final_text = text(&body)?;
+            }
+            return Ok(());
+        }
         // A response_item with role=user can contain injected instructions.
         // Only accept a completed UserMessage in this interactive thread.
         if row["type"] != "event_msg" {
@@ -214,6 +262,7 @@ impl Codex {
         let kind = event["type"].as_str();
         if kind == Some("task_started") {
             self.user = None;
+            self.final_text = None;
             dialog.waiting = false;
             let attribution = &event["turn_attribution"];
             self.turn = id
@@ -238,6 +287,15 @@ impl Codex {
                         .filter(|id| !id.is_empty())
                         .ok_or(Problem::Invalid)?;
                     if self.user.as_deref() != Some(key) {
+                        self.final_text = None;
+                        if hidden(item)
+                            || hidden(event)
+                            || !item["origin"].is_null()
+                            || !item["source"].is_null()
+                        {
+                            dialog.waiting = false;
+                            return Ok(());
+                        }
                         dialog.ask(blocks(&item["content"], true)?, row);
                         self.user = Some(key.to_owned());
                     }
@@ -247,13 +305,12 @@ impl Codex {
                         && event["error"].is_null()
                         && event["root_turn_id"].as_str() == id
                     {
-                        dialog.answer(
-                            event["last_agent_message"]
-                                .as_str()
-                                .map(text)
-                                .transpose()?
-                                .flatten(),
-                        );
+                        // Completion text by itself may be a tool preamble or commentary.
+                        let reply = self
+                            .final_text
+                            .take()
+                            .filter(|s| event["last_agent_message"].as_str() == Some(s));
+                        dialog.answer(reply);
                     }
                     self.turn = None;
                     dialog.waiting = false;
@@ -287,9 +344,8 @@ fn claude(
     }
     if row["isSidechain"] != false
         || row["cwd"] != source.cwd
-        || row["isMeta"] == true
-        || row["isCompactSummary"] == true
-        || row["isApiErrorMessage"] == true
+        || hidden(row)
+        || hidden(&row["message"])
         || !row["agentId"].is_null()
         || !row["toolUseResult"].is_null()
     {
@@ -325,6 +381,10 @@ fn agy(dialog: &mut Dialog, row: &Value, previous: &mut Option<u64>) -> Result<(
     let index = row["step_index"].as_u64().ok_or(Problem::Invalid)?;
     if previous.replace(index).is_some_and(|last| index <= last) {
         return Err(Problem::Invalid);
+    }
+    if hidden(row) {
+        dialog.waiting = false;
+        return Ok(());
     }
     if row["type"] == "USER_INPUT" {
         dialog.waiting = false;
@@ -415,14 +475,33 @@ fn pi(dialog: &mut Dialog, row: &Value) -> Result<(), Problem> {
             dialog.waiting = false;
             if row["source"].is_null()
                 && message["source"].is_null()
-                && row["isMeta"] != true
-                && message["isMeta"] != true
+                && row["origin"].is_null()
+                && message["origin"].is_null()
+                && !hidden(row)
+                && !hidden(message)
             {
                 dialog.ask(blocks(&message["content"], true)?, row);
             }
         }
         Some("assistant") if dialog.waiting && message["stopReason"] == "stop" => {
-            dialog.answer(blocks(&message["content"], false)?);
+            let visible = !hidden(row)
+                && !hidden(message)
+                && message["content"].as_array().is_some_and(|parts| {
+                    parts.iter().all(|part| {
+                        if part["type"] != "text" {
+                            return true;
+                        }
+                        part["textSignature"]
+                            .as_str()
+                            .and_then(|signature| serde_json::from_str::<Value>(signature).ok())
+                            .is_some_and(|signature| signature["phase"] == "final_answer")
+                    })
+                });
+            if visible {
+                dialog.answer(blocks(&message["content"], false)?);
+            } else {
+                dialog.waiting = false;
+            }
         }
         Some("toolResult" | "assistant") => {}
         _ => dialog.waiting = false,

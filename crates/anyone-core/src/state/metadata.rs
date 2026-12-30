@@ -15,7 +15,41 @@ pub(super) struct VendorLookup {
     due: BTreeSet<Instant>,
     // An agy log has no per-record conversation ID. Its exit-time
     // directory fallback can never grant access to message bodies.
-    pub(super) live_agy_run: Option<i64>,
+    pub(super) live_agy: Option<(i64, agents::lines::Position)>,
+}
+
+fn agy_proof(row: &store::Session, vendor: &str) -> Option<(i64, agents::lines::Position)> {
+    let dispatched = row.dispatched_at?;
+    let process = observe::processes::Fingerprint {
+        pid: row.pid?.try_into().ok()?,
+        started_at: row.pid_started_at?,
+    };
+    let path = row
+        .vendor_data_dir
+        .as_ref()?
+        .canonicalize()
+        .ok()?
+        .join("conversations")
+        .join(format!("{vendor}.db"));
+    let file = observe::processes::primary_database(
+        process,
+        &path,
+        Instant::now() + Duration::from_millis(12),
+    )?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    let position = agents::lines::Position {
+        dev: file.device,
+        inode: file.inode,
+        offset: 0,
+    };
+    let created = meta
+        .created()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_micros();
+    (position.matches(&meta) && created >= u128::try_from(dispatched).ok()?)
+        .then_some((dispatched, position))
 }
 
 fn claimed(peers: &[store::VendorPeer], binding: &VendorSession) -> bool {
@@ -200,10 +234,26 @@ impl State {
             {
                 return Ok(());
             }
+            let proof = if !exiting
+                && row.agent_kind == "agy"
+                && self
+                    .store
+                    .vendor_peers(&row.id, &row.agent_kind)
+                    .is_ok_and(|peers| !claimed(&peers, &found))
+            {
+                agy_proof(row, &found.id)
+            } else {
+                None
+            };
             self.bind_vendor(index, found)?;
-            let session = &mut self.sessions[index];
-            if !exiting && session.row.agent_kind == "agy" {
-                session.vendor_lookup.live_agy_run = session.row.dispatched_at;
+            if self.sessions[index].row.agent_kind == "agy" {
+                let vendor = self.sessions[index].row.vendor_session_id.clone();
+                for (i, peer) in self.sessions.iter_mut().enumerate() {
+                    if peer.row.agent_kind == "agy" && peer.row.vendor_session_id == vendor {
+                        peer.vendor_lookup.live_agy = if index == i { proof } else { None };
+                    }
+                }
+                self.push.pending = true;
             }
         }
         Ok(())

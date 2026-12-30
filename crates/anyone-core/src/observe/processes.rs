@@ -507,6 +507,36 @@ fn regular_output(vnode: &libc::vnode_info_path) -> Option<OutputFile> {
     })
 }
 
+/// A read-only handle to an old conversation is not proof of ownership.
+/// Preserve the kernel identity of the one writable database, not just its name.
+pub(crate) fn primary_database(
+    process: Fingerprint,
+    expected: &Path,
+    deadline: std::time::Instant,
+) -> Option<OutputFile> {
+    if !process.is_current() {
+        return None;
+    }
+    let files = collect_vnodes(process.pid, Some(deadline), |fd, entry| {
+        if fd < 3 || entry.open_flags & 3 != 3 {
+            return None;
+        }
+        let file = regular_output(&entry.info)?;
+        (file.path.parent() == expected.parent() && file.path.extension()? == "db").then_some(file)
+    })
+    .ok()??;
+    let first = files.first()?;
+    if first.path != expected
+        || !process.is_current()
+        || files.iter().any(|file| {
+            file.path != first.path || file.device != first.device || file.inode != first.inode
+        })
+    {
+        return None;
+    }
+    Some(first.clone())
+}
+
 pub(crate) struct AgyHandles {
     pub databases: Vec<(Uuid, OutputFile)>,
     pub written: u64,

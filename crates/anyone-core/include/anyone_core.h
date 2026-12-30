@@ -1705,6 +1705,14 @@ AnyoneStatus anyone_workspace_read_excerpt(const AnyoneWorkspace *ws,
                                            uint64_t *request);
 
 /**
+ * Lock-free final check before showing or copying a delivered body.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, excluding concurrent close/free.
+ */
+bool anyone_workspace_excerpt_current(const AnyoneWorkspace *ws, uint64_t request);
+
+/**
  * Withdraw a particular read and its file watch. An older ID cannot
  * withdraw a newer request. Discard late callbacks on the receiving side.
  *

@@ -231,8 +231,8 @@ enum Message {
     ProjectResolved(Result<git::ProjectIdentity, Error>),
     ChangesCollected(i64, std::io::Result<Option<git::GitSummary>>),
     ExcerptReady(CommandId, Vec<ExcerptTurn>),
-    ExcerptEnded(CommandId, ExcerptProblem),
-    WithdrawExcerpt(CommandId),
+    ExcerptEnded(CommandId, Option<ExcerptProblem>),
+    WithdrawExcerpt(CommandId, bool),
     FileRead(
         CommandId,
         Result<git::preview::Document, git::preview::Problem>,
@@ -257,6 +257,7 @@ impl Message {
 
 #[derive(Default)]
 struct Inbox {
+    excerpt_owner: Option<Uuid>,
     queue: VecDeque<Message>,
     stopped: bool,
     daemon_updating: bool,
@@ -270,6 +271,14 @@ struct Mailbox {
 }
 
 impl Mailbox {
+    fn expire_excerpt(&self, request: CommandId) -> bool {
+        request != 0
+            && self
+                .excerpt
+                .compare_exchange(request, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
     fn send(&self, message: Message) -> Result<(), Error> {
         let mut inbox = self.inbox.lock().unwrap();
         if inbox.stopped {
@@ -280,8 +289,22 @@ impl Mailbox {
         {
             return Err(Error::DaemonUpdating);
         }
-        if let Message::Command(request, Action::ReadExcerpt(..)) = &message {
-            self.excerpt.store(*request, Ordering::Release);
+        if let Message::Command(request, action) = &message {
+            if let Action::ReadExcerpt(uuid, ..) = action {
+                inbox.excerpt_owner = Some(*uuid);
+                self.excerpt.store(*request, Ordering::Release);
+            } else if self.excerpt.load(Ordering::Acquire) != 0
+                && inbox
+                    .excerpt_owner
+                    .is_some_and(|owner| action.withdraws_excerpt(owner))
+            {
+                // A foreground withdrawal must precede delivery even when
+                // focus changes themselves wait behind a daemon inventory.
+                let old = self.excerpt.swap(0, Ordering::AcqRel);
+                if old != 0 {
+                    inbox.queue.push_back(Message::WithdrawExcerpt(old, true));
+                }
+            }
         }
         inbox.queue.push_back(message);
         self.ready.notify_one();

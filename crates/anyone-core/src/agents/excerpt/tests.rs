@@ -57,6 +57,15 @@ fn fixture(kind: AgentKind, data: &str) -> (tempfile::TempDir, Source) {
             kind,
             vendor: id.to_owned(),
             cwd,
+            database: (kind == AgentKind::Agy).then(|| {
+                (
+                    1,
+                    open(&base.join(format!("conversations/{id}.db")))
+                        .unwrap()
+                        .1
+                        .position,
+                )
+            }),
             directory: base,
             path,
             position,
@@ -119,9 +128,17 @@ fn codex_uses_the_final_answer_on_the_same_user_turn_only() {
     rows.push(json!({"type":"response_item","payload":{"role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"not final"}]}}));
     rows.push(end);
     let render = |items: &[Value]| records::read(&source, data(items).as_bytes(), false, || Ok(()));
+    assert!(render(&rows).unwrap()[0].reply.is_none());
+    let end = rows.pop().unwrap();
+    rows.push(json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer",
+      "turn_id":end["payload"]["turn_id"],"thread_id":source.vendor,"content":[{"type":"output_text","text":"visible final"}]}}));
+    rows.push(end);
     let turns = render(&rows).unwrap();
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].reply.as_deref(), Some("visible final"));
+    rows.last_mut().unwrap()["payload"]["last_agent_message"] = json!("unverified");
+    assert!(render(&rows).unwrap()[0].reply.is_none());
+    rows.last_mut().unwrap()["payload"]["last_agent_message"] = json!("visible final");
     rows.last_mut().unwrap()["payload"]["turn_id"] = json!("other");
     assert!(render(&rows).unwrap()[0].reply.is_none());
     rows[1]["payload"]["turn_attribution"]["turn_trigger"] = json!("hook");
@@ -155,7 +172,13 @@ fn explicit_human_text_and_completed_replies_exclude_metadata_and_subagents() {
     let turns = render(&user, &reply).unwrap();
     assert_eq!(turns[0].prompt, " first \n\nsecond");
     assert_eq!(turns[0].reply.as_deref(), Some("answer"));
-    for key in ["isSidechain", "isApiErrorMessage", "isMeta"] {
+    for key in [
+        "isSidechain",
+        "isApiErrorMessage",
+        "isMeta",
+        "isVisibleInTranscriptOnly",
+        "isSynthetic",
+    ] {
         let mut other = reply.clone();
         other[key] = json!(true);
         assert!(render(&user, &other).unwrap()[0].reply.is_none());
@@ -180,13 +203,24 @@ fn pi_uses_the_active_branch_without_system_or_hidden_blocks() {
     fork["id"] = json!("unrelated");
     fork["message"]["content"][0]["text"] = json!("ignored");
     rows.insert(6, fork);
-    rows[5]["message"]["content"] =
-        json!([{"type":"thinking","thinking":"hidden"},{"type":"text","text":"ok"}]);
+    rows[5]["message"]["content"] = json!([{"type":"thinking","thinking":"hidden"},{"type":"text","text":"ok","textSignature":"{\"phase\":\"final_answer\"}"}]);
     let render = |items: &[Value]| records::read(&source, data(items).as_bytes(), false, || Ok(()));
     let turns = render(&rows).unwrap();
     assert_eq!(turns.len(), 2);
     assert_eq!(turns[1].reply.as_deref(), Some("ok"));
     assert!(turns[0].prompt.starts_with("What exact word"));
+    rows[5]["message"]["content"][1]["textSignature"] = json!("{\"phase\":\"commentary\"}");
+    assert!(render(&rows).unwrap()[1].reply.is_none());
+    for key in [
+        "origin",
+        "source",
+        "isSynthetic",
+        "isVisibleInTranscriptOnly",
+    ] {
+        let mut hidden = rows.clone();
+        hidden[7]["message"][key] = json!(true);
+        assert_eq!(render(&hidden).unwrap().len(), 1);
+    }
     rows[7]["parentId"] = json!("unknown");
     assert_eq!(render(&rows).err(), Some(Problem::Invalid));
 }

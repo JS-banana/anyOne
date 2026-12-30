@@ -112,6 +112,18 @@ pub(super) enum Action {
 }
 
 impl Action {
+    pub(super) fn withdraws_excerpt(&self, owner: Uuid) -> bool {
+        match self {
+            Self::SetAppActive(false, _)
+            | Self::SetWindowVisible(false, _)
+            | Self::RestartDaemon { .. } => true,
+            Self::SetVisible(uuid, false, _) | Self::CloseSession(uuid) => *uuid == owner,
+            Self::Focus(uuid, _) | Self::FocusExisting(uuid, _) => *uuid != owner,
+            Self::VisitNotification(target, _) => target.uuid != owner,
+            _ => false,
+        }
+    }
+
     pub(super) fn blocked_during_daemon_update(&self) -> bool {
         matches!(
             self,
@@ -182,15 +194,13 @@ impl Workspace {
         self.submit(Action::ReadExcerpt(uuid, run_us, core))
     }
 
+    pub fn excerpt_is_current(&self, request: CommandId) -> bool {
+        request != 0 && self.mailbox.excerpt.load(Ordering::Acquire) == request
+    }
+
     pub fn withdraw_excerpt(&self, request: CommandId) {
-        if request != 0
-            && self
-                .mailbox
-                .excerpt
-                .compare_exchange(request, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            let _ = self.mailbox.send(Message::WithdrawExcerpt(request));
+        if self.mailbox.expire_excerpt(request) {
+            let _ = self.mailbox.send(Message::WithdrawExcerpt(request, false));
         }
     }
 
