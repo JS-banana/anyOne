@@ -116,19 +116,26 @@ struct CompanionPlaybackTests {
     #expect(input.frame == original && main.selection == a)
   }
 
-  @Test func aWithdrawnButtonCannotOpenOrDismissTheNextIdenticallyNamedReminder() async throws {
+  @Test func aWithdrawnButtonCannotOpenOrDismissTheNextIdenticallyNamedReminder() throws {
     let main = window()
     defer { main.window.close() }
     main.setCompanionMotion(false)
-    main.updateWorkspace(workspace(AnyoneWaitingPermission.rawValue, event: .waiting(b)))
-    try await poll { main.sidebarState.notice != nil }
-    let old = try #require(main.sidebarState.notice)
+    let companion = try #require(panel(CompanionController.self, in: main))
+    // Keep both clicks on the same main-actor turn. Under load a poll can
+    // miss the entire five-second lifetime of a correctly presented notice.
+    func present(version: UInt64) throws -> CompanionNotice {
+      let snapshot = workspace(AnyoneWaitingPermission.rawValue, version: version)
+      main.updateWorkspace(snapshot)
+      let notice = try #require(CompanionNotice(.waiting(b), in: snapshot, now: main.clock()))
+      companion.present(notice)
+      return try #require(main.sidebarState.notice)
+    }
+
+    let old = try present(version: 1)
     let key = main.sidebarState.noticeID
     main.updateWorkspace(workspace(AnyoneReady.rawValue))
-    main.updateWorkspace(
-      workspace(AnyoneWaitingPermission.rawValue, version: 2, event: .waiting(b)))
-    try await poll { main.sidebarState.notice != nil }
-    let current = try #require(main.sidebarState.notice)
+    try #require(main.sidebarState.notice == nil)
+    let current = try present(version: 2)
     #expect(old.message == current.message && old != current)
     #expect(main.sidebarState.noticeID != key)
     main.sidebarHost.rootView.openNotice(old)
