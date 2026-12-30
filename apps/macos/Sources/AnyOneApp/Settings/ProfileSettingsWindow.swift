@@ -25,6 +25,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private let env = ProfileEnvironmentTextView()
   private let alt = NSPopUpButton()
   private let preview = NSTextField(wrappingLabelWithString: "")
+  private let previewTitle = NSTextField(labelWithString: "启动命令预览")
   private let defaultButton = NSButton(title: "设为默认", target: nil, action: nil)
   private let removeButton = HoverIconButton(
     symbol: "minus", accessibilityDescription: "删除预设", pointSize: 12, weight: .semibold)
@@ -223,7 +224,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private func refreshFields(_ profile: WorkspaceSnapshot.Profile, changedSelection: Bool = false) {
     let saved = LaunchProfileForm(profile)
     let validation = saved.validate(kind: profile.agentKind)
-    preview.stringValue = validation?.preview ?? "—"
+    preview.stringValue = validation?.preview ?? "暂无有效命令"
     preview.toolTip = validation?.preview
     for field in Field.allCases {
       let key = EditKey(profile: profile.id, field: field)
@@ -235,6 +236,37 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
         draftErrors[field] ?? saveErrors[key] ?? (pending == nil ? validation?.errors[field] : nil),
         for: field)
     }
+    updatePreviewStatus()
+  }
+
+  // The core's preview belongs to the last snapshot. Neither typing nor
+  // submitting an edit makes the edited command effective.
+  private func updatePreviewStatus() {
+    guard let selection else { return }
+    let saved = LaunchProfileForm(selection)
+    let pending = pendingEdits.keys.contains { $0.profile == selection.id }
+    let unsaved =
+      !draftErrors.isEmpty
+      || Field.allCases.contains { field in
+        let key = EditKey(profile: selection.id, field: field)
+        return !value(for: field).utf8.elementsEqual(
+          (pendingEdits[key]?.value ?? saved[field]).utf8)
+      }
+    let status: String
+    if preview.toolTip == nil {
+      status = "无法预览 · 请检查预设"
+    } else if unsaved {
+      status = "上次有效命令 · 当前编辑未保存"
+    } else if pending {
+      status = "上次有效命令 · 正在保存"
+    } else {
+      status = "启动命令预览"
+    }
+    if previewTitle.stringValue != status { previewTitle.stringValue = status }
+    previewTitle.textColor =
+      unsaved || preview.toolTip == nil
+      ? DesignTokens.Semantic.waiting.native : DesignTokens.Text.secondary.native
+    preview.setAccessibilityLabel(status)
   }
 
   private func isEditing(_ field: Field) -> Bool {
@@ -253,6 +285,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     guard let selection, !selectingRow, !finishing,
       profiles.contains(where: { $0.id == selection.id })
     else { return }
+    defer { updatePreviewStatus() }
     let key = EditKey(profile: selection.id, field: field)
     let saved = LaunchProfileForm(selection)
     var candidate = saved
@@ -278,6 +311,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       [weak self] result in
       guard let self, self.pendingEdits[key]?.token == token else { return }
       self.pendingEdits.removeValue(forKey: key)
+      defer { if self.selection?.id == key.profile { self.updatePreviewStatus() } }
       if case .failure(let error) = result {
         self.saveErrors[key] = error.message
         if self.selection?.id == key.profile, self.draftErrors[field] == nil {
@@ -387,6 +421,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     env.textContainer?.widthTracksTextView = true
     env.isVerticallyResizable = true
     env.autoresizingMask = [.width]
+    env.onEdit = { [weak self] in self?.updatePreviewStatus() }
     env.commit = { [weak self] in
       guard let self else { return }
       self.commit(.extraEnv, value: self.env.string)
@@ -487,10 +522,9 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     preview.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     preview.maximumNumberOfLines = 3
     preview.cell?.truncatesLastVisibleLine = true
-    preview.setAccessibilityLabel("将运行")
-    let caption = Self.label("将运行", size: 11, weight: .medium)
-    caption.textColor = .secondaryLabelColor
-    let previewGroup = vertical([caption, preview], spacing: 7)
+    previewTitle.font = .systemFont(ofSize: 11.5, weight: .medium)
+    previewTitle.textColor = DesignTokens.Text.secondary.native
+    let previewGroup = vertical([previewTitle, preview], spacing: 7)
     form.addArrangedSubview(previewGroup)
     previewGroup.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
     preview.widthAnchor.constraint(equalTo: previewGroup.widthAnchor).isActive = true
@@ -648,6 +682,10 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     }
   }
 
+  func controlTextDidChange(_ notification: Notification) {
+    updatePreviewStatus()
+  }
+
   func controlTextDidBeginEditing(_ notification: Notification) {
     guard let control = notification.object as? NSTextField,
       let editor = control.currentEditor() as? NSTextView
@@ -751,6 +789,12 @@ private final class PresetTableRow: NSTableRowView {
 @MainActor
 private final class ProfileEnvironmentTextView: NSTextView {
   var commit: (() -> Void)?
+  var onEdit: (() -> Void)?
+
+  override func didChangeText() {
+    super.didChangeText()
+    onEdit?()
+  }
 
   override func resignFirstResponder() -> Bool {
     guard super.resignFirstResponder() else { return false }

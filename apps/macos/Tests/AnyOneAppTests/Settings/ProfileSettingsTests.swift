@@ -142,6 +142,52 @@ struct ProfileSettingsTests {
     #expect(writes == 3)
   }
 
+  @Test @MainActor func previewFollowsTheStoredProfileDuringTypingValidationAndSaving() throws {
+    _ = NSApplication.shared
+    var replies = [WorkspaceRuntime.Completion]()
+    let settings = ProfileSettingsWindow(instance: .isolated(91)) { _, reply in
+      if let reply { replies.append(reply) }
+    }
+    defer { settings.window.close() }
+    var codex = profile(id: 1)
+    codex.extraArgs = "--old"
+    let other = profile(id: 2)
+    settings.receive([codex, other])
+    let root = try #require(settings.window.contentView)
+    root.layoutSubtreeIfNeeded()
+    let preview = try #require(control(NSTextField.self, labeled: "启动命令预览", in: root))
+    let field = try #require(control(NSTextField.self, labeled: "额外参数", in: root))
+    let previous = preview.stringValue
+    #expect(previous.hasSuffix("--old"))
+    field.stringValue = "--new '"
+    settings.controlTextDidChange(.init(name: NSControl.textDidChangeNotification, object: field))
+    #expect(preview.accessibilityLabel() == "上次有效命令 · 当前编辑未保存")
+    settings.commit(.extraArgs, value: field.stringValue)
+    #expect(replies.isEmpty && settings.fieldError(.extraArgs) != nil)
+    #expect(preview.stringValue == previous && preview.toolTip == previous)
+    settings.commit(.extraArgs, value: "--new")
+    #expect(settings.fieldError(.extraArgs) == nil)
+    #expect(preview.accessibilityLabel() == "上次有效命令 · 正在保存")
+    #expect(preview.stringValue == previous)
+    settings.select(other.id)
+    let failed = try #require(replies.first)
+    failed(.failure(.stopped))
+    #expect(preview.accessibilityLabel() == "启动命令预览")
+    settings.select(codex.id)
+    settings.commit(.extraArgs, value: "--new")
+    codex.extraArgs = "--new"
+    settings.receive([codex, other])
+    let saved = try #require(replies.last)
+    saved(.success(.done))
+    #expect(preview.stringValue.hasSuffix("--new"))
+    #expect(preview.accessibilityLabel() == "启动命令预览")
+    settings.setValue("bad", for: .extraEnv)
+    settings.commit(.extraEnv, value: "bad")
+    #expect(preview.accessibilityLabel() == "上次有效命令 · 当前编辑未保存")
+    settings.commit(.extraEnv, value: "")
+    #expect(preview.accessibilityLabel() == "启动命令预览")
+  }
+
   @Test @MainActor func longArgumentsKeepTheEntireCommandInTheFixedWidthForm() throws {
     _ = NSApplication.shared
     let settings = ProfileSettingsWindow()
@@ -154,7 +200,7 @@ struct ProfileSettingsTests {
     view.layoutSubtreeIfNeeded()
     let originalWidth = view.bounds.width
     let preview = try #require(
-      control(NSTextField.self, labeled: "将运行", in: view))
+      control(NSTextField.self, labeled: "启动命令预览", in: view))
     let lineHeight = preview.frame.height
     let args = try #require(control(NSTextField.self, labeled: "额外参数", in: view))
     #expect(args.cell?.isScrollable == true)
