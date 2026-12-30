@@ -92,6 +92,30 @@ struct SidebarFlowTests {
     }
   }
 
+  @Test(arguments: [240.0, 280, 281, 308])
+  func compactRowsGiveTheTitleSpaceInsteadOfDrawingTheClock(width: CGFloat) throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 1080, height: 720))
+    defer { main.window.close() }
+    let project = WorkspaceSnapshot.Project(id: 1, name: "Demo", root: "/Demo")
+    let id = UUID()
+    let now = WorkspaceScenes.now
+    func sidebar(_ age: TimeInterval) throws -> Data {
+      let row = WorkspaceSnapshot.Session.make(
+        id: id, cwd: project.root, agentKind: "codex", title: "检查文件访问权限",
+        now: now.addingTimeInterval(-age))
+      main.showSnapshot(
+        .make(projects: [project], sessions: [row]), selected: id, collapsed: [], now: now,
+        preview: nil)
+      main.setSidebarPreferences(.init(width: width, showsCompanion: false), persist: false)
+      return try #require(main.snapshotSidebarPNG(width: width))
+    }
+    let first = try sidebar(120)
+    let second = try sidebar(3_720)
+    let unchanged = first == second
+    #expect(unchanged == (width <= 280))
+  }
+
   @Test(arguments: [499, 500])
   func hidingCompanionReclaimsOnlyItsOwnStage(height: Int) throws {
     _ = NSApplication.shared

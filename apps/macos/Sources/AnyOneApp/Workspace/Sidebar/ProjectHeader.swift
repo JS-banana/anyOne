@@ -35,7 +35,7 @@ struct ProjectHeader<MenuContent: View>: View {
   }
 
   var body: some View {
-    HStack(spacing: 4) {
+    HStack(spacing: narrow ? 2 : 4) {
       name
         .layoutPriority(1)
       if let hint = group.parentHint {
@@ -126,7 +126,7 @@ struct ProjectHeader<MenuContent: View>: View {
       .accessibilityHint("按住 ⌥ 选择工作目录")
       .help("在\(group.name)新建会话（按住 ⌥ 选择工作目录）")
     }
-    .padding(.leading, other ? 12 : 11)
+    .padding(.leading, other ? 12 : narrow ? 7 : 11)
     .padding(.trailing, DesignTokens.SidebarGeometry.plusTrailing)
     .frame(height: other ? 36 : SidebarAppearance.projectHeader)
     .background {
@@ -155,7 +155,7 @@ struct ProjectHeader<MenuContent: View>: View {
 
   private var name: some View {
     Button(action: other ? newSession : toggle) {
-      HStack(spacing: other ? 9 : 6) {
+      HStack(spacing: other ? 9 : narrow ? 5 : 6) {
         if !other {
           Image(systemName: "chevron.right")
             .font(.system(size: 9, weight: .semibold))
@@ -179,7 +179,9 @@ struct ProjectHeader<MenuContent: View>: View {
         }
         Text(group.name)
           .font(
-            .system(size: other ? 13 : 14, weight: other ? .regular : active ? .semibold : .medium)
+            .system(
+              size: other ? 13 : narrow ? 13.5 : 14,
+              weight: other ? .regular : active ? .semibold : .medium)
           )
           .foregroundStyle(
             other ? DesignTokens.Text.secondary.color : DesignTokens.Text.primary.color
@@ -216,7 +218,7 @@ struct ProjectHeader<MenuContent: View>: View {
           GitBranchIcon(size: 10)
         }
         if let branch {
-          Text(branch).lineLimit(1).truncationMode(.middle)
+          Text(branch).lineLimit(1).truncationMode(narrow ? .tail : .middle)
         }
         if summary.showsChanges {
           Text("\(summary.changedFiles)").foregroundStyle(DesignTokens.Text.primary.color)
@@ -229,7 +231,7 @@ struct ProjectHeader<MenuContent: View>: View {
       }
       .font(.system(size: 11, weight: .regular, design: .monospaced))
       .foregroundStyle(DesignTokens.Semantic.branch.color)
-      .padding(.horizontal, 5)
+      .padding(.horizontal, narrow ? 3 : 5)
       .frame(height: 20)
       .background(
         DesignTokens.Semantic.branch.color.opacity(0.08), in: RoundedRectangle(cornerRadius: 5)

@@ -536,7 +536,7 @@ struct WorkspaceSidebar: View {
     return VStack(spacing: 0) {
       VStack(spacing: 0) {
         ProjectHeader(
-          group: group, active: active, narrow: width < 278,
+          group: group, active: active, narrow: width <= SidebarAppearance.compactWidth,
           launchFocus: $focusedLauncher,
           launching: state.launchProject == group.id,
           copiedRoot: state.confirmsRootCopy(for: group),
@@ -627,7 +627,8 @@ struct WorkspaceSidebar: View {
             .overlay(alignment: .leading) {
               SidebarTrack(
                 kind: .session, last: session.id == group.sessions.last?.id,
-                state: state.content.selected == session.id ? track : .idle, contrast: contrast
+                state: state.content.selected == session.id ? track : .idle, contrast: contrast,
+                projectTint: folderAccent
               )
               .modifier(SessionArrival(enabled: state.arriving(session.id), mark: false))
             }
@@ -652,6 +653,12 @@ struct WorkspaceSidebar: View {
         other
           ? .clear
           : active ? DesignTokens.Surface.currentProject.color : DesignTokens.Surface.project.color)
+      if active && !other && contrast != .increased {
+        SidebarAppearance.projectCard.fill(
+          LinearGradient(
+            colors: [folderAccent.opacity(0.05), .clear],
+            startPoint: .top, endPoint: .bottom))
+      }
     }
     .overlay {
       SidebarAppearance.projectCard.strokeBorder(
@@ -734,13 +741,14 @@ struct WorkspaceSidebar: View {
     let selected = state.content.selected == row.id
     let hint = state.content.positionHint(for: row.id)
     let low = state.lowBalances[row.id]
+    let compact = width <= SidebarAppearance.compactWidth
     let replaceTime = width < 314 || row.directoryLabel != nil
     // A fixed timestamp needs no recurring refresh while the sidebar is idle.
     let timestamp = row.lastActive.formatted(date: .abbreviated, time: .shortened)
     return Button {
       selectSession(row.id)
     } label: {
-      HStack(spacing: 10) {
+      HStack(spacing: compact ? 8 : 10) {
         SidebarAgentMark(agent: row.agent)
           .modifier(SessionArrival(enabled: state.arriving(row.id), mark: true))
           .overlay {
@@ -756,7 +764,7 @@ struct WorkspaceSidebar: View {
                 .truncationMode(row.agent == "shell" ? .middle : .tail)
                 .font(
                   .system(
-                    size: selected ? 13.3 : 13, weight: selected ? .semibold : .medium
+                    size: selected ? 13.3 : 13, weight: selected ? .semibold : .regular
                   )
                 )
                 .foregroundStyle(
@@ -786,7 +794,7 @@ struct WorkspaceSidebar: View {
             if replaceTime, let low {
               lowBalance(low)
                 .opacity(showingAction ? 0 : 1)
-            } else {
+            } else if !compact {
               Text(WorkspacePresentation.localTime(row.lastActive))
                 .monospacedDigit()
                 .help(timestamp)
@@ -800,6 +808,8 @@ struct WorkspaceSidebar: View {
                 .opacity(showingAction ? 0 : 1)
             }
           }
+          // Let titles use the space between the clock and the smaller action target.
+          .padding(.trailing, compact && low == nil ? 24 : 0)
           .frame(height: 18)
           HStack(spacing: 5) {
             sessionDetail(row, selected: selected, width: width, repeated: hint != nil)
@@ -874,7 +884,7 @@ struct WorkspaceSidebar: View {
     .help(
       [
         row.title, hint?.help, row.directory?.description, row.model, low?.accessibilityLabel,
-        low != nil && replaceTime ? timestamp : nil,
+        compact || (low != nil && replaceTime) ? timestamp : nil,
       ].compactMap { $0 }.joined(separator: "\n")
     )
     .accessibilityLabel(row.title)
@@ -921,7 +931,9 @@ struct WorkspaceSidebar: View {
           .fontWeight(.medium)
           .layoutPriority(1)
       } else if status.running {
-        if let model = row.shortModel, width >= 300 || row.directory?.label == nil {
+        if let model = row.shortModel, width > SidebarAppearance.compactWidth,
+          width >= 300 || row.directory?.label == nil
+        {
           Text(verbatim: model).truncationMode(.middle)
           Text("·")
         }
@@ -1014,8 +1026,8 @@ struct SessionPositionLabel: View {
   }
 }
 
-/// The menu is a sibling of the selection button. Keep the timestamp in
-/// layout so a pointer crossing its slot cannot displace the title.
+/// The menu is a sibling of the selection button. Its slot stays reserved
+/// even on narrow sidebars where the timestamp moves to the tooltip.
 private struct SessionActions<Label: View, Actions: View>: View {
   let title: String
   let active: Bool

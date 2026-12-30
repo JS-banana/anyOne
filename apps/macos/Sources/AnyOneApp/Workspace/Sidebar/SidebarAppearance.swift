@@ -10,6 +10,7 @@ enum SidebarAppearance {
   static let sessionIconInset = DesignTokens.SidebarGeometry.iconLeading
 
   static let inset: CGFloat = 9
+  static let compactWidth: CGFloat = 280
 
   private static let folderColors = [
     DesignTokens.Semantic.action, DesignTokens.Semantic.project, DesignTokens.Semantic.pi,
