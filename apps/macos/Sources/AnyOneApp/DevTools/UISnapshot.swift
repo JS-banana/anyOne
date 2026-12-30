@@ -270,6 +270,7 @@ struct UISnapshot: Sendable {
     let terminals = try await terminalPNGs(at: now, agent: terminal)
     let endings = try endPNGs(at: now, terminal: telemetryTerminal)
     let sidebars = try sidebarPNGs(at: now)
+    let scenes = try await workspacePNGs()
     let moments = try companionPNGs(at: now, terminal: terminal)
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let quotas = try quotaPNG(at: now)
@@ -422,7 +423,9 @@ struct UISnapshot: Sendable {
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
         try settingsLong.write(to: output(withSuffix: "settings-long"), options: .atomic)
-        for (suffix, png) in telemetry + sidebars + endings + settingsPages + moments + terminals {
+        for (suffix, png) in telemetry + sidebars + endings + settingsPages + moments + terminals
+          + scenes
+        {
           try png.write(to: output(withSuffix: suffix), options: .atomic)
         }
         return true
@@ -689,6 +692,47 @@ struct UISnapshot: Sendable {
     ]
   }
 
+  @MainActor private func workspacePNGs() async throws -> [(String, Data)] {
+    var result: [(String, Data)] = []
+    for busy in [false, true] {
+      let terminal = await onUtility {
+        try? TerminalFixture.image(
+          WorkspaceScenes.terminal(busy: busy), grid: .init(cols: 160, rows: 55),
+          scale: Self.scale, style: appearance.terminal)
+      }
+      guard let terminal else { throw Failure.terminal }
+      let snapshot = WorkspaceScenes.snapshot(busy: busy)
+      let collapsed: Set<Int64> = [busy ? 3 : 2]
+      let main = MainWindow(size: size)
+      main.showSnapshot(
+        snapshot, selected: snapshot.focused, collapsed: collapsed, now: WorkspaceScenes.now,
+        preview: SnapshotTerminal(image: terminal))
+      let sizes: [(String, CGFloat)] =
+        busy
+        ? [("busy", 308), ("busy-narrow", 240), ("busy-wide", 420)] : [("idle", 308)]
+      for (name, width) in sizes {
+        main.setSidebarPreferences(.init(width: width, collapsed: collapsed), persist: false)
+        guard let png = main.snapshotPNG() else { throw Failure.window }
+        result.append((name, png))
+      }
+    }
+    var tools = WelcomeState()
+    tools.read(
+      Detection(
+        mode: "-lc",
+        agents: AgentAppearance.kinds.filter { $0 != "shell" }.map {
+          Agent(kind: $0, path: "/bin/\($0)", nodeOK: true)
+        }))
+    result.append(
+      (
+        "launch-project",
+        try pickerPNG(
+          kind: "codex", tools: tools, directory: WorkspaceScenes.root,
+          profiles: WorkspaceScenes.profiles)
+      ))
+    return result
+  }
+
   @MainActor private func pickerPNG(
     kind: String, tools: WelcomeState,
     directory: String? = "/projects/one-rust-wt/topic/src",
@@ -706,7 +750,9 @@ struct UISnapshot: Sendable {
     if let draft { state.model = draft }
     state.modelQuery = filter
     if let effort { state.setEffort(effort) }
-    if directory != nil {
+    if directory == WorkspaceScenes.root {
+      state.verified = .init(request: 1, worktree: WorkspaceScenes.root, branch: "main")
+    } else if directory != nil {
       state.verified = .init(request: 1, worktree: "/projects/one-rust-wt/topic", branch: "topic")
     }
     let view = NSHostingView(rootView: LaunchPicker(state: state))

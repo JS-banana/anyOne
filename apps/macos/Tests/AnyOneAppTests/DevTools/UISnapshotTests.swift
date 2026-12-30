@@ -27,6 +27,8 @@ struct UISnapshotTests {
     try #require(process.terminationStatus == EXIT_SUCCESS)
 
     for name in [
+      "workspace-idle.png", "workspace-busy.png", "workspace-busy-narrow.png",
+      "workspace-busy-wide.png", "workspace-launch-project.png",
       "workspace.png", "workspace-empty.png", "workspace-empty-compact.png",
       "workspace-connecting.png", "workspace-adopted.png", "workspace-recovery.png",
       "workspace-ended.png",
