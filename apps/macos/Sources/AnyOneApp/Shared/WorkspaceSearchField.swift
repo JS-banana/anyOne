@@ -27,6 +27,11 @@ final class WorkspaceSearchField: NSSearchField {
 
   required init?(coder: NSCoder) { nil }
 
+  func setHint(_ text: String) {
+    placeholderAttributedString = NSAttributedString(
+      string: text, attributes: [.foregroundColor: DesignTokens.Text.tertiary.native])
+  }
+
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
     updateColors()

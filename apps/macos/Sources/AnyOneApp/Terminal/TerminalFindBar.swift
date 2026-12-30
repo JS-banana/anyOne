@@ -28,7 +28,7 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
     alignment = .centerY
     spacing = 4
     edgeInsets = .init(top: 6, left: 10, bottom: 6, right: 8)
-    field.placeholderString = "查找当前终端"
+    field.setHint("查找当前终端")
     field.setAccessibilityLabel("在当前终端中查找")
     field.delegate = self
     field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)

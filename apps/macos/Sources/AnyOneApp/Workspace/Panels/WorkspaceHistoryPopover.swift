@@ -222,11 +222,11 @@ private struct WorkspaceHistoryView: View {
     return Button {
       state.select(item.id)
     } label: {
-      HStack(spacing: 11) {
-        AgentIcon(agent: item.agent, size: 19).accessibilityHidden(true)
+      HStack(spacing: 10) {
+        AgentIcon(agent: item.agent, size: 23).accessibilityHidden(true)
         VStack(alignment: .leading, spacing: 4) {
           Text(item.displayTitle)
-            .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
+            .font(.system(size: 13.5, weight: selected ? .semibold : .regular))
             .foregroundStyle(
               selected ? DesignTokens.Text.selected.color : DesignTokens.Text.primary.color
             )
@@ -348,7 +348,7 @@ final class WorkspaceHistoryContent: ThemePane, NSSearchFieldDelegate {
     close.toolTip = "关闭历史会话（Esc）"
     close.setAccessibilityLabel("关闭历史会话")
     let placeholder = "搜索项目、会话、Agent 或模型"
-    searchField.placeholderString = placeholder
+    searchField.setHint(placeholder)
     searchField.setAccessibilityLabel(placeholder)
     searchField.delegate = self
     let list = NSHostingView(rootView: WorkspaceHistoryView(state: state))
@@ -359,17 +359,17 @@ final class WorkspaceHistoryContent: ThemePane, NSSearchFieldDelegate {
       addSubview(view)
     }
     NSLayoutConstraint.activate([
-      title.topAnchor.constraint(equalTo: topAnchor, constant: 19),
+      title.topAnchor.constraint(equalTo: topAnchor, constant: 21),
       title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 21),
       close.widthAnchor.constraint(equalToConstant: 27),
       close.heightAnchor.constraint(equalToConstant: 27),
       close.centerYAnchor.constraint(equalTo: title.centerYAnchor),
       close.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
-      searchField.topAnchor.constraint(equalTo: topAnchor, constant: 58),
+      searchField.topAnchor.constraint(equalTo: topAnchor, constant: 60),
       searchField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
       searchField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
-      searchField.heightAnchor.constraint(equalToConstant: 32),
-      list.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 12),
+      searchField.heightAnchor.constraint(equalToConstant: 34),
+      list.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 14),
       list.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
       list.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
       list.bottomAnchor.constraint(equalTo: footer.topAnchor),
