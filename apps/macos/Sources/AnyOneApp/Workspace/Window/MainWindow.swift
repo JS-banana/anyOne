@@ -338,7 +338,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.openChanges = { [weak self] id in self?.openChanges(id) }
     sidebarHost.rootView.restartDaemon = { [weak self] in self?.confirmDaemonRestart() }
     sidebarHost.rootView.openSettings = { [weak self] in
-      self?.panels.close(.shortcuts)
+      self?.advanceSelectionRevision()
+      self?.panels.closeAll()
       self?.onOpenSettings?(.lastPage)
     }
     sidebarHost.rootView.showShortcuts = { [weak self] in self?.toggleShortcutGuide() }
@@ -948,6 +949,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   func updateWorkspace(_ snapshot: WorkspaceSnapshot) {
     let previous = snapshotValue
+    if let previous, previous.sessions.count < snapshot.sessions.count,
+      isWindowVisible, window.isKeyWindow, !sidebar.isCollapsed, !sidebarState.lowPower,
+      !MotionTokens.reduceMotion, !isPreview
+    {
+      let known = Set(previous.sessions.map(\.id))
+      for row in snapshot.sessions where !known.contains(row.id) {
+        sidebarState.noteArrival(row.id)
+      }
+    }
     let preferredProject = selectedSession?.projectID
     snapshotValue = snapshot
     if let copied = sidebarState.copiedRoot,

@@ -25,6 +25,19 @@ final class SidebarState {
   var lowBalances: [UUID: WorkspaceTitleBarContent.Quota] = [:]
   var canManage = false
   var launchProject: Int64?
+  var launchFailure: String?
+  @ObservationIgnored private var arrivals: [UUID: ContinuousClock.Instant] = [:]
+
+  func noteArrival(_ id: UUID) {
+    let now = ContinuousClock.now
+    arrivals = arrivals.filter { $0.value > now }
+    arrivals[id] = now + .milliseconds(300)
+  }
+
+  func arriving(_ id: UUID) -> Bool {
+    guard let deadline = arrivals[id] else { return false }
+    return deadline > .now
+  }
   var companionMotion = true
   var companionStyle = CompanionStyle()
   var wandering = false
@@ -385,6 +398,23 @@ struct WorkspaceSidebar: View {
           }
         }
         .padding(.top, state.showsCompanion ? 6 : 8)
+        if let failure = state.launchFailure {
+          HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle")
+            Text(verbatim: failure).lineLimit(3).help(failure)
+              .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+              state.launchFailure = nil
+            } label: {
+              Image(systemName: "xmark").frame(width: 24, height: 24).contentShape(Rectangle())
+            }
+            .buttonStyle(SidebarRowStyle(radius: 6))
+            .accessibilityLabel("收起启动错误")
+          }
+          .font(.system(size: 11.5)).foregroundStyle(DesignTokens.Semantic.waiting.color)
+          .padding(.vertical, 6).padding(.horizontal, 12)
+          .background(DesignTokens.Surface.banner.color)
+        }
         VStack(spacing: 0) {
           if !state.content.activity.ordered.isEmpty { activityStrip }
           footer
@@ -597,7 +627,9 @@ struct WorkspaceSidebar: View {
             .overlay(alignment: .leading) {
               SidebarTrack(
                 kind: .session, last: session.id == group.sessions.last?.id,
-                state: state.content.selected == session.id ? track : .idle, contrast: contrast)
+                state: state.content.selected == session.id ? track : .idle, contrast: contrast
+              )
+              .modifier(SessionArrival(enabled: state.arriving(session.id), mark: false))
             }
           }
         }
@@ -710,6 +742,7 @@ struct WorkspaceSidebar: View {
     } label: {
       HStack(spacing: 10) {
         SidebarAgentMark(agent: row.agent)
+          .modifier(SessionArrival(enabled: state.arriving(row.id), mark: true))
           .overlay {
             if selected {
               RoundedRectangle(cornerRadius: 7, style: .continuous)

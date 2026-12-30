@@ -286,14 +286,35 @@ extension MainWindow {
     -> WorkspaceRuntime.Completion
   {
     let revision = revision ?? advanceSelectionRevision()
+    let lastInput = window.lastTerminalInput
+    let key = window.isKeyWindow
+    let projectName = snapshotValue?.projects.first { $0.id == project }?.name
+    sidebarState.launchFailure = nil
     return { [weak self] result in
+      guard let self else { return }
+      let current =
+        self.selectionRevision == revision && self.window.lastTerminalInput == lastInput
+        && (!key || self.window.isKeyWindow) && !self.isComposing && self.findBar.isHidden
+      if !current {
+        // A late permission or rebuild request must be cancelled, including
+        // when the user typed in the same terminal without switching rows.
+        switch result {
+        case .success(.launchReview(let request, _)), .success(.rebuildTerminal(let request)):
+          self.workspace?.submit(.resolveLaunch(request, false))
+        case .failure(let error):
+          // An old request must not present a modal over current input.
+          let target = projectName.map { "「\($0)」" } ?? ""
+          self.sidebarState.launchFailure = "\(target)无法新建会话。\(error.message)"
+        default: break
+        }
+        return
+      }
       switch result {
       case .success(.launchReview(let request, let review)):
-        self?.reviewCreation(request, review, project: project, cwd: cwd, revision: revision)
+        self.reviewCreation(request, review, project: project, cwd: cwd, revision: revision)
       case .success(.rebuildTerminal(let request)):
-        self?.reviewCreation(request, nil, project: project, cwd: cwd, revision: revision)
+        self.reviewCreation(request, nil, project: project, cwd: cwd, revision: revision)
       case .success(.session(let id)):
-        guard let self, self.selectionRevision == revision else { return }
         if let created = self.snapshotValue?.sessions.first(where: { $0.id == id }) {
           guard project == 0 || created.projectID == project else { return }
           self.revealProject(created.projectID)
@@ -304,7 +325,7 @@ extension MainWindow {
           }
         }
         self.selectSession(id, from: .launchResult)
-      case .failure(let error): self?.showCommandError("无法新建会话", error.message)
+      case .failure(let error): self.showCommandError("无法新建会话", error.message)
       default: break
       }
     }

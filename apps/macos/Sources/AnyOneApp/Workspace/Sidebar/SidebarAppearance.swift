@@ -122,3 +122,31 @@ struct SidebarBranch: Shape {
     return path
   }
 }
+
+/// Animate only the first presentation of an actual new session. The
+/// keyboard binding never waits for either the branch or the mark.
+struct SessionArrival: ViewModifier {
+  let enabled: Bool
+  let mark: Bool
+  @State private var settled = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  func body(content: Content) -> some View {
+    let entering = enabled && !settled && !reduceMotion
+    return
+      content
+      .opacity(entering ? 0.15 : 1)
+      .scaleEffect(
+        x: entering && mark ? 0.86 : 1, y: entering ? (mark ? 0.86 : 0.12) : 1,
+        anchor: mark ? .center : .top
+      )
+      .offset(x: entering && mark ? -4 : 0)
+      .onAppear {
+        guard entering else { return }
+        let duration = mark ? MotionTokens.markDuration : MotionTokens.connectorDuration
+        withAnimation(.easeOut(duration: duration).delay(mark ? MotionTokens.markDelay : 0)) {
+          settled = true
+        }
+      }
+  }
+}
