@@ -669,7 +669,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
       }
     }
     let panel = LaunchPopover(picker, owner: window)
-    panels.present(panel, as: .launch)
+    sidebarState.launchProject = project
+    panels.present(panel, as: .launch) { [weak self] in self?.sidebarState.launchProject = nil }
     panel.show(at: rect, in: anchor, edge: edge)
   }
 

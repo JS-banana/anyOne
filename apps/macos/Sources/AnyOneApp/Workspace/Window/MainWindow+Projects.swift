@@ -188,6 +188,11 @@ extension MainWindow {
       anchor.window === window, !anchor.isHiddenOrHasHiddenAncestor, !anchor.visibleRect.isEmpty
     {
       showPicker(picker, at: anchor.visibleRect, in: anchor, edge: .minY, project: project)
+    } else if let project, !sidebar.isCollapsed,
+      let anchor = sidebarState.launchAnchors.object(forKey: NSNumber(value: project)),
+      anchor.window === window, !anchor.visibleRect.isEmpty
+    {
+      showPicker(picker, at: anchor.bounds, in: anchor, edge: .maxX, project: project)
     } else if let project, let anchor = visibleProjectAnchor(project) {
       let bounds = anchor.bounds
       let height = min(bounds.height, SidebarAppearance.projectHeader)

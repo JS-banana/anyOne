@@ -570,6 +570,7 @@ struct WorkspaceSidebarContent: Equatable {
     let isDefault: Bool
     let reason: Activity.Reason?
     var activity: Activity.Kind? { reason?.kind }
+    var shortModel: String?
     var inShell = false
     var hasExited = false
     var displaced = false
@@ -826,6 +827,10 @@ struct WorkspaceSidebarContent: Equatable {
             isDefault: session.shellAgent == nil
               && session.profileID.map(defaults.contains) == true,
             reason: reason,
+            shortModel: AgentAppearance.displayedModel(
+              session.activeModel, showing: session.usage.observedEffort ?? session.effort
+            )
+            .map { AgentAppearance.modelName($0, agent: session.displayedAgent) },
             inShell: session.shellAgent != nil, hasExited: session.finishedRunUS > 0,
             displaced: session.displaced,
             archivableRun: close == .archive ? session.finishedRun : nil, errorDetail: error)

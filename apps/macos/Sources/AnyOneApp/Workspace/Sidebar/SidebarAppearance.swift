@@ -8,14 +8,12 @@ enum SidebarAppearance {
   static let projectHeader: CGFloat = DesignTokens.SidebarGeometry.cardHeaderHeight
   static let sessionInset: CGFloat = DesignTokens.SidebarGeometry.sessionInset
   static let sessionIconInset = DesignTokens.SidebarGeometry.iconLeading
-  // Keep the terminal and menu visibly actionable before the first hover.
-  static func actionOpacity(active: Bool) -> Double { active ? 0.78 : 0.68 }
 
-  static func inset(for width: CGFloat) -> CGFloat { width < 280 ? 8 : 10 }
+  static let inset: CGFloat = 9
 
   private static let folderColors = [
-    DesignTokens.Semantic.success, DesignTokens.Semantic.running, DesignTokens.Semantic.accent,
-    DesignTokens.Semantic.pi, DesignTokens.Semantic.waiting,
+    DesignTokens.Semantic.action, DesignTokens.Semantic.project, DesignTokens.Semantic.pi,
+    DesignTokens.Semantic.waiting, DesignTokens.Semantic.success,
   ]
   static func folderColor(_ id: Int64) -> Color {
     folderColors[Int(id.magnitude % UInt64(folderColors.count))].color

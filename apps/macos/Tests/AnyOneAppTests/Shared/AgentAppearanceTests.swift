@@ -11,10 +11,17 @@ struct AgentAppearanceTests {
       let parent = AgentAppearance.glyphSize(kind, in: DesignTokens.SidebarGeometry.iconSize)
       let child = AgentAppearance.glyphSize(
         kind, in: DesignTokens.SidebarGeometry.subcallIconSize)
-      #expect(parent == (solid ? 15 : 16))
+      #expect(parent == (solid ? 16 : 17))
       #expect(child == (solid ? 12 : 13))
       #expect(parent > child)
     }
+  }
+
+  @Test func compactModelNamesRetainTheVersionAndLeaveCustomIDsAlone() {
+    #expect(AgentAppearance.modelName("gpt-6.2-sol", agent: "codex") == "GPT-6.2 Sol")
+    #expect(AgentAppearance.modelName("gemini-4-neon-high", agent: "agy") == "Gemini 4 Neon")
+    #expect(AgentAppearance.modelName("custom-high", agent: "agy") == "custom-high")
+    #expect(AgentAppearance.modelName("team/compact", agent: "pi") == "team/compact")
   }
 
   @Test func bundledArtworkIsDistinctAndMenuSizingLeavesTheCatalogUntouched() throws {

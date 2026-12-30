@@ -32,6 +32,20 @@ enum AgentAppearance {
     return String(model.dropLast(suffix.count))
   }
 
+  // Only shorten names with a known structure. Arbitrary custom IDs are displayable verbatim.
+  static func modelName(_ value: String, agent: String) -> String {
+    if let family = LaunchSuggestions.family(kind: agent, model: value) { return family.name }
+    if value.hasPrefix("gpt-"), agent == "codex" || agent == "pi" {
+      let parts = value.dropFirst(4).split(separator: "-")
+      if let version = parts.first, version.first?.isNumber == true {
+        return (["GPT-\(version)"] + parts.dropFirst().map { $0.capitalized }).joined(
+          separator: " ")
+      }
+    }
+    if agent == "claude", ["opus", "sonnet", "haiku"].contains(value) { return value.capitalized }
+    return value
+  }
+
   static func tint(_ kind: String) -> Theme.Tone {
     switch kind {
     case "claude": Theme.claude
@@ -43,7 +57,7 @@ enum AgentAppearance {
   }
 
   // Balance solid glyphs (Codex cloud, Pi) against open strokes while ensuring
-  // parent session marks (24pt tiled) clearly outweigh subcall marks (16pt untiled).
+  // parent session marks (25pt tiled) clearly outweigh subcall marks (16pt untiled).
   static func glyphSize(_ kind: String, in box: CGFloat) -> CGFloat {
     let solid = kind == "codex" || kind == "pi"
     if box >= 22 {

@@ -14,7 +14,7 @@ private func tracks(_ view: NSView) -> [SidebarFlowView] {
 
 @MainActor
 struct SidebarFlowTests {
-  @Test(arguments: [240.0, 300, 420])
+  @Test(arguments: [240.0, 300, 308, 390, 420])
   func theSessionHitAreaIncludesTheRailAndStaysInsideTheCard(width: CGFloat) throws {
     _ = NSApplication.shared
     let main = MainWindow(size: NSSize(width: 1080, height: 720))
@@ -37,13 +37,20 @@ struct SidebarFlowTests {
     _ = try #require(main.snapshotSidebarPNG(width: width))
     let card = try #require(
       main.sidebarState.projectAnchors.object(forKey: NSNumber(value: project.id)))
+    let launch = try #require(main.sidebarState.launchAnchors.object(forKey: 1))
+    let key = launch.convert(launch.bounds, to: main.sidebarHost.view)
+    #expect(key.size == CGSize(width: 28, height: 28))
+    #expect(key.midX == width - 32)
+    #expect(card.bounds.height == 40)
+    #expect(launch.convert(launch.bounds, to: card).midY == card.bounds.midY)
     for session in [row, low] {
       let anchor = try #require(
         main.sidebarState.sessionAnchors.object(forKey: session.id as NSUUID))
       let frame = anchor.convert(anchor.bounds, to: card)
-      #expect(abs(frame.minX - 6) <= 0.5)
-      #expect(abs(card.bounds.maxX - frame.maxX - 6) <= 0.5)
-      #expect(frame.height == DesignTokens.SidebarGeometry.sessionPillHeight)
+      #expect(abs(frame.minX - 5) <= 0.5)
+      #expect(abs(card.bounds.maxX - frame.maxX - 5) <= 0.5)
+      #expect(frame.height == 52)
+      #expect(anchor.convert(anchor.bounds, to: main.sidebarHost.view).minX == 15)
     }
   }
 

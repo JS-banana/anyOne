@@ -24,6 +24,7 @@ final class SidebarState {
   var subcallNow = Date()
   var lowBalances: [UUID: WorkspaceTitleBarContent.Quota] = [:]
   var canManage = false
+  var launchProject: Int64?
   var companionMotion = true
   var companionStyle = CompanionStyle()
   var wandering = false
@@ -59,6 +60,7 @@ final class SidebarState {
   @ObservationIgnored var onSubcallTick: ((Date) -> Void)?
   @ObservationIgnored weak var companion: CompanionView?
   @ObservationIgnored let sessionAnchors = NSMapTable<NSUUID, NSView>.strongToWeakObjects()
+  @ObservationIgnored let launchAnchors = NSMapTable<NSNumber, NSView>.strongToWeakObjects()
   @ObservationIgnored let projectAnchors = NSMapTable<NSNumber, NSView>.strongToWeakObjects()
   @ObservationIgnored private(set) var subcallTimeRefresh: Timer?
   @ObservationIgnored private var watching:
@@ -201,7 +203,7 @@ struct WorkspaceSidebar: View {
   private func header(width: CGFloat, stage: Stage) -> some View {
     let badges = state.content.activity.badges
     let lane = state.notice.map { CompanionLane($0, content: state.content, width: width) }
-    let inset = SidebarAppearance.inset(for: width)
+    let inset = SidebarAppearance.inset
     let projects = state.content.groups.count
     let sessions = state.content.groups.reduce(0) { $0 + $1.sessions.count }
 
@@ -448,13 +450,14 @@ struct WorkspaceSidebar: View {
 
         ScrollViewReader { scroll in
           ScrollView {
-            VStack(spacing: 9) {
+            VStack(spacing: 10) {
               ForEach(state.content.groups) { group in
                 projectGroup(group, width: geometry.size.width)
                   .id(group.id)
               }
             }
-            .padding(.horizontal, SidebarAppearance.inset(for: geometry.size.width))
+            .padding(.horizontal, SidebarAppearance.inset)
+            .padding(.trailing, 1)
             .padding(.bottom, 12)
           }
           .sidebarFlow(
@@ -563,54 +566,38 @@ struct WorkspaceSidebar: View {
     .disabled(!state.canManage)
   }
 
-  private static func estimatedHeaderNameWidth(_ name: String) -> CGFloat {
-    name.unicodeScalars.reduce(0) { sum, scalar in
-      sum + (scalar.isASCII ? 7.5 : 13.5)
-    }
-  }
-
   private func projectGroup(_ group: WorkspaceSidebarContent.Group, width: CGFloat) -> some View {
     let folderAccent = SidebarAppearance.folderColor(group.id)
     let active = state.content.selectedProjectID == group.id
-    let branch = group.git.isReady ? group.git.branch : nil
-    let cardWidth = width - SidebarAppearance.inset(for: width) * 2
-    let availableForBranch = cardWidth - 158 - Self.estimatedHeaderNameWidth(group.name)
-    let inline =
-      width >= 278 && branch != nil && availableForBranch >= 68
-      && (width >= 320 || (branch?.count ?? 0) <= 16)
     let point = group.collapsed ? BridgePoint(group) : nil
-    let showsGitRow = group.git.isReady || group.git.failed || group.git.refreshing
-    let hasPicked =
-      state.content.selected != nil
-      && state.pickedDirectory.map {
-        $0.project == group.id && $0.root.utf8.elementsEqual(group.root.utf8)
-      } == true
-    let hasCollapsedActivity = point.map { $0.status != .quiet } ?? false
-    let hasBody =
-      hasPicked || hasCollapsedActivity || showsGitRow
-      || (!group.collapsed && !group.sessions.isEmpty)
-
+    let showsGitRow = group.git.failed || (!group.git.isReady && group.git.refreshing)
     return VStack(spacing: 0) {
       VStack(spacing: 0) {
-        ProjectHeaderView(
-          group: group,
-          folderAccent: folderAccent,
+        ProjectHeader(
+          group: group, active: active, narrow: width < 278,
+          launching: state.launchProject == group.id,
           copiedRoot: state.confirmsRootCopy(for: group),
-          active: active,
-          branch: inline ? branch : nil,
-          fullBranch: branch,
-          hasBody: hasBody,
-          canManage: state.canManage,
-          contrast: contrast,
-          pointDetail: point?.detail,
+          canManage: state.canManage, contrast: contrast, pointDetail: point?.detail,
           toggle: {
             withAnimation(MotionTokens.animation(.disclosure, reduceMotion: reduceMotion)) {
               toggleProject(group.id)
             }
           },
-          newTerminal: { newTerminal(group.id) },
+          changes: { openChanges(group.id) },
           newSession: { newSession(group.id) },
-          menu: { projectMenu(group) })
+          registerLaunch: { view in
+            state.launchAnchors.setObject(view, forKey: NSNumber(value: group.id))
+          },
+          menu: { projectMenu(group) }
+        )
+        .background {
+          WorkspaceControlAnchor { view in
+            state.projectAnchors.setObject(view, forKey: NSNumber(value: group.id))
+          }
+          .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 1)
+        .padding(.top, 1)
 
         if state.content.selected != nil, let picked = state.pickedDirectory,
           picked.project == group.id, picked.root.utf8.elementsEqual(group.root.utf8)
@@ -653,7 +640,7 @@ struct WorkspaceSidebar: View {
           WorkspaceGitSummaryRow(
             summary: group.git,
             projectRoot: group.root,
-            branch: inline ? nil : branch,
+            branch: nil,
             showsShortcut: group.sessions.contains { $0.id == state.content.selected },
             hasSessionsBelow: !group.collapsed && !group.sessions.isEmpty
           ) { openChanges(group.id) }
@@ -661,16 +648,8 @@ struct WorkspaceSidebar: View {
           .transition(.opacity)
         }
       }
-      .background {
-        WorkspaceControlAnchor { view in
-          state.projectAnchors.setObject(view, forKey: NSNumber(value: group.id))
-        }
-        .allowsHitTesting(false)
-      }
 
       if !group.collapsed, !group.sessions.isEmpty {
-        let selected = state.content.selected
-        let beforeSelection = group.sessions.prefix { $0.id != selected }.last?.id
         VStack(spacing: 0) {
           ForEach(group.sessions) { session in
             let track: SidebarTrack.State = session.displaced ? .idle : .init(session.status)
@@ -689,31 +668,11 @@ struct WorkspaceSidebar: View {
                 kind: .session, last: session.id == group.sessions.last?.id,
                 state: state.content.selected == session.id ? track : .idle, contrast: contrast)
             }
-            .overlay(alignment: .bottom) {
-              // Selection only surrounds the parent, not its subcalls. Keep a
-              // boundary under the whole group unless the next row is selected.
-              if session.id != group.sessions.last?.id, session.id != beforeSelection,
-                hasSubcalls || session.id != selected
-              {
-                Rectangle()
-                  .fill(DesignTokens.Stroke.hairline.color)
-                  .frame(height: contrast == .increased ? 1 : 0.5)
-                  .padding(
-                    .leading,
-                    hasSubcalls
-                      ? SidebarAppearance.sessionIconInset
-                      : DesignTokens.SidebarGeometry.titleLeading
-                  )
-                  .padding(.trailing, 8)
-                  .allowsHitTesting(false)
-                  .accessibilityHidden(true)
-              }
-            }
           }
         }
         .flowRail(project: group.id)
         .padding(.horizontal, SidebarAppearance.sessionInset)
-        .padding(.bottom, 4)
+        .padding(.vertical, 2)
         .clipped()
         .transition(
           reduceMotion
@@ -723,18 +682,20 @@ struct WorkspaceSidebar: View {
               removal: .opacity))
       }
     }
+    .padding(.bottom, 1)
     .clipShape(SidebarAppearance.projectCard)
     .background {
-      SidebarAppearance.projectCard.fill(DesignTokens.Surface.card.color)
-        .shadow(
-          color: colorScheme == .light && contrast != .increased
-            ? Color.black.opacity(0.05) : .clear,
-          radius: 2, y: 1)
+      SidebarAppearance.projectCard.fill(
+        active ? DesignTokens.Surface.currentProject.color : DesignTokens.Surface.project.color)
     }
     .overlay {
       SidebarAppearance.projectCard.strokeBorder(
-        active ? DesignTokens.Stroke.activeCard.color : DesignTokens.Stroke.hairline.color,
-        lineWidth: contrast == .increased ? (active ? 1.25 : 1) : 0.5)
+        active && contrast != .increased
+          ? folderAccent.opacity(0.32)
+          : active ? DesignTokens.Stroke.activeCard.color : DesignTokens.Stroke.hairline.color,
+        lineWidth: contrast == .increased ? 1.5 : 1
+      )
+      .allowsHitTesting(false)
     }
     .animation(MotionTokens.animation(.disclosure, reduceMotion: reduceMotion), value: showsGitRow)
   }
@@ -744,6 +705,10 @@ struct WorkspaceSidebar: View {
     let path = WorkspaceDirectory.display(group.root)
     Text("项目根  \(path.count > 52 ? "…" + path.suffix(51) : path)").help(path)
     Divider()
+    Button("新建终端", systemImage: "terminal") { newTerminal(group.id) }
+    if group.git.isReady {
+      Button("查看改动", systemImage: "doc.on.doc") { openChanges(group.id) }
+    }
     Button("选择工作目录新建…", systemImage: "folder.badge.plus") {
       manageProject(group, .chooseDirectory)
     }
@@ -803,25 +768,34 @@ struct WorkspaceSidebar: View {
     let hint = state.content.positionHint(for: row.id)
     let low = state.lowBalances[row.id]
     let replaceTime = width < 314 || row.directoryLabel != nil
-    let status =
-      row.displaced
-      ? "已在别处打开" : row.status.unreadResult ? "本轮结束 · 未读" : row.errorDetail ?? row.status.text
     // A fixed timestamp needs no recurring refresh while the sidebar is idle.
     let timestamp = row.lastActive.formatted(date: .abbreviated, time: .shortened)
     return Button {
       selectSession(row.id)
     } label: {
-      HStack(spacing: 8) {
+      HStack(spacing: 10) {
         SidebarAgentMark(agent: row.agent)
-        VStack(alignment: .leading, spacing: 3) {
+          .overlay {
+            if selected {
+              RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(DesignTokens.Semantic.action.color.opacity(0.38), lineWidth: 1)
+            }
+          }
+        VStack(alignment: .leading, spacing: 2) {
           HStack(spacing: 5) {
             HStack(spacing: 4) {
               Text(row.title)
                 .truncationMode(row.agent == "shell" ? .middle : .tail)
-                .font(.system(size: 13, weight: row.unread || selected ? .semibold : .medium))
+                .font(
+                  .system(
+                    size: selected ? 13.3 : 13, weight: selected ? .semibold : .medium
+                  )
+                )
                 .foregroundStyle(
-                  row.hasExited
-                    ? DesignTokens.Text.secondary.color : DesignTokens.Text.primary.color
+                  selected
+                    ? DesignTokens.Text.selected.color
+                    : row.hasExited
+                      ? DesignTokens.Text.secondary.color : DesignTokens.Text.primary.color
                 )
                 .lineLimit(1)
               if let hint { SessionPositionLabel(label: hint.label) }
@@ -846,68 +820,58 @@ struct WorkspaceSidebar: View {
               Text(WorkspacePresentation.localTime(row.lastActive))
                 .monospacedDigit()
                 .help(timestamp)
-                .font(.system(size: 10.5))
+                .font(.system(size: 11, weight: .regular))
+                .frame(minWidth: 32, alignment: .trailing)
                 .foregroundStyle(
-                  selected ? DesignTokens.Text.secondary.color : DesignTokens.Text.tertiary.color
+                  selected
+                    ? DesignTokens.Text.selectedDetail.color : DesignTokens.Text.tertiary.color
                 )
                 .fixedSize()
                 .opacity(showingAction ? 0 : 1)
             }
           }
+          .frame(height: 18)
           HStack(spacing: 5) {
-            let label = row.directoryLabel
-            if row.displaced {
-              Text(status).fixedSize()
-            } else {
-              statusDot(row.status)
-              Text(status)
-                .foregroundStyle(
-                  row.status.running
-                    ? DesignTokens.Semantic.running.color
-                    : row.status.needsInput || row.status.unreadResult || row.status.failed
-                      ? row.status.tone.color : DesignTokens.Text.secondary.color
-                )
-                .fontWeight(.medium)
-                .fixedSize()
-            }
-            if let label, hint != nil || !(row.agent == "shell" && row.directory?.isRoot == true) {
-              Text(verbatim: "· \(label)").lineLimit(1).truncationMode(.middle)
-            } else if let model = row.model, !model.isEmpty {
-              ViewThatFits(in: .horizontal) {
-                Text(verbatim: "· \(model)").lineLimit(1).truncationMode(.middle)
-                  .frame(minWidth: 44, alignment: .leading)
-                Color.clear.frame(width: 0, height: 0)
-              }
-            }
+            sessionDetail(row, selected: selected, width: width, repeated: hint != nil)
+              .lineLimit(1)
             if !replaceTime, let low {
               Spacer(minLength: 0)
               lowBalance(low)
             }
           }
-          .font(.system(size: 11))
-          .foregroundStyle(DesignTokens.Text.secondary.color)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .frame(height: 16)
+          .font(.system(size: 11.5))
+          .foregroundStyle(
+            selected ? DesignTokens.Text.selectedDetail.color : DesignTokens.Text.secondary.color)
         }
       }
       .padding(.leading, SidebarAppearance.sessionIconInset)
-      .padding(.trailing, 8)
+      .padding(.trailing, 10)
       .frame(height: DesignTokens.SidebarGeometry.sessionPillHeight)
       .background {
         if selected {
           SidebarAppearance.row
-            .fill(DesignTokens.Fill.rowSelected.color)
+            .fill(DesignTokens.Fill.currentSession.color)
+            .overlay {
+              SidebarAppearance.row.fill(
+                LinearGradient(
+                  colors: [DesignTokens.Semantic.action.color.opacity(0.085), .clear],
+                  startPoint: .topLeading, endPoint: .bottomTrailing))
+            }
             .overlay {
               SidebarAppearance.row.strokeBorder(
-                DesignTokens.Stroke.selectedRim.color,
-                lineWidth: contrast == .increased ? 1.25 : 0.5)
+                DesignTokens.Semantic.action.color.opacity(contrast == .increased ? 1 : 0.52),
+                lineWidth: contrast == .increased ? 1.5 : 1)
             }
             .overlay(alignment: .leading) {
               Capsule()
-                .fill(DesignTokens.Semantic.accent.color)
+                .fill(DesignTokens.Semantic.action.color)
                 .frame(
                   width: DesignTokens.SidebarGeometry.selectionBarWidth,
                   height: DesignTokens.SidebarGeometry.selectionBarHeight
                 )
-                .padding(.leading, 2)
+                .padding(.leading, 3)
             }
         }
       }
@@ -961,6 +925,48 @@ struct WorkspaceSidebar: View {
     }
   }
 
+  @ViewBuilder
+  private func sessionDetail(
+    _ row: WorkspaceSidebarContent.Row, selected: Bool, width: CGFloat, repeated: Bool
+  ) -> some View {
+    let status = row.status
+    let important = status.needsInput || status.failed || status.unreadResult
+    let shell = row.agent == "shell"
+    if row.displaced {
+      Text("已在别处打开")
+    } else {
+      if !shell || !status.ready { statusDot(status) }
+      if important {
+        Text(status.unreadResult ? "未读" : row.errorDetail ?? status.text)
+          .foregroundStyle(selected ? DesignTokens.Text.selected.color : status.tone.color)
+          .fontWeight(.medium)
+          .layoutPriority(1)
+      } else if status.running {
+        if let model = row.shortModel, width >= 300 || row.directory?.label == nil {
+          Text(verbatim: model).truncationMode(.middle)
+          Text("·")
+        }
+        Text(status.text).layoutPriority(1)
+      } else if status.ready {
+        Text(verbatim: shell ? "Shell" : row.shortModel ?? AgentAppearance.name(row.agent))
+          .truncationMode(.middle)
+      } else {
+        Text(status.text)
+      }
+      if row.unread && !status.unreadResult && !status.needsInput {
+        Image(systemName: "envelope").accessibilityHidden(true)
+      }
+    }
+    if let label = row.directory?.label, !important || repeated || width >= 300 {
+      HStack(spacing: 3) {
+        Image(systemName: "folder").font(.system(size: 10)).accessibilityHidden(true)
+        Text(verbatim: label).truncationMode(.middle)
+      }
+      .font(.system(size: 11))
+      .layoutPriority(repeated ? 1 : 0)
+    }
+  }
+
   private func lowBalance(_ limit: WorkspaceTitleBarContent.Quota) -> some View {
     Text("\(limit.window.rawValue) \(limit.display.value.rawValue) \(limit.displayText)")
       .font(.system(size: 11, weight: .medium).monospacedDigit())
@@ -983,7 +989,7 @@ struct WorkspaceSidebar: View {
     if status.needsInput || status.failed || status.unreadResult {
       let color = status.tone.color
       Image(
-        systemName: status.unreadResult ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
+        systemName: status.unreadResult ? "envelope" : "exclamationmark.circle"
       )
       .font(.system(size: 10, weight: .semibold)).foregroundStyle(color)
       .accessibilityHidden(true)
@@ -992,14 +998,12 @@ struct WorkspaceSidebar: View {
       // identifiable without another clock or scroll observer per session.
       Circle()
         .fill(DesignTokens.Semantic.running.color)
-        .frame(width: 6.5, height: 6.5)
-        .frame(width: 10, height: 10)
-        .background(DesignTokens.Semantic.running.color.opacity(0.12), in: Circle())
+        .frame(width: 6, height: 6)
         .accessibilityHidden(true)
     } else {
-      let color = status.ready ? DesignTokens.Text.secondary.color : status.tone.color
+      let color = status.ready ? DesignTokens.Semantic.success.color : status.tone.color
       Circle()
-        .fill(status.hollow || status.ready ? .clear : color)
+        .fill(status.hollow ? .clear : color)
         .strokeBorder(color, lineWidth: 1.1)
         .frame(width: 6.5, height: 6.5)
         .accessibilityHidden(true)
@@ -1079,172 +1083,5 @@ private struct SessionActions<Label: View>: View {
           hovering = inside
         }
       }
-  }
-}
-
-/// Self-contained project card header with quiet-at-rest actions that reveal smoothly
-/// on hover or keyboard focus without shifting the project title or branch pill.
-private struct ProjectHeaderView<MenuContent: View>: View {
-  enum ActionFocus { case terminal, newSession }
-  let group: WorkspaceSidebarContent.Group
-  let folderAccent: Color
-  let copiedRoot: Bool
-  let active: Bool
-  let branch: String?
-  let fullBranch: String?
-  let hasBody: Bool
-  let canManage: Bool
-  let contrast: ColorSchemeContrast
-  let pointDetail: String?
-  let toggle: () -> Void
-  let newTerminal: () -> Void
-  let newSession: () -> Void
-  @ViewBuilder let menu: () -> MenuContent
-
-  @State private var hoveringHeader = false
-  @State private var hoveringMenu = false
-  @FocusState private var focusedAction: ActionFocus?
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  var body: some View {
-    let revealed = hoveringHeader || hoveringMenu || focusedAction != nil || contrast == .increased
-    let secondaryAlpha = revealed ? 1 : SidebarAppearance.actionOpacity(active: active)
-    let launchAlpha: Double = revealed ? 1 : (active ? 0.92 : 0.80)
-    let launchTint = active ? DesignTokens.Text.accent.color : DesignTokens.Text.secondary.color
-
-    HStack(spacing: 2) {
-      Button(action: toggle) {
-        HStack(spacing: 6) {
-          Image(systemName: "chevron.right")
-            .font(.system(size: 9.5, weight: .semibold))
-            .rotationEffect(.degrees(group.collapsed ? 0 : 90))
-            .animation(
-              MotionTokens.animation(.disclosure, reduceMotion: reduceMotion),
-              value: group.collapsed
-            )
-            .frame(width: 12)
-            .foregroundStyle(DesignTokens.Text.tertiary.color)
-            .opacity(group.sessions.isEmpty && !hasBody ? 0.3 : 1)
-          Image(systemName: copiedRoot ? "checkmark.circle.fill" : "folder")
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(copiedRoot ? DesignTokens.Semantic.success.color : folderAccent)
-            .frame(width: 14)
-          Text(group.name)
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(DesignTokens.Text.primary.color)
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .layoutPriority(2)
-          if let branch {
-            HStack(spacing: 4) {
-              GitBranchIcon(size: 10)
-                .foregroundStyle(DesignTokens.Semantic.gitBranch.color)
-              Text(branch)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(DesignTokens.Text.secondary.color)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            }
-            .padding(.horizontal, 5)
-            .frame(height: 19)
-            .background(
-              DesignTokens.Fill.chip.color,
-              in: RoundedRectangle(cornerRadius: DesignTokens.Radius.chip, style: .continuous)
-            )
-            .help(
-              [group.git.worktree.map(WorkspaceDirectory.display), branch]
-                .compactMap { $0 }.joined(separator: " · "))
-          }
-          Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: SidebarAppearance.projectHeader)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
-      .accessibilityLabel(group.name)
-      .accessibilityValue(
-        [
-          group.collapsed ? "已折叠" : "已展开", group.git.scope(in: group.root),
-          fullBranch.map { "分支 \($0)" },
-          pointDetail, copiedRoot ? "已拷贝项目根路径" : WorkspaceDirectory.display(group.root),
-        ]
-        .compactMap { $0 }.joined(separator: "，")
-      )
-      .help(
-        copiedRoot
-          ? "已拷贝项目根路径"
-          : [group.name, fullBranch, WorkspaceDirectory.display(group.root)].compactMap { $0 }
-            .joined(separator: "\n"))
-
-      HStack(spacing: 3) {
-        Button(action: newTerminal) {
-          ShellActionIcon(size: 12)
-            .frame(width: 24, height: 24)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.chip))
-        .focusable(interactions: .activate)
-        .focused($focusedAction, equals: .terminal)
-        .foregroundStyle(launchTint)
-        .opacity(launchAlpha)
-        .accessibilityLabel("在\(group.name)新建终端")
-        .help(active ? "在\(group.name)打开登录 Shell（⌘T）" : "在\(group.name)打开登录 Shell")
-
-        Button(action: newSession) {
-          Image(systemName: "plus")
-            .font(.system(size: 12, weight: .medium))
-            .frame(width: 24, height: 24)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.chip))
-        .focusable(interactions: .activate)
-        .focused($focusedAction, equals: .newSession)
-        .foregroundStyle(launchTint)
-        .opacity(launchAlpha)
-        .accessibilityLabel("在\(group.name)新建会话")
-        .help("选择 Agent 或终端（按住 ⌥ 选择工作目录）")
-
-        Menu {
-          menu()
-        } label: {
-          Image(systemName: "ellipsis")
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(DesignTokens.Text.secondary.color)
-            .frame(width: 24, height: 24)
-            .background(
-              hoveringMenu ? DesignTokens.Fill.rowHover.color : .clear,
-              in: RoundedRectangle(cornerRadius: DesignTokens.Radius.chip, style: .continuous)
-            )
-            .contentShape(Rectangle())
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .frame(width: 24, height: 24)
-        .opacity(secondaryAlpha)
-        .onHover { hoveringMenu = $0 }
-        .accessibilityLabel("管理项目 \(group.name)")
-        .help("管理项目 \(group.name)")
-      }
-      .animation(MotionTokens.animation(.hover, reduceMotion: reduceMotion), value: revealed)
-    }
-    .padding(.leading, 8)
-    .padding(.trailing, 5)
-    .background(
-      active
-        ? DesignTokens.Surface.cardHeaderActive.color
-        : DesignTokens.Surface.cardHeader.color
-    )
-    .overlay(alignment: .bottom) {
-      if hasBody {
-        Rectangle()
-          .fill(DesignTokens.Stroke.subtle.color)
-          .frame(height: 0.5)
-          .accessibilityHidden(true)
-      }
-    }
-    .onHover { hoveringHeader = $0 }
-    .contextMenu { menu() }
-    .disabled(!canManage)
   }
 }
