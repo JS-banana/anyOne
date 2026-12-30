@@ -74,7 +74,7 @@ struct LaunchOptionsView: View {
       .padding(.top, 4)
       .padding(.bottom, compact ? 9 : 14)
     }
-    .background(DesignTokens.Fill.rowHover.color.opacity(0.45))
+    .background(DesignTokens.Surface.launcherTint.color.opacity(0.04))
     .contentShape(Rectangle())
     .onContinuousHover(coordinateSpace: .named("launch")) { phase in
       if case .active(let point) = phase { state.track(.options, at: point) }
@@ -166,7 +166,8 @@ struct LaunchOptionsView: View {
           .padding(.horizontal, compact ? 6 : 10)
           .frame(height: compact ? 25 : models.count > 3 ? 29 : 37)
           .background(
-            matches ? DesignTokens.Fill.chip.color : .clear, in: RoundedRectangle(cornerRadius: 8)
+            matches ? DesignTokens.Semantic.action.color.opacity(0.09) : .clear,
+            in: RoundedRectangle(cornerRadius: 8)
           )
           .contentShape(Rectangle())
         }

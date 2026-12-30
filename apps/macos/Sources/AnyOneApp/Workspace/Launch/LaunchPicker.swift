@@ -4,6 +4,7 @@ struct LaunchPicker: View {
   @Bindable var state: LaunchPickerState
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.colorSchemeContrast) private var contrast
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
   private var layout: LaunchPickerLayout { state.layout }
   private let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
 
@@ -33,7 +34,14 @@ struct LaunchPicker: View {
     }
     .frame(width: size.width, height: size.height, alignment: .topLeading)
     .foregroundStyle(DesignTokens.Text.primary.color)
-    .background(DesignTokens.Surface.elevated.color)
+    .background {
+      DesignTokens.Surface.elevated.color
+      if !reduceTransparency && Theme.contrast(contrast) != .increased {
+        LinearGradient(
+          colors: [DesignTokens.Surface.launcherTint.color.opacity(0.08), .clear],
+          startPoint: .topLeading, endPoint: UnitPoint(x: 0.82, y: 0.82))
+      }
+    }
     .clipShape(shape)
     .overlay {
       shape.strokeBorder(

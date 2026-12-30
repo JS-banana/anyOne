@@ -44,8 +44,17 @@ struct MotionTokensTests {
       for high in [true, false] {
         func value(_ tone: DesignTokens.Tone) -> UInt32 { color(tone, dark: dark, high: high) }
         let icon = value(DesignTokens.Semantic.action)
+        #expect(contrastRatio(value(DesignTokens.Text.onAccent), icon) >= 4.5)
+        let overlay = value(DesignTokens.Surface.elevated)
+        let tint = value(DesignTokens.Surface.launcherTint)
+        for alpha in [0.0, 0.08] {
+          let surface = blend(tint, over: overlay, alpha: alpha)
+          let options = blend(tint, over: surface, alpha: 0.04)
+          #expect(contrastRatio(value(DesignTokens.Text.secondary), options) >= 4.5)
+          #expect(contrastRatio(icon, blend(icon, over: options, alpha: 0.09)) >= 4.5)
+        }
         for base in [DesignTokens.Surface.cardHeaderActive, DesignTokens.Surface.cardHeader] {
-          for opacity in [0.0, 0.07, 0.16, 0.24] {
+          for opacity in [0.0, 0.07, 0.12, 0.16, 0.24, 0.27] {
             let bg = blend(icon, over: value(base), alpha: opacity)
             #expect(contrastRatio(icon, bg) >= 3)
           }

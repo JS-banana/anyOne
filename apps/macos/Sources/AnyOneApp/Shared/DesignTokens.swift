@@ -85,6 +85,7 @@ enum DesignTokens {
     static let project = Tone(0x26283c, 0xf3f6fb, darkHC: 0x171a24, lightHC: 0xffffff)
     static let currentProject = Tone(0x292d41, 0xe9edf4, darkHC: 0x1f283d, lightHC: 0xe6eefc)
     static let elevated = Tone(0x2b2e43, 0xfafbff, darkHC: 0x191c27, lightHC: 0xffffff)
+    static let launcherTint = Tone(0x8ea5e8, 0x6885b8, darkHC: 0x191c27, lightHC: 0xffffff)
     static let elevatedSide = Tone(0x222436, 0xeef1f6, darkHC: 0x12141c, lightHC: 0xeceef2)
     static let settingsBody = Tone(0x24273a, 0xf6f7fb, darkHC: 0x10131c, lightHC: 0xf4f5f8)
     static let settingsGroup = Tone(0x2e3144, 0xffffff, darkHC: 0x222637, lightHC: 0xffffff)

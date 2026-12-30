@@ -259,19 +259,28 @@ private struct ProjectLaunchStyle: ButtonStyle {
     let pressed = enabled && configuration.isPressed
     let highlighted = enabled && (hovering || focused || pressed)
     let action = DesignTokens.Semantic.action.color
+    let emphasized = open || highlighted
     let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
     return configuration.label
       .foregroundStyle(
-        open
+        emphasized
           ? DesignTokens.Text.onAccent.color
-          : other && !highlighted ? DesignTokens.Text.secondary.color : action
+          : other ? DesignTokens.Text.secondary.color : action
       )
       .background {
-        shape.fill(
-          action.opacity(open ? 1 : highlighted ? 0.24 : current ? 0.16 : other ? 0 : 0.07))
+        if emphasized {
+          shape.fill(action)
+        } else if current && !highContrast {
+          shape.fill(
+            LinearGradient(
+              colors: [action.opacity(0.27), action.opacity(0.12)],
+              startPoint: .topLeading, endPoint: .bottomTrailing))
+        } else {
+          shape.fill(action.opacity(current ? 0.16 : other ? 0 : 0.07))
+        }
         shape.strokeBorder(
           action.opacity(
-            highContrast || focused ? 1 : highlighted ? 0.75 : current ? 0.44 : other ? 0 : 0.23),
+            highContrast || emphasized ? 1 : current ? 0.46 : other ? 0 : 0.23),
           lineWidth: focused ? 2 : 1)
       }
       .opacity(enabled ? 1 : 0.45)

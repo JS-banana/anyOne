@@ -18,7 +18,7 @@ struct WorkspaceBackdrop: View {
         DesignTokens.Surface.toolbar.color
         if !flat {
           LinearGradient(
-            colors: [DesignTokens.Semantic.action.color.opacity(0.04), .clear],
+            colors: [DesignTokens.Semantic.action.color.opacity(0.01), .clear],
             startPoint: .topLeading, endPoint: .bottomTrailing)
         }
       case .sidebar:
