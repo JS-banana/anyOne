@@ -8,6 +8,27 @@ enum WorkspaceScenes {
   static let now = Date(timeIntervalSince1970: 1_800_000_480)
   static let root = "/Code/anyOne"
 
+  static var history: [WorkspaceHistoryRow] {
+    let entries: [(String, String, String?, TimeInterval)] = [
+      ("检查工作区切换逻辑", "codex", "GPT-6", 1320),
+      ("梳理工作树范围与目录校验", "claude", "Opus", 3800),
+      ("优化侧栏图标和提示", "agy", "Gemini Neon", 86_400),
+      ("本地调试", "shell", nil, 88_800),
+      ("验证登录回调", "codex", "GPT-6", 90_000),
+    ]
+    return entries.enumerated().map { index, entry in
+      let name = index == 4 ? "shenfo-atlas" : "anyOne"
+      let archived = now.addingTimeInterval(-entry.3)
+      return WorkspaceHistoryRow(
+        id: UUID(uuidString: String(format: "00000000-0000-4000-8001-%012d", index))!,
+        projectID: index == 4 ? 2 : 1, projectName: name, agent: entry.1, title: entry.0,
+        model: entry.2, effort: entry.2 == nil ? nil : "High",
+        createdAt: archived.addingTimeInterval(-3600), archivedAt: archived,
+        cwd: index == 0 ? "/Code/anyOne-wt/focus" : "/Code/" + name,
+        recovery: entry.2 == nil ? .shell : .resume)
+    }
+  }
+
   static func snapshot(busy: Bool) -> WorkspaceSnapshot {
     let folders: [(String, String?)] = [
       ("anyOne", busy ? "fix/focus" : "main"), ("shenfo-atlas", "main"),

@@ -725,7 +725,21 @@ struct UISnapshot: Sendable {
         guard let png = main.snapshotPNG() else { throw Failure.window }
         result.append((name, png))
       }
-      if !busy {
+      if busy {
+        main.setSidebarPreferences(
+          .init(width: 308, quotas: .init(style: .ring), collapsed: collapsed), persist: false)
+        guard
+          let archive = main.snapshotHistoryPNG(WorkspaceScenes.history, now: WorkspaceScenes.now)
+        else { throw Failure.window }
+        result.append(("history-project", archive))
+        main.showSnapshot(
+          snapshot, selected: snapshot.focused, collapsed: collapsed, now: WorkspaceScenes.now,
+          preview: nil, find: ("焦点", 3, 3))
+        main.setSidebarPreferences(
+          .init(width: 308, quotas: .init(style: .ring), collapsed: collapsed), persist: false)
+        guard let find = main.snapshotPNG() else { throw Failure.window }
+        result.append(("search", find))
+      } else {
         for (index, kind) in [(0, "codex"), (1, "agy")] {
           let project = snapshot.projects[index]
           guard

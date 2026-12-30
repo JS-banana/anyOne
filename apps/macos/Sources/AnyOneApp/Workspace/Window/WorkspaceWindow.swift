@@ -146,7 +146,7 @@ class WorkspaceWindow: NSWindow {
       handleShortcut?(action) == true
     {
       if action == .activity || action == .returnFromActivity || action == .close
-        || action == .companion
+        || action == .companion || action == .history || action == .choosePreset || action == .find
       {
         holdPopoverKey(event.keyCode)
       }

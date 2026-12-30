@@ -469,7 +469,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  @objc private func showProfileSettings() { presentSettings(.lastPage) }
+  @objc private func showProfileSettings() { mainWindow?.openSettings(.lastPage) }
 
   private func presentSettings(_ destination: SettingsDestination) {
     guard !terminating, let workspace else { return }

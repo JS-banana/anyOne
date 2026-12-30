@@ -152,6 +152,12 @@ struct WorkspaceSetupTests {
       let filtered = try #require(panel(WorkspaceActivityPopover.self, in: main))
       #expect(filtered.filter == .working)
       let revision = main.selectionRevision
+      let left = try key(123, "\u{f702}", windowNumber: native.windowNumber)
+      let right = try key(124, "\u{f703}", windowNumber: native.windowNumber)
+      let enter = try key(36, "\r", windowNumber: native.windowNumber)
+      #expect(filtered.handle(left))
+      #expect(filtered.filter == .waiting && filtered.item(session.id) == nil)
+      #expect(filtered.handle(enter) && main.selectionRevision == revision)
       main.updateWorkspace(
         .make(
           projects: [git],
@@ -160,10 +166,15 @@ struct WorkspaceSetupTests {
               id: session.id, projectID: git.id, cwd: git.root,
               lifecycle: AnyoneWaitingPermission.rawValue)
           ], focused: session.id, appActive: true))
+      #expect(filtered.handle(right))
+      #expect(filtered.filter == .working && filtered.item(session.id) == nil)
       filtered.onVisit(session.id)
       #expect(main.selectionRevision == revision)
       #expect(panel(WorkspaceActivityPopover.self, in: main) === filtered)
       main.updateWorkspace(snapshot)
+      #expect(filtered.handle(left) && filtered.handle(right))
+      #expect(filtered.item(session.id) == nil && filtered.handle(enter))
+      #expect(main.selectionRevision == revision)
       sidebar.rootView.openActivity(.working)
       #expect(panel(WorkspaceActivityPopover.self, in: main) == nil)
       #expect(main.selection == session.id)

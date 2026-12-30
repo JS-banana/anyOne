@@ -44,11 +44,15 @@ extension WorkspaceSidebarContent {
 }
 
 struct WorkspaceActivityView: View {
-  let filter: WorkspaceSidebarContent.Activity.Kind?
+  typealias Kind = WorkspaceSidebarContent.Activity.Kind
+  static let filters: [Kind?] = [nil, .waiting, .working, .completed]
+  static let size = CGSize(width: 398, height: 396)
+  let filter: Kind?
+  var changeFilter: (Kind?) -> Void = { _ in }
   private(set) var items: [WorkspaceActivityItem]
   private(set) var cursor: UUID?
   private(set) var current: UUID?
-  var visit: (UUID) -> Void = { _ in }
+  var visit: (Kind?, WorkspaceActivityItem) -> Void = { _, _ in }
   var close: () -> Void = {}
 
   init(_ content: WorkspaceSidebarContent, filter: WorkspaceSidebarContent.Activity.Kind? = nil) {
@@ -83,48 +87,84 @@ struct WorkspaceActivityView: View {
 
   var body: some View {
     let rowShape = RoundedRectangle(cornerRadius: DesignTokens.Radius.row, style: .continuous)
-    return VStack(alignment: .leading, spacing: 8) {
+    let active = items.first { $0.id == cursor && $0.available }
+    return VStack(alignment: .leading, spacing: 0) {
       HStack {
-        Text(filter?.rawValue ?? "活动会话")
-          .font(.system(size: 13.5, weight: .semibold))
+        Text("活动会话")
+          .font(.system(size: 15, weight: .semibold))
           .foregroundStyle(DesignTokens.Text.primary.color)
           .accessibilityAddTraits(.isHeader)
         Spacer()
-        if items.contains(where: { !$0.available }) {
-          Text("重新打开可刷新")
-            .font(.system(size: 11))
-            .foregroundStyle(DesignTokens.Text.secondary.color)
+        Button(action: close) {
+          Image(systemName: "xmark").frame(width: 26, height: 26).contentShape(Rectangle())
+        }
+        .buttonStyle(SidebarRowStyle(radius: 6))
+        .help("关闭活动会话（Esc）").accessibilityLabel("关闭活动会话")
+      }
+      .padding(.horizontal, 18).frame(height: 48)
+
+      HStack(spacing: 2) {
+        ForEach(Self.filters, id: \.self) { kind in
+          Button {
+            changeFilter(kind)
+          } label: {
+            Text(kind?.rawValue ?? "全部")
+              .font(.system(size: 12, weight: filter == kind ? .semibold : .regular))
+              .foregroundStyle(
+                filter == kind
+                  ? DesignTokens.Text.selected.color : DesignTokens.Text.secondary.color
+              )
+              .frame(maxWidth: .infinity, minHeight: 26)
+              .background(
+                filter == kind ? DesignTokens.Fill.currentSession.color : .clear,
+                in: RoundedRectangle(cornerRadius: 6)
+              )
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(SidebarRowStyle(radius: 6))
+          .accessibilityAddTraits(filter == kind ? .isSelected : [])
         }
       }
-      .padding(.horizontal, 6)
+      .padding(2).background(
+        DesignTokens.Fill.rowHover.color, in: RoundedRectangle(cornerRadius: 8)
+      )
+      .padding(.horizontal, 15).padding(.bottom, 9)
       if items.isEmpty {
-        Text("暂无活动")
-          .font(.system(size: 12))
+        Text(filter.map { "暂无\($0.rawValue)的会话" } ?? "暂无活动")
+          .font(.system(size: 13))
           .foregroundStyle(DesignTokens.Text.secondary.color)
-          .padding(.horizontal, 6).frame(height: 48)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         ScrollViewReader { scroll in
           ScrollView {
             LazyVStack(spacing: 0) {
               ForEach(items) { item in
                 Button {
-                  visit(item.id)
+                  visit(filter, item)
                 } label: {
                   HStack(spacing: 9) {
                     SidebarAgentMark(agent: item.agent)
                     VStack(alignment: .leading, spacing: 3.5) {
                       Text(item.title)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(DesignTokens.Text.primary.color)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(
+                          cursor == item.id
+                            ? DesignTokens.Text.selected.color : DesignTokens.Text.primary.color)
                       HStack(spacing: 6) {
                         Text(item.project)
-                          .foregroundStyle(DesignTokens.Text.secondary.color)
+                          .foregroundStyle(
+                            cursor == item.id
+                              ? DesignTokens.Text.selectedDetail.color
+                              : DesignTokens.Text.secondary.color
+                          )
                           .truncationMode(.middle)
                         Text(item.label)
                           .foregroundStyle(
                             item.available
-                              ? (item.error
-                                ? DesignTokens.Semantic.error : item.kind.tint).color
+                              ? cursor == item.id
+                                ? DesignTokens.Text.selected.color
+                                : (item.error
+                                  ? DesignTokens.Semantic.error : item.kind.tint).color
                               : DesignTokens.Text.tertiary.color
                           )
                           .layoutPriority(1)
@@ -141,12 +181,12 @@ struct WorkspaceActivityView: View {
                   }
                   .padding(.leading, 10)
                   .padding(.trailing, 8)
-                  .frame(height: 48)
+                  .frame(height: 52)
                   .contentShape(Rectangle())
                   .background {
                     if cursor == item.id {
                       rowShape
-                        .fill(DesignTokens.Fill.rowSelected.color)
+                        .fill(DesignTokens.Fill.currentSession.color)
                         .overlay(
                           rowShape.strokeBorder(
                             DesignTokens.Stroke.selectedRim.color, lineWidth: 0.5)
@@ -176,13 +216,29 @@ struct WorkspaceActivityView: View {
               }
             }
           }
-          .frame(height: CGFloat(min(items.count, 6)) * 48)
           .onChange(of: cursor, initial: true) { if let cursor { scroll.scrollTo(cursor) } }
         }
+        .padding(.horizontal, 9)
       }
+      HStack {
+        Text(items.contains(where: { !$0.available }) ? "活动已变化，重新打开可刷新" : "← → 筛选　↑ ↓ 选择")
+          .font(.system(size: 11.5)).foregroundStyle(DesignTokens.Text.secondary.color)
+        Spacer()
+        Button {
+          if let active { visit(filter, active) }
+        } label: {
+          Label("定位会话", systemImage: "return")
+            .font(.system(size: 12, weight: .semibold)).padding(.horizontal, 11)
+            .frame(height: 29).contentShape(Rectangle())
+        }
+        .buttonStyle(ProminentActionStyle()).disabled(active == nil)
+      }
+      .padding(.horizontal, 16)
+      .frame(height: 49)
+      .background(DesignTokens.Fill.rowHover.color)
     }
-    .padding(10)
-    .frame(width: 336)
+    .foregroundStyle(DesignTokens.Text.primary.color)
+    .frame(width: Self.size.width, height: Self.size.height)
     .background(DesignTokens.Surface.elevated.color)
   }
 }
@@ -191,6 +247,7 @@ struct WorkspaceActivityView: View {
 final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate, WorkspacePanel {
   private let popover = NSPopover()
   private let hosting: ActivityHostingView
+  private var lists: [WorkspaceActivityView.Kind?: WorkspaceActivityView] = [:]
   var filter: WorkspaceSidebarContent.Activity.Kind? { hosting.rootView.filter }
   var onDismiss: () -> Void = {}
   var onVisit: (UUID) -> Void = { _ in }
@@ -202,9 +259,15 @@ final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate, WorkspacePane
     hosting = ActivityHostingView(rootView: WorkspaceActivityView(content, filter: filter))
     super.init()
     hosting.owner = owner
-    hosting.rootView.visit = { [weak self] id in
-      guard let self, item(id) != nil else { return }
-      onVisit(id)
+    for kind in WorkspaceActivityView.filters {
+      lists[kind] = WorkspaceActivityView(content, filter: kind)
+    }
+    hosting.rootView.changeFilter = { [weak self] kind in self?.filterBy(kind) }
+    hosting.rootView.visit = { [weak self] kind, displayed in
+      guard let self, kind == self.filter, item(displayed.id)?.target == displayed.target else {
+        return
+      }
+      onVisit(displayed.id)
     }
     hosting.rootView.close = { [weak self] in self?.close() }
     let controller = NSViewController()
@@ -219,12 +282,26 @@ final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate, WorkspacePane
     hosting.rootView.items.first { $0.id == id && $0.available }
   }
 
+  func filterBy(_ kind: WorkspaceActivityView.Kind?) {
+    guard kind != filter, var next = lists[kind] else { return }
+    let previous = hosting.rootView
+    lists[previous.filter] = previous
+    next.visit = previous.visit
+    next.close = previous.close
+    next.changeFilter = previous.changeFilter
+    hosting.rootView = next
+  }
+
   func receive(_ content: WorkspaceSidebarContent) {
-    var next = hosting.rootView
-    next.receive(content.activityItems(in: next.filter), selected: content.selected)
-    guard next.items != hosting.rootView.items || next.current != hosting.rootView.current else {
-      return
+    // Pin membership separately for every tab. A disappearing target cannot
+    // be resurrected by leaving its tab and returning after another dispatch.
+    lists[filter] = hosting.rootView
+    for kind in WorkspaceActivityView.filters {
+      lists[kind]?.receive(content.activityItems(in: kind), selected: content.selected)
     }
+    guard let next = lists[filter],
+      next.items != hosting.rootView.items || next.current != hosting.rootView.current
+    else { return }
     hosting.rootView = next
   }
 
@@ -233,7 +310,8 @@ final class WorkspaceActivityPopover: NSObject, NSPopoverDelegate, WorkspacePane
     // Return cannot land in the terminal.
     popover.contentSize = hosting.fittingSize
     popover.show(
-      relativeTo: anchor.convert(anchor.bounds, to: host), of: host, preferredEdge: .minY)
+      relativeTo: anchor.convert(anchor.bounds, to: host), of: host,
+      preferredEdge: host.bounds.height > 100 ? .maxY : .minY)
   }
 
   func handle(_ event: NSEvent) -> Bool { hosting.handle(event) }
@@ -258,16 +336,26 @@ private final class ActivityHostingView: NSHostingView<WorkspaceActivityView> {
       event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
     else { return false }
     switch event.keyCode {
+    case 123, 124:
+      owner?.holdPopoverKey(event.keyCode)
+      let order = WorkspaceActivityView.filters
+      if !event.isARepeat, let index = order.firstIndex(of: rootView.filter) {
+        let next = (index + (event.keyCode == 123 ? -1 : 1) + order.count) % order.count
+        rootView.changeFilter(order[next])
+      }
     case 125, 126:
+      let filter = rootView.filter
       let step = event.keyCode == 125 ? 1 : -1
       owner?.holdPopoverKey(event.keyCode) { [weak self] in
-        guard let self, window?.isVisible == true else { return }
+        guard let self, rootView.filter == filter, window?.isVisible == true else { return }
         rootView.move(by: step)
       }
       rootView.move(by: step)
     case 36, 76:
       owner?.holdPopoverKey(event.keyCode)
-      if !event.isARepeat, let id = rootView.cursor { rootView.visit(id) }
+      if !event.isARepeat, let active = rootView.items.first(where: { $0.id == rootView.cursor }) {
+        rootView.visit(rootView.filter, active)
+      }
     case 53:
       owner?.holdPopoverKey(event.keyCode)
       rootView.close()

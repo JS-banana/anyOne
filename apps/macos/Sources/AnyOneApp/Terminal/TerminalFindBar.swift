@@ -4,7 +4,7 @@ import CAnyoneCore
 /// The editor floats over the viewport. Opening it never resizes the PTY.
 @MainActor
 final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
-  let field = NSSearchField()
+  let field = WorkspaceSearchField()
   let count = NSTextField(labelWithString: "")
   var onDismiss: () -> Void = {}
   var onPlacement: (Bool) -> Void = { _ in }
@@ -34,10 +34,9 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
     field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     field.setContentHuggingPriority(.defaultLow, for: .horizontal)
     field.maximumNumberOfLines = 1
-    field.font = .systemFont(ofSize: 13)
-    field.focusRingType = .default
-    count.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-    count.textColor = .secondaryLabelColor
+    field.heightAnchor.constraint(equalToConstant: 30).isActive = true
+    count.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+    count.textColor = DesignTokens.Text.secondary.native
     count.alignment = .center
     count.lineBreakMode = .byTruncatingMiddle
     count.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)

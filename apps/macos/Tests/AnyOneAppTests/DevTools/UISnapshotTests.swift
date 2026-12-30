@@ -28,7 +28,7 @@ struct UISnapshotTests {
 
     for name in [
       "workspace-menu.png", "workspace-hover.png", "workspace-edited.png",
-      "workspace-second-hover.png",
+      "workspace-second-hover.png", "workspace-search.png", "workspace-history-project.png",
       "workspace-idle.png", "workspace-busy.png", "workspace-busy-narrow.png",
       "workspace-busy-wide.png", "workspace-launch-project.png",
       "workspace.png", "workspace-empty.png", "workspace-empty-compact.png",
@@ -107,12 +107,10 @@ struct UISnapshotTests {
         #expect(image.width == 306 * 2 && (336...800).contains(image.height))
         continue
       }
-      if name == "workspace-activity.png" || name == "workspace-activity-stale.png" {
-        #expect(image.width == 336 * 2 && (480...680).contains(image.height))
-        continue
-      }
-      if name == "workspace-activity-empty.png" {
-        #expect(image.width == 336 * 2 && (160...215).contains(image.height))
+      if ["workspace-activity.png", "workspace-activity-stale.png", "workspace-activity-empty.png"]
+        .contains(name)
+      {
+        #expect(image.width == 398 * 2 && image.height == 396 * 2)
         continue
       }
       if ["workspace-sidebar-499.png", "workspace-sidebar-500.png"].contains(name) {

@@ -134,8 +134,48 @@ struct WorkspaceHistoryTests {
     let height = content.contentSize.height
     state.setReopenError(WorkspaceError(status: AnyoneDaemonUpdating.rawValue))
     #expect(state.reopenError == "正在更新守护进程")
-    #expect(state.selected == second.id && content.contentSize.height > height)
+    #expect(state.selected == second.id && content.contentSize.height == height)
     #expect(content.handle(try key(53)) && closed)
+  }
+
+  @Test func searchReplacementAndErrorsKeepTheOriginalPanelAndRejectStaleConfirmation() throws {
+    let state = WorkspaceHistoryState()
+    let content = WorkspaceHistoryContent(state: state)
+    content.layoutSubtreeIfNeeded()
+    let field = content.searchField.frame
+    let rows = [row(1, title: "同名"), row(2, title: "同名")]
+    state.receive(rows)
+    var requests = [WorkspaceRuntime.Completion]()
+    state.onQuery = { _, reply in requests.append(reply) }
+    var opened = [UUID]()
+    state.onOpen = { opened.append($0) }
+    state.search("")
+    #expect(!state.canConfirm)
+    state.open(rows[0].id)
+    #expect(try state.handle(key(36)) && opened.isEmpty)
+    state.search("a")
+    state.search("")
+    requests[1](.success(.history([rows[1]])))
+    requests[0](.success(.history(rows)))
+    #expect(state.rows.isEmpty && !state.canConfirm && opened.isEmpty)
+    requests[2](.success(.history(rows)))
+    #expect(state.canConfirm)
+    state.opening = true
+    state.open(rows[0].id)
+    #expect(opened.isEmpty && !state.canConfirm)
+    state.opening = false
+    let revision = state.filterRevision
+    state.select(rows[1].id)
+    state.select(rows[0].id)
+    #expect(state.filterRevision != revision)
+    state.setReopenError(.stopped)
+    content.layoutSubtreeIfNeeded()
+    #expect(
+      content.searchField.frame == field && content.contentSize == NSSize(width: 540, height: 508))
+    state.search("b")
+    state.dismiss()
+    requests[3](.success(.history(rows)))
+    #expect(!state.canConfirm && state.rows.isEmpty)
   }
 
   @Test func anUntitledAgentKeepsItsDisplayedStartTimeAcrossTheHistoryBridge() {
