@@ -32,11 +32,11 @@ anyOne/
 │   │   ├── Workspace/Window/     # 主窗口、顶栏、终端面板、欢迎页、结束页、快捷键
 │   │   ├── Workspace/Sidebar/    # 侧栏、连线与信号、子调用行
 │   │   ├── Workspace/Panels/     # 历史、改动、活动、额度等弹层，单文件预览与 Diff、子调用抽屉与时间线
-│   │   ├── Workspace/Launch/     # 启动选择器
+│   │   ├── Workspace/Launch/     # 项目启动选择器、预设草稿、悬停与键盘导航
 │   │   ├── Workspace/Model/      # 工作区快照、运行时桥、展示判定
 │   │   ├── Companion/            # 小卷像素舞台、项目引导、提示与「此刻」面板
 │   │   ├── Settings/             # 设置窗口各页、伙伴外观与启动预设表单
-│   │   ├── Shared/               # 主题与 Agent 外观
+│   │   ├── Shared/               # 主题、Agent 外观、搜索框、按钮与动效
 │   │   ├── DevTools/             # --snapshot-ui、--render-fixture 离屏出图
 │   │   └── Marks.xcassets/       # 应用与 Agent 图标（打包脚本引用此路径）
 │   └── Tests/AnyOneAppTests/     # 与 Sources 同名分组；TestSupport/ 是测试辅助
