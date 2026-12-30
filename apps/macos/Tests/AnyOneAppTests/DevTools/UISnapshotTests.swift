@@ -27,6 +27,8 @@ struct UISnapshotTests {
     try #require(process.terminationStatus == EXIT_SUCCESS)
 
     for name in [
+      "workspace-menu.png", "workspace-hover.png", "workspace-edited.png",
+      "workspace-second-hover.png",
       "workspace-idle.png", "workspace-busy.png", "workspace-busy-narrow.png",
       "workspace-busy-wide.png", "workspace-launch-project.png",
       "workspace.png", "workspace-empty.png", "workspace-empty-compact.png",
@@ -123,20 +125,15 @@ struct UISnapshotTests {
         continue
       }
       if name.hasPrefix("workspace-launch") {
-        #expect(image.width == 332 * 2)
-        let points =
-          switch name {
-          case "workspace-launch-empty.png": 110...155
-          // The unavailable-tool warning can wrap to a second line with different system fonts.
-          case "workspace-launch-missing.png", "workspace-launch-node.png": 270...294
-          case "workspace-launch-shell.png": 210...250
-          case "workspace-launch-invalid.png": 275...330
-          case "workspace-launch-search.png": 310...340
-          case "workspace-launch-many.png": 280...310
-          case "workspace-launch-agy.png": 275...310
-          default: 245...280
-          }
-        #expect(points.contains(image.height / 2), "\(name)")
+        let simple = [
+          "workspace-launch-empty.png", "workspace-launch-shell.png",
+          "workspace-launch-project.png",
+        ].contains(name)
+        #expect(image.width == (simple ? 289 : 533) * 2, "\(name)")
+        let height =
+          name == "workspace-launch-empty.png"
+          ? 172 : name == "workspace-launch-many.png" ? 361 : 320
+        #expect(image.height == height * 2, "\(name)")
         continue
       }
       if name.hasPrefix("workspace-settings") || name == "workspace-isolated-settings.png" {

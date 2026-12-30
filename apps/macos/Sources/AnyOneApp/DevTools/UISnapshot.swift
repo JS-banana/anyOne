@@ -696,6 +696,13 @@ struct UISnapshot: Sendable {
 
   @MainActor private func workspacePNGs() async throws -> [(String, Data)] {
     var result: [(String, Data)] = []
+    var tools = WelcomeState()
+    tools.read(
+      Detection(
+        mode: "-lc",
+        agents: AgentAppearance.kinds.filter { $0 != "shell" }.map {
+          Agent(kind: $0, path: "/bin/\($0)", nodeOK: true)
+        }))
     for busy in [false, true] {
       let terminal = await onUtility {
         try? TerminalFixture.image(
@@ -718,14 +725,41 @@ struct UISnapshot: Sendable {
         guard let png = main.snapshotPNG() else { throw Failure.window }
         result.append((name, png))
       }
+      if !busy {
+        for (index, kind) in [(0, "codex"), (1, "agy")] {
+          let project = snapshot.projects[index]
+          guard
+            let key = main.sidebarState.launchAnchors.object(forKey: NSNumber(value: project.id))
+          else {
+            throw Failure.window
+          }
+          let picker = LaunchPickerState(
+            profiles: snapshot.profiles, preferred: kind, fallback: nil,
+            directory: project.root, fromSubcall: false, tools: tools)
+          picker.targetName = project.name
+          picker.verified = .init(request: 1, worktree: project.root, branch: "main")
+          picker.locations = [project.root]
+          picker.onChooseDirectory = {}
+          main.showPicker(picker, at: key.bounds, in: key, edge: .maxX, project: project.id)
+          guard let profile = picker.selected else { throw Failure.window }
+          func capture(_ name: String) throws {
+            guard let png = main.snapshotPNG() else { throw Failure.window }
+            result.append((name, png))
+          }
+          if index == 0 { try capture("menu") }
+          picker.expand(profile.id, keyboard: false)
+          try capture(index == 0 ? "hover" : "second-hover")
+          if index == 0 {
+            if let target = picker.models.first(where: { $0.id == "gpt-6.2-astra" }) {
+              picker.choose(target)
+            }
+            picker.setEffort("xhigh")
+            try capture("edited")
+          }
+          main.closePicker()
+        }
+      }
     }
-    var tools = WelcomeState()
-    tools.read(
-      Detection(
-        mode: "-lc",
-        agents: AgentAppearance.kinds.filter { $0 != "shell" }.map {
-          Agent(kind: $0, path: "/bin/\($0)", nodeOK: true)
-        }))
     result.append(
       (
         "launch-project",
@@ -750,6 +784,11 @@ struct UISnapshot: Sendable {
     let state = LaunchPickerState(
       profiles: profiles, preferred: kind, fallback: nil,
       directory: directory, fromSubcall: kind == "agy", tools: tools)
+    if directory != WorkspaceScenes.root, let selected = state.selected,
+      selected.agentKind != "shell"
+    {
+      state.expand(selected.id, keyboard: false)
+    }
     if let draft { state.model = draft }
     state.modelQuery = filter
     if let effort { state.setEffort(effort) }

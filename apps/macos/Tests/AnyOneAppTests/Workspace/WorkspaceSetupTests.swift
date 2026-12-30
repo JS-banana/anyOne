@@ -247,13 +247,11 @@ struct WorkspaceSetupTests {
       }
       main.showPicker(picker(), at: anchor, in: view, edge: .maxX)
       let original = try #require(panel(LaunchPopover.self, in: main))
-      panel(NSPopover.self, in: original)?.animates = false
       let next = picker()
       main.showPicker(next, at: anchor, in: view, edge: .maxX)
       original.onDismiss()
       let current = try #require(panel(LaunchPopover.self, in: main))
       #expect(current.state === next)
-      panel(NSPopover.self, in: current)?.animates = false
       main.closePicker()
       #expect(!main.pickingProfile)
     }

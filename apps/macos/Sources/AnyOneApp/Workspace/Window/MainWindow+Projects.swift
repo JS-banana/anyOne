@@ -259,12 +259,32 @@ extension MainWindow {
         return current.subcallsBySession[session]?.contains { $0.id == id && $0.cwd == cwd } == true
       }
     }
-    picker.onLaunch = { [weak self] choice in
-      self?.closePicker()
-      self?.createFromPreset(choice, destination: destination)
+    if case .project(let id, let root, let cwd) = destination {
+      picker.targetName = snapshot.projects.first(where: { $0.id == id })?.name
+      var seen = Set<Data>()
+      let paths = [cwd, root] + snapshot.sessions.filter { $0.projectID == id }.map(\.cwd)
+      picker.locations = paths.filter { seen.insert(Data($0.utf8)).inserted }
+      picker.onChooseDirectory = { [weak self, weak picker] in
+        guard let self, let picker, let current: LaunchPopover = panels.panel(.launch),
+          current.state === picker
+        else { return }
+        closePicker()
+        projectPlus(id, chooseFolder: true)
+      }
+    }
+    picker.onLaunch = { [weak self, weak picker] choice in
+      guard let self, let picker, !isComposing else { return }
+      let final: PresetDestination
+      if case .project(let id, let root, _) = destination, let path = picker.directory {
+        final = .project(id, root, path)
+      } else {
+        final = destination
+      }
+      closePicker()
+      createFromPreset(choice, destination: final)
     }
     picker.onEdit = { [weak self, weak picker] in
-      let selected = picker?.selected
+      let selected = picker?.active
       self?.closePicker()
       let id = selected.flatMap { profile in
         self?.snapshotValue?.profiles.contains(profile) == true ? profile.id : nil

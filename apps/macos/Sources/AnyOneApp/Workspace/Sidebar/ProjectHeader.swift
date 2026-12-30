@@ -88,6 +88,11 @@ struct ProjectHeader<MenuContent: View>: View {
       Button(action: newSession) {
         Image(systemName: "plus")
           .font(.system(size: 14, weight: .medium))
+          .rotationEffect(.degrees(launching ? 45 : 0))
+          .animation(
+            reduceMotion ? nil : MotionTokens.animation(.selection, reduceMotion: false),
+            value: launching
+          )
           .frame(
             width: DesignTokens.SidebarGeometry.plusSize,
             height: DesignTokens.SidebarGeometry.plusSize
@@ -261,7 +266,6 @@ private struct ProjectLaunchStyle: ButtonStyle {
           ? DesignTokens.Text.onAccent.color
           : other && !highlighted ? DesignTokens.Text.secondary.color : action
       )
-      .rotationEffect(.degrees(open ? 45 : 0))
       .background {
         shape.fill(
           action.opacity(open ? 1 : highlighted ? 0.24 : current ? 0.16 : other ? 0 : 0.07))

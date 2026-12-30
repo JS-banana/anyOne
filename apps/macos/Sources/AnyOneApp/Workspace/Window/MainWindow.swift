@@ -436,7 +436,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func openFind() {
     guard canFind, let terminal else { return }
     advanceSelectionRevision()
-    panels.closeAll(except: .launch)
+    panels.closeAll()
     companion.dismissNotice()
     closeSubcallDrawer(restoreFocus: false)
     titleBarState.searching = true
@@ -660,21 +660,17 @@ final class MainWindow: NSObject, NSWindowDelegate {
     _ picker: LaunchPickerState, at rect: NSRect, in anchor: NSView, edge: NSRectEdge,
     project: Int64? = nil
   ) {
+    guard !isComposing, window.attachedSheet == nil else { return }
     advanceSelectionRevision()
     panels.closeConflicts(with: .launch)
-    if let cwd = picker.directory {
-      picker.checkingDirectory = true
-      workspace?.submit(.validateDirectory(projectID: project ?? 0, cwd: cwd)) {
+    findBar.dismiss(restoreFocus: false)
+    picker.onValidate = { [weak self, weak picker] path, revision in
+      self?.workspace?.submit(.validateDirectory(projectID: project ?? 0, cwd: path)) {
         [weak picker] result in
-        guard let picker else { return }
-        picker.checkingDirectory = false
-        switch result {
-        case .success(.directory(let checked)): picker.verified = checked
-        case .failure(let error): picker.directoryError = error.message
-        default: picker.directoryError = "未能确认工作目录"
-        }
+        picker?.receiveDirectory(result, revision: revision)
       }
     }
+    if let cwd = picker.directory, workspace != nil { picker.chooseDirectory(cwd) }
     let panel = LaunchPopover(picker, owner: window)
     sidebarState.launchProject = project
     panels.present(panel, as: .launch) { [weak self] in self?.sidebarState.launchProject = nil }
@@ -1362,6 +1358,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     closeFile(returnToList: false)
     if selection != id || activityDetail != nil {
       if selection != id {
+        closePicker()
         panels.close(.changes)
         companion.dismissNotice()
       }
@@ -1833,6 +1830,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   @objc func toggleSidebar(_ sender: Any?) {
+    closePicker()
     panels.close(.activity)
     panels.close(.companion)
     companion.dismissNotice()

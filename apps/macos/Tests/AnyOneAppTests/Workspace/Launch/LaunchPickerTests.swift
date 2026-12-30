@@ -35,10 +35,10 @@ struct LaunchPickerTests {
       profile(Int64($0), "codex", name: "另一个工作目录的评审预设 \($0)", isDefault: false)
     }
     let many = size(usual + extra)
-    #expect((320...336).contains(agent.width) && agent.height <= 280)
+    #expect(agent == NSSize(width: 289, height: 320))
     #expect(empty.width == agent.width && shell.width == agent.width && many.width == agent.width)
-    #expect(empty.height < shell.height && shell.height < agent.height)
-    #expect(many.height > agent.height && many.height <= 310)
+    #expect(empty.height < shell.height && shell.height == agent.height)
+    #expect(many.height > agent.height && many.height == 361)
     #expect(many.height == size(usual + extra.prefix(10)).height)
   }
 
@@ -53,11 +53,11 @@ struct LaunchPickerTests {
     let state = LaunchPickerState(
       profiles: extra + defaults, preferred: "codex", fallback: 1,
       directory: "/project/topic", fromSubcall: false)
-    #expect(state.profiles.prefix(5).map(\.id) == defaults.map(\.id))
+    #expect(state.profiles.prefix(5).map(\.id) == [2, 1, 3, 4, 5])
     #expect(state.profiles.dropFirst(5).map(\.id) == extra.map(\.id))
     #expect(state.selected?.id == 2)
     state.modelQuery = "astra"
-    state.move(3)
+    state.move(4)
     #expect(state.selected?.agentKind == "shell")
     #expect(state.launchNote == "使用登录 Shell")
     #expect(state.model.isEmpty && state.effort.isEmpty && state.modelQuery == nil)
@@ -87,62 +87,41 @@ struct LaunchPickerTests {
     let picker = LaunchPopover(state, owner: owner)
     var launched: [LaunchPickerState.Choice] = []
     state.onLaunch = { launched.append($0) }
-    let native = try #require(panel(NSPopover.self, in: picker))
-    native.animates = false
+    owner.handlePopoverKey = { [weak picker] in picker?.handle($0) == true }
     defer {
       picker.close()
       owner.close()
     }
-    let host = try #require(owner.contentView)
-    picker.show(at: .init(x: 250, y: 220, width: 15, height: 15), in: host, edge: .minY)
+    let root = try #require(owner.contentView)
+    picker.show(at: .init(x: 250, y: 220, width: 15, height: 15), in: root, edge: .minY)
     try await poll { state.presented }
-    @MainActor func measured(_ phase: String) async throws -> NSSize {
-      let expected = NSHostingView(rootView: LaunchPicker(state: state)).fittingSize
-      do {
-        try await poll {
-          native.contentViewController?.view.layoutSubtreeIfNeeded()
-          return native.contentSize == expected
-        }
-      } catch {
-        Issue.record(
-          "\(phase): expected \(expected), got \(native.contentSize), fitting \(String(describing: native.contentViewController?.view.fittingSize))"
-        )
-        throw error
-      }
-      return expected
-    }
-    let agent = try await measured("agent")
+    let window = try #require(picker.host.window)
+    let initial = picker.host.frame
+    #expect(initial.size == NSSize(width: 289, height: 320))
     try #require(state.selected?.id == 1)
-    #expect((320...336).contains(agent.width) && agent.height > 120)
-    let window = try #require(native.contentViewController?.view.window)
-    window.sendEvent(
-      try key(
-        125, "\u{F701}", modifiers: [.function, .numericPad], windowNumber: window.windowNumber))
-    try await poll { state.selected?.id == 2 }
-    let shell = try await measured("shell")
-    #expect(shell.height < agent.height && shell.width == agent.width)
-    window.sendEvent(
-      try key(
-        126, "\u{F700}", modifiers: [.function, .numericPad], windowNumber: window.windowNumber))
-    try await poll { state.selected?.id == 1 }
-    #expect(try await measured("agent again") == agent)
-    // Tab moves out of the list. It must not move through and select a
-    // different tool just to reach the model field.
-    window.sendEvent(try key(48, "\t", windowNumber: window.windowNumber))
-    window.sendEvent(try key(48, "\t", type: .keyUp, windowNumber: window.windowNumber))
-    await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
-    #expect(state.selected?.id == 1)
-    window.sendEvent(try key(48, "\t", modifiers: .shift, windowNumber: window.windowNumber))
-    window.sendEvent(
-      try key(48, "\t", modifiers: .shift, type: .keyUp, windowNumber: window.windowNumber))
-    await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
-    #expect(state.selected?.id == 1)
-    window.sendEvent(
-      try key(
-        124, "\u{F703}", modifiers: [.function, .numericPad], windowNumber: window.windowNumber))
-    try await poll { state.modelQuery != nil }
-    let editing = try await measured("custom")
-    #expect(editing.height > agent.height && editing.width == agent.width)
+    func press(_ code: UInt16, _ text: String, _ flags: NSEvent.ModifierFlags = []) throws {
+      window.sendEvent(try key(code, text, modifiers: flags, windowNumber: window.windowNumber))
+      window.sendEvent(
+        try key(code, text, modifiers: flags, type: .keyUp, windowNumber: window.windowNumber))
+    }
+    try press(125, "\u{f701}", [.numericPad, .function])
+    try press(125, "\u{f701}", [.numericPad, .function])
+    #expect(state.selected?.id == 2 && picker.host.frame == initial)
+    try press(124, "\u{f703}", [.numericPad, .function])
+    #expect(!state.expanded && picker.host.frame == initial)
+    try press(126, "\u{f700}")
+    try press(126, "\u{f700}")
+    try #require(state.selected?.id == 1)
+    try press(48, "\t")
+    let expanded = picker.host.frame
+    #expect(state.expanded && state.selected?.id == 1)
+    #expect(expanded.origin == initial.origin && expanded.size == NSSize(width: 533, height: 320))
+    try press(48, "\t", .shift)
+    #expect(state.selected?.id == 1 && !state.expanded && picker.host.frame == initial)
+    try press(124, "\u{f703}")
+    #expect(state.expanded && picker.host.frame == expanded && state.selected?.id == 1)
+    state.beginCustom()
+    picker.host.layoutSubtreeIfNeeded()
     #expect(state.model == "gpt-6.2-sol" && state.selectedEffort == "high")
     try await poll { window.firstResponder is NSTextView }
     let editor = try #require(window.firstResponder as? NSTextView)
@@ -151,10 +130,8 @@ struct LaunchPickerTests {
       "zhong", selectedRange: NSRange(location: 5, length: 0),
       replacementRange: editor.selectedRange())
     try #require(editor.hasMarkedText())
-    for code: UInt16 in [53, 36, 76, 125, 126] {
-      #expect(try !picker.handle(key(code)))
-    }
-    #expect(native.isShown)
+    for code: UInt16 in [53, 36, 76, 125, 126] { #expect(try !picker.handle(key(code))) }
+    #expect(owner.overlay === picker.host)
     editor.insertText("team/preview", replacementRange: .init(location: NSNotFound, length: 0))
     try await poll { state.modelQuery == "team/preview" }
     #expect(state.model == "gpt-6.2-sol")
@@ -162,9 +139,9 @@ struct LaunchPickerTests {
     #expect(launched.isEmpty)
     try #require(picker.handle(key(36)))
     #expect(state.model == "team/preview" && state.modelQuery == nil && launched.isEmpty)
-    #expect(try await measured("custom ID committed") == agent)
+    #expect(picker.host.frame == expanded)
     state.modelQuery = "astra"
-    _ = try await measured("filter")
+    picker.host.layoutSubtreeIfNeeded()
     try await poll { window.firstResponder is NSTextView }
     #expect(state.modelResults.map(\.id) == ["gpt-6.2-astra", "astra"])
     func arrow(_ keyCode: UInt16, _ text: String) throws {
@@ -180,16 +157,18 @@ struct LaunchPickerTests {
     try await poll { state.modelQuery == nil }
     #expect(state.model == "gpt-6.2-astra" && launched.isEmpty)
     state.choose(try #require(state.models.first))
-    #expect(try await measured("CLI default") == agent)
+    #expect(picker.host.frame == expanded)
     #expect(state.modelQuery == nil && state.model.isEmpty)
     var missing = WelcomeState()
     missing.read(.init(mode: "-lc", agents: [.init(kind: "codex", path: nil, nodeOK: false)]))
     state.tools = missing
-    let absent = try await measured("missing")
-    #expect(absent.height > shell.height && absent.width == agent.width && state.selected?.id == 1)
+    #expect(state.problem?.contains("codex") == true)
+    #expect(picker.host.frame == expanded && state.selected?.id == 1)
     state.tools = WelcomeState()
-    #expect(try await measured("available") == agent)
+    #expect(state.problem == nil && picker.host.frame == expanded)
     #expect(state.selected?.id == 1 && state.model.isEmpty && launched.isEmpty)
+    try press(53, "\u{1b}")
+    #expect(!state.expanded && picker.host.frame == initial)
     window.sendEvent(try key(36, "\r", windowNumber: window.windowNumber))
     try await poll { launched.count == 1 }
     #expect(launched.first?.profile.id == 1 && launched.first?.model == "")
@@ -260,18 +239,18 @@ struct LaunchPickerTests {
     let state = LaunchPickerState(
       profiles: [custom, codex, claude], preferred: "codex", fallback: nil, directory: "/work",
       fromSubcall: false)
-    #expect(state.profiles.map(\.displayName) == ["Claude", "Codex", "团队"])
+    #expect(state.profiles.map(\.displayName) == ["Codex", "团队", "Claude"])
     #expect(codex.hasAlternatives(in: state.profiles))
     #expect(!claude.hasAlternatives(in: state.profiles))
     #expect(state.selected?.id == codex.id)
     #expect(state.models.map(\.id) == ["", "gpt-6.2-sol", "alternate", "gpt-6.2-astra"])
     state.model = "other"
     state.setEffort("xhigh")
-    state.move(-1)
+    state.move(2)
     #expect(state.selected?.id == claude.id && state.model.isEmpty && state.effort.isEmpty)
     #expect(state.models.contains { $0.id == "opus" })
     #expect(!state.models.contains { $0.id == "alternate" })
-    state.move(1)
+    state.move(-2)
     #expect(state.model == "other" && state.effort == "xhigh")
     #expect(state.modified)
     state.reset()
@@ -412,6 +391,14 @@ extension WorkspaceIntegrationTests {
       backing: .buffered, defer: false)
     try await withWorkspaceWindow(withDaemon: false, nativeWindow: owner) {
       main, workspace, project, _, cwd in
+      owner.instance = .isolated(getpid())
+      owner.title = owner.instance.title("启动预设权限校验")
+      // Layer-backed SwiftUI buttons receive mouse events only in an
+      // ordered window. Keep this test off every attached screen.
+      let left = NSScreen.screens.map(\.frame.minX).min() ?? 0
+      owner.setFrameOrigin(.init(x: left - owner.frame.width - 100, y: 0))
+      owner.orderBack(nil)
+      defer { owner.orderOut(nil) }
       let agy = try #require(workspace.snapshot?.profiles.first { $0.agentKind == "agy" })
       _ = try await submit(
         .updateProfile(agy.id, .extraArgs, "--dangerously-skip-permissions"), to: workspace)
@@ -424,42 +411,47 @@ extension WorkspaceIntegrationTests {
       // A selection made while opening must survive AppKit's first focus.
       state.select(codex.id)
       let picker = try #require(panel(LaunchPopover.self, in: main))
-      let native = try #require(panel(NSPopover.self, in: picker))
       try await poll { state.presented && !state.checkingDirectory }
       try #require(state.selected?.id == codex.id)
-      let view = try #require(native.contentViewController?.view)
+      let view = picker.host
       let window = try #require(view.window)
+      view.layoutSubtreeIfNeeded()
+      let index = try #require(state.profiles.firstIndex { $0.id == agy.id })
       if mouse {
-        @MainActor func rows(_ view: NSView) -> NSView? {
-          if let list = view as? NSScrollView { return list.documentView }
-          for child in view.subviews {
-            if let row = rows(child) { return row }
-          }
+        @MainActor func document(_ root: NSView) -> NSView? {
+          if let list = root as? NSScrollView { return list.documentView }
+          for subview in root.subviews { if let doc = document(subview) { return doc } }
           return nil
         }
-        let list = try #require(rows(view))
-        let index = try #require(state.profiles.firstIndex { $0.id == agy.id })
-        let height = list.bounds.height / CGFloat(state.profiles.count)
-        let point = list.convert(
-          .init(x: list.bounds.midX, y: (CGFloat(index) + 0.5) * height), to: nil)
+        let list = try #require(document(view))
+        try await poll { list.bounds.height > 150 && list.window === owner }
+        view.layoutSubtreeIfNeeded()
+        let point = list.convert(NSPoint(x: 32, y: 25 + 41 * CGFloat(index)), to: nil)
+        let hit = try #require(anchor.hitTest(point))
+        try #require(hit.isDescendant(of: view))
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
           let event = try #require(
             NSEvent.mouseEvent(
-              with: type, location: point, modifierFlags: [], timestamp: 1,
+              with: type, location: point, modifierFlags: [],
+              timestamp: ProcessInfo.processInfo.systemUptime,
               windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
-              pressure: 1))
+              pressure: type == .leftMouseDown ? 1 : 0))
           window.sendEvent(event)
+          await Task.yield()
         }
+        try await poll { state.selected?.id == agy.id }
       } else {
-        window.sendEvent(
-          try key(
-            125, "\u{F701}", modifiers: [.function, .numericPad], windowNumber: window.windowNumber)
-        )
+        for _ in 0..<index {
+          window.sendEvent(
+            try key(
+              125, "\u{F701}", modifiers: [.function, .numericPad],
+              windowNumber: window.windowNumber))
+        }
+        // Confirm immediately after the arrow, before the next layout pass.
+        try #require(state.selected?.id == agy.id)
+        window.sendEvent(try key(36, "\r", windowNumber: window.windowNumber))
       }
-      // Confirm immediately after the arrow, before the next layout pass.
-      try #require(state.selected?.id == agy.id)
       try #require(state.selected?.launchRisks == UInt32(ANYONE_LAUNCH_BYPASS))
-      window.sendEvent(try key(36, "\r", windowNumber: window.windowNumber))
       try await poll { owner.attachedSheet != nil }
       let sheet = try #require(owner.attachedSheet)
       let labels = visibleLabels(in: try #require(sheet.contentView))

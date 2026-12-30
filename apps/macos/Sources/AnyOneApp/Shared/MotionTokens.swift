@@ -21,6 +21,8 @@ enum MotionTokens {
   static let connectorDuration: CFTimeInterval = 0.24
   static let markDuration: CFTimeInterval = 0.25
   static let markDelay: CFTimeInterval = 0.04
+  static let pickerExitDuration: CFTimeInterval = 0.104
+  static let pickerOptionsDuration: CFTimeInterval = 0.128
   static let popoverEntryDuration: CFTimeInterval = 0.14
   static let confirmationDwell: Duration = .milliseconds(1350)
 
