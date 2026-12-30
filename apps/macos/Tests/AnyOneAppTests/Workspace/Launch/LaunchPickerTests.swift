@@ -272,10 +272,38 @@ struct LaunchPickerTests {
     #expect(state.models.contains { $0.id == "opus" })
     #expect(!state.models.contains { $0.id == "alternate" })
     state.move(1)
-    #expect(state.model == "gpt-6.2-sol" && state.effort == "high")
+    #expect(state.model == "other" && state.effort == "xhigh")
+    #expect(state.modified)
+    state.reset()
+    #expect(!state.modified && state.model == "gpt-6.2-sol" && state.effort == "high")
     state.choose(try #require(state.models.first))
     state.setEffort("")
     #expect(state.model.isEmpty && state.effort.isEmpty)
+  }
+
+  @Test func draftsBelongToOnePresentationAndOneProfileEvenForIdenticalNames() throws {
+    let a = profile(1, "codex", name: "开发", model: "a", effort: "low")
+    let b = profile(2, "codex", name: "开发", model: "b", effort: "high", isDefault: false)
+    let state = LaunchPickerState(
+      profiles: [a, b], preferred: "codex", fallback: nil, directory: "/work", fromSubcall: false)
+    var launches = [LaunchPickerState.Choice]()
+    state.onLaunch = { launches.append($0) }
+    state.model = "team/a"
+    state.setEffort("xhigh")
+    state.select(b.id)
+    #expect(state.model == "b" && state.effort == "high" && !state.modified)
+    state.model = "team/b"
+    state.setEffort("medium")
+    state.select(a.id)
+    #expect(state.model == "team/a" && state.effort == "xhigh")
+    state.reset()
+    #expect(state.model == "a" && state.effort == "low")
+    state.select(b.id)
+    #expect(state.model == "team/b" && state.effort == "medium")
+    state.dismiss()
+    state.start()
+    #expect(!state.modified && state.model == "b" && state.effort == "high" && launches.isEmpty)
+    #expect(state.profiles == [a, b])
   }
 
   @Test func explicitStartCopiesOnlyThisLaunchAndDoesNotRepeat() {

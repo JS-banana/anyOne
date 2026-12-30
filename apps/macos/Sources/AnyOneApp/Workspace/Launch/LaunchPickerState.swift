@@ -37,11 +37,51 @@ final class LaunchPickerState {
   let fromSubcall: Bool
   var tools: WelcomeState
   private(set) var selected: Profile?
-  var model = "" {
-    didSet {
-      if model != oldValue, family(for: model) != nil { effort = "" }
+  struct Draft: Equatable {
+    var model: String
+    var effort: String
+
+    init(_ profile: Profile) {
+      model = profile.model ?? ""
+      effort = profile.effort ?? ""
     }
   }
+
+  // This dictionary belongs to one presentation. Reading a row, previewing
+  // it or choosing a different tool never mutates its saved profile.
+  private var drafts: [Int64: Draft] = [:]
+  func draft(for profile: Profile) -> Draft { drafts[profile.id] ?? Draft(profile) }
+
+  var model: String {
+    get { selected.map { draft(for: $0).model } ?? "" }
+    set {
+      guard let selected, !finished, newValue != model else { return }
+      var value = draft(for: selected)
+      value.model = newValue
+      if family(for: newValue) != nil { value.effort = "" }
+      drafts[selected.id] = value
+    }
+  }
+
+  private(set) var effort: String {
+    get { selected.map { draft(for: $0).effort } ?? "" }
+    set {
+      guard let selected, !finished else { return }
+      drafts[selected.id, default: Draft(selected)].effort = newValue
+    }
+  }
+
+  var modified: Bool {
+    guard let selected else { return false }
+    return draft(for: selected) != Draft(selected)
+  }
+
+  func reset() {
+    guard let selected, !finished else { return }
+    modelQuery = nil
+    drafts[selected.id] = nil
+  }
+
   // A filter is never a launch argument. Selecting the explicit custom
   // result commits the typed ID, just like picking a suggested model.
   var modelQuery: String? {
@@ -55,7 +95,6 @@ final class LaunchPickerState {
     }
   }
   private(set) var modelIndex = 0
-  private(set) var effort = ""
   var isCurrent = true
   var presented = false
   private var finished = false
@@ -92,11 +131,12 @@ final class LaunchPickerState {
   }
 
   func select(_ id: Int64) {
-    guard selected?.id != id, let profile = profiles.first(where: { $0.id == id }) else { return }
+    guard !finished, selected?.id != id, let profile = profiles.first(where: { $0.id == id }) else {
+      return
+    }
     selected = profile
     modelQuery = nil
-    model = profile.model ?? ""
-    effort = profile.effort ?? ""
+    modelIndex = 0
   }
 
   func move(_ offset: Int) {
@@ -116,7 +156,9 @@ final class LaunchPickerState {
     var rows = [Model(id: "", name: "CLI 默认", family: nil)]
     for id in suggestions.models where !rows.contains(where: { $0.matches(id) }) {
       if let family = family(for: id) {
-        let initial = selected?.model.flatMap { family.level(for: $0) } ?? "high"
+        let initial =
+          selected?.model.flatMap { family.level(for: $0) }
+          ?? (family.levels.contains("high") ? "high" : family.levels[0])
         rows.append(Model(id: family.model(initial), name: family.name, family: family))
       } else {
         // Claude's built-in aliases read as names; full model IDs stay verbatim.
@@ -209,7 +251,12 @@ final class LaunchPickerState {
       ?? result.errors[.extraArgs]
   }
 
-  func dismiss() { finished = true }
+  func dismiss() {
+    finished = true
+    drafts.removeAll()
+    modelQuery = nil
+    presented = false
+  }
 
   func start() {
     guard !finished, modelQuery == nil, let selected, problem == nil else { return }
