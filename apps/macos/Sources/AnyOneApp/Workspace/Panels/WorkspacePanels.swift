@@ -12,7 +12,9 @@ protocol WorkspacePanel: AnyObject {
 /// only owns which panel is current and ignores late dismissals of replaced ones.
 @MainActor
 final class WorkspacePanels {
-  enum Kind: CaseIterable { case activity, launch, shortcuts, quota, companion, history, changes }
+  enum Kind: CaseIterable {
+    case activity, launch, shortcuts, quota, companion, history, changes, excerpt
+  }
 
   private struct Entry {
     let panel: any WorkspacePanel

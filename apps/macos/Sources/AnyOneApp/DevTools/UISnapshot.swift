@@ -732,6 +732,24 @@ struct UISnapshot: Sendable {
           let archive = main.snapshotHistoryPNG(WorkspaceScenes.history, now: WorkspaceScenes.now)
         else { throw Failure.window }
         result.append(("history-project", archive))
+        let excerpt = WorkspaceExcerptPanel(
+          session: snapshot.sessions[0], project: snapshot.projects[0].name)
+        main.titleBarState.excerptOpen = true
+        excerpt.show(in: main.window, trigger: nil)
+        let turns = WorkspaceScenes.excerpt
+        let variants: [(String, WorkspaceExcerpt)] = [
+          ("recent", .ready(turns)), ("prompts", .ready(turns)),
+          ("question", .ready([.init(date: turns[0].date, prompt: turns[0].prompt, reply: nil)])),
+          ("excerpt-empty", .ready([])), ("excerpt-denied", .denied), ("excerpt-changed", .changed),
+        ]
+        for (name, body) in variants {
+          excerpt.receive(body)
+          excerpt.selectPrompts(name == "prompts")
+          guard let png = main.snapshotPNG() else { throw Failure.window }
+          result.append((name, png))
+        }
+        excerpt.close()
+        main.titleBarState.excerptOpen = false
         main.showSnapshot(
           snapshot, selected: snapshot.focused, collapsed: collapsed, now: WorkspaceScenes.now,
           preview: nil, find: ("焦点", 3, 3))

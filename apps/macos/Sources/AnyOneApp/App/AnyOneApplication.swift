@@ -348,6 +348,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationDidResignActive(_ notification: Notification) {
+    mainWindow?.panels.close(.excerpt)
     workspace?.submit(.setAppActive(false))
     mainWindow?.updateSubcallObservation()
   }

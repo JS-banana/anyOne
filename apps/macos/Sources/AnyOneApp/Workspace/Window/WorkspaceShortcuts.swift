@@ -168,6 +168,8 @@ extension MainWindow: NSMenuItemValidation {
         }
         if pickingProfile {
           menuItem.title = "关闭启动面板"
+        } else if panels.open[.excerpt] != nil {
+          menuItem.title = "关闭最近消息"
         } else if panels.open[.history] != nil {
           menuItem.title = "关闭历史会话"
         } else if !findBar.isHidden {
@@ -213,7 +215,9 @@ extension MainWindow: NSMenuItemValidation {
   private func canPerform(_ action: WorkspaceShortcut.Action) -> Bool {
     // ⌘W belongs to the open panel even when it shares the terminal's window.
     let list = pickingProfile || panels.open[.activity] != nil || panels.open[.changes] != nil
-    if action == .close, list || panels.open[.history] != nil || !findBar.isHidden {
+    if action == .close,
+      list || panels.open[.history] != nil || panels.open[.excerpt] != nil || !findBar.isHidden
+    {
       return !isComposing && window.attachedSheet == nil
     }
     if list && action != .history && action != .find && action != .choosePreset { return false }
@@ -286,6 +290,8 @@ extension MainWindow: NSMenuItemValidation {
     case .close:
       if pickingProfile {
         closePicker()
+      } else if panels.open[.excerpt] != nil {
+        panels.close(.excerpt)
       } else if panels.open[.history] != nil {
         panels.close(.history)
       } else if !findBar.isHidden {

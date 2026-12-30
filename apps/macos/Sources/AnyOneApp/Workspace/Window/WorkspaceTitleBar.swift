@@ -14,6 +14,7 @@ import SwiftUI
   let leading: CGFloat
   let pathWidth: CGFloat
   let findX: CGFloat?
+  let excerptX: CGFloat?
   let speedX: CGFloat?
   let historyX: CGFloat?
   let settingsX: CGFloat?
@@ -37,10 +38,11 @@ import SwiftUI
   init(
     width: CGFloat, marked: Bool, content: WorkspaceTitleBarContent, metrics: Bool,
     activity: Bool = false, returning: Bool = false, hasTerminal: Bool = false,
-    sidebarHidden: Bool = false
+    sidebarHidden: Bool = false, hasExcerpt: Bool = false
   ) {
     let base = Self.controls + (marked ? Self.markerWidth + 8 : 0)
-    let find: CGFloat = hasTerminal ? 34 : 0
+    let excerpt: CGFloat = hasTerminal && hasExcerpt ? 34 : 0
+    let find: CGFloat = hasTerminal ? 34 + excerpt : 0
     let extra: CGFloat = sidebarHidden ? 68 : 0
     let free = width - base - Self.trailing(.minimal) - find - 12
     activityWidth = activity ? (free - extra >= 530 ? 92 : 36) : 0
@@ -109,7 +111,8 @@ import SwiftUI
     let right = width - Self.trailing(detail)
     settingsX = sidebarHidden ? right - 13 : nil
     historyX = sidebarHidden ? right - 47 : nil
-    findX = hasTerminal ? right - extra - 13 : nil
+    excerptX = excerpt > 0 ? right - extra - 13 : nil
+    findX = hasTerminal ? right - extra - excerpt - 13 : nil
     speedX = showsSpeed ? right - extra - find - speedWidth / 2 : nil
     let bound = right - extra - find - (showsSpeed ? speedWidth : 0)
     let leftmost = leading + preferredPath + 12 + quotaWidth / 2
@@ -136,6 +139,8 @@ final class WorkspaceTitleBarState {
     return Self.copyLabel
   }
   var searching = false
+  var hasExcerpt = false
+  var excerptOpen = false
   var sidebarHidden = false
   var hasTerminal = false
   @ObservationIgnored var openActivity: () -> Void = {}
@@ -143,6 +148,8 @@ final class WorkspaceTitleBarState {
   @ObservationIgnored var openHistory: () -> Void = {}
   @ObservationIgnored var openSettings: () -> Void = {}
   @ObservationIgnored var openFind: () -> Void = {}
+  @ObservationIgnored var openExcerpt: () -> Void = {}
+  @ObservationIgnored weak var excerptButton: NSView?
   @ObservationIgnored var registerActivity: (NSView) -> Void = { _ in }
   @ObservationIgnored var openPath: () -> Void = {}
   @ObservationIgnored var registerPath: (NSView) -> Void = { _ in }
@@ -169,7 +176,8 @@ struct WorkspaceTitleBar: View {
         width: geometry.size.width, marked: instance.marker != nil,
         content: content, metrics: state.showSystemMetrics,
         activity: activity != nil, returning: backTitle != nil || backIssue != nil,
-        hasTerminal: state.hasTerminal, sidebarHidden: state.sidebarHidden)
+        hasTerminal: state.hasTerminal, sidebarHidden: state.sidebarHidden,
+        hasExcerpt: state.hasExcerpt)
       ZStack(alignment: .leading) {
         if let marker = instance.marker {
           Text(marker)
@@ -285,6 +293,17 @@ struct WorkspaceTitleBar: View {
           )
           .position(x: x, y: geometry.size.height / 2)
         }
+        if let x = slots.excerptX {
+          tool(
+            "text.bubble", label: "当前会话的最近消息与提示词", selected: state.excerptOpen,
+            open: state.openExcerpt
+          )
+          .background(
+            WorkspaceControlAnchor { state.excerptButton = $0 }
+              .allowsHitTesting(false)
+          )
+          .position(x: x, y: geometry.size.height / 2)
+        }
         if let x = slots.historyX {
           tool("clock.arrow.circlepath", label: "历史会话", shortcut: "⌘Y", open: state.openHistory)
             .position(x: x, y: geometry.size.height / 2)
@@ -307,7 +326,7 @@ struct WorkspaceTitleBar: View {
   }
 
   private func tool(
-    _ symbol: String, label: String, shortcut: String, selected: Bool = false,
+    _ symbol: String, label: String, shortcut: String? = nil, selected: Bool = false,
     open: @escaping () -> Void
   ) -> some View {
     Button(action: open) {
@@ -325,7 +344,7 @@ struct WorkspaceTitleBar: View {
     .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control))
     .accessibilityLabel(label)
     .accessibilityAddTraits(selected ? .isSelected : [])
-    .help("\(label)（\(shortcut)）")
+    .help(shortcut.map { "\(label)（\($0)）" } ?? label)
   }
 
   private func copyConfirmationPill(_ text: String) -> some View {

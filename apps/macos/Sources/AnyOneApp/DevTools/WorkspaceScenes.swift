@@ -8,6 +8,22 @@ enum WorkspaceScenes {
   static let now = Date(timeIntervalSince1970: 1_800_000_480)
   static let root = "/Code/anyOne"
 
+  static var excerpt: [WorkspaceExcerpt.Turn] {
+    func at(_ minute: Int) -> Date? {
+      Calendar.current.date(
+        bySettingHour: minute == 59 ? 15 : 16, minute: minute, second: 0, of: now)
+    }
+    return [
+      .init(
+        date: at(8), prompt: "再检查一下连续切换会话的情况。",
+        reply: "会加上 A → B → A 连续切换的测试，验证晚到的回调不会把焦点交给旧会话。"),
+      .init(
+        date: at(6), prompt: "切换会话再回来之后，输入焦点丢了。帮我定位原因并补一个回归测试。",
+        reply: "历史面板关闭时，延迟回调可能把焦点交还给旧会话。先核对当前会话，再补上快速切换的测试。"),
+      .init(date: at(59), prompt: "先梳理焦点恢复的调用顺序。", reply: "我会先检查会话切换和关闭面板时的焦点恢复顺序。"),
+    ]
+  }
+
   static var history: [WorkspaceHistoryRow] {
     let entries: [(String, String, String?, TimeInterval)] = [
       ("检查工作区切换逻辑", "codex", "GPT-6", 1320),
@@ -81,6 +97,8 @@ enum WorkspaceScenes {
           session(5, 1, "codex", "导出图标", 345600, AnyoneDormant.rawValue),
         ]
       }
+    rows[0].canExcerpt = true
+    rows[0].runUS = 1_800_000_000_000_001
     rows[0].usage = .init(
       observedModel: busy ? "gpt-6" : "Gemini 4 Neon (High)", observedEffort: "high",
       tokens: .init(input: 13000, output: 3000, context: 16000), outputTokensPerSecond: 13.3,

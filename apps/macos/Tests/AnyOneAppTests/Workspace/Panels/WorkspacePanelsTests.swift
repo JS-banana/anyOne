@@ -88,7 +88,8 @@ struct WorkspacePanelsTests {
     let panels = WorkspacePanels()
     for kind in WorkspacePanels.Kind.allCases { panels.present(FakePanel(), as: kind) }
     panels.close(.quota, .history)
-    #expect(panels.open[.quota] == nil && panels.open[.history] == nil && panels.open.count == 5)
+    #expect(
+      Set(panels.open.keys) == Set(WorkspacePanels.Kind.allCases).subtracting([.quota, .history]))
     panels.closeAll(except: .launch)
     #expect(Array(panels.open.keys) == [.launch])
     panels.closeAll()

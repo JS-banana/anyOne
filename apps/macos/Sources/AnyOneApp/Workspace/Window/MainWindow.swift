@@ -135,6 +135,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     titleBarState.openHistory = { [weak self] in self?.openHistory() }
     titleBarState.openSettings = { [weak self] in self?.sidebarHost.rootView.openSettings() }
     titleBarState.openFind = { [weak self] in self?.openFind() }
+    titleBarState.openExcerpt = { [weak self] in self?.toggleExcerpt() }
     panels.onChange = { [weak self] in
       self?.withdrawNotification()
       self?.companion.updateFlow()
@@ -372,6 +373,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
         self?.panels.close(.quota)
         return true
       }
+      if let excerpt: WorkspaceExcerptPanel = self?.panels.panel(.excerpt) {
+        return excerpt.handle(event)
+      }
       if let history = self?.historyPopover { return history.handle(event) }
       if let changes = self?.changesPopover { return changes.handle(event) }
       if let self, self.fileReading != nil, event.keyCode == 53,
@@ -444,6 +448,40 @@ final class MainWindow: NSObject, NSWindowDelegate {
     titleBarState.searching = true
     findBar.show(for: terminal)
     companion.updateFlow()
+  }
+
+  private func updateExcerptAvailability(_ session: WorkspaceSnapshot.Session?, searchable: Bool) {
+    let enabled = searchable && session?.canExcerpt == true && session?.agentKind != "shell"
+    if titleBarState.hasExcerpt != enabled { titleBarState.hasExcerpt = enabled }
+    if let open: WorkspaceExcerptPanel = panels.panel(.excerpt),
+      !enabled || session.map(WorkspaceSidebarContent.Run.init) != open.run
+    {
+      panels.close(.excerpt)
+    }
+  }
+
+  func toggleExcerpt() {
+    if panels.open[.excerpt] != nil {
+      panels.close(.excerpt)
+      return
+    }
+    guard let workspace, let session = selectedSession, session.canExcerpt,
+      session.agentKind != "shell", titleBarState.hasExcerpt, canFind, window.isKeyWindow,
+      isWindowVisible,
+      let project = snapshotValue?.projects.first(where: { $0.id == session.projectID })
+    else { return }
+    advanceSelectionRevision()
+    findBar.dismiss(restoreFocus: true)
+    panels.closeConflicts(with: .excerpt)
+    companion.dismissNotice()
+    closeSubcallDrawer(restoreFocus: false)
+    let panel = WorkspaceExcerptPanel(session: session, project: project.name)
+    titleBarState.excerptOpen = true
+    panels.present(panel, as: .excerpt) { [weak self] in
+      self?.titleBarState.excerptOpen = false
+    }
+    panel.show(in: window, trigger: titleBarState.excerptButton)
+    panel.read(session, from: workspace)
   }
 
   func setAutoArchive(_ enabled: Bool) {
@@ -1365,7 +1403,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     findBar.dismiss(restoreFocus: false)
     // A numbered shortcut can select a terminal without an outside click.
     // Never leave a search field covering the terminal that now owns input.
-    panels.close(.history)
+    panels.close(.history, .excerpt)
     // The launch already recorded the user's selection before the async request.
     let userInitiated = source != .launchResult
     if userInitiated { advanceSelectionRevision() }
@@ -1478,6 +1516,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       terminal?.hasUsableWorkspaceBinding ?? (isPreview && session?.coreID != nil)
     let searchable = !hideTerminal && attached
     if titleBarState.hasTerminal != searchable { titleBarState.hasTerminal = searchable }
+    updateExcerptAvailability(session, searchable: searchable)
     if !searchable { findBar.dismiss(restoreFocus: false) }
     if let terminal, terminal.isHidden != hideTerminal {
       if hideTerminal, window.firstResponder === terminal { window.makeFirstResponder(window) }
@@ -1594,6 +1633,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func stop() async {
+    panels.close(.excerpt)
     closeFile(returnToList: false)
     withdrawNotification()
     companion.dismissNotice()
@@ -1903,6 +1943,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func windowDidResignKey(_ notification: Notification) {
+    panels.close(.excerpt)
     withdrawNotification()
     stopReading()
     window.draggingSelection = false
@@ -1945,7 +1986,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
   }
 
   func updateWindowVisibility() {
-    if !isWindowVisible { companion.dismissNotice() }
+    if !isWindowVisible {
+      panels.close(.excerpt)
+      companion.dismissNotice()
+    }
     setWindowVisibility(isWindowVisible)
     if isWindowVisible { companion.retryRecap() }
     updateSubcallObservation()
