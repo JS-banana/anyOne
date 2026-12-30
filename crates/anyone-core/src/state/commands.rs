@@ -76,6 +76,7 @@ pub(super) enum Action {
     ListChanges(i64, bool),
     CheckChange(i64, u64, PathBuf),
     PreviewChange(i64, u64, PathBuf, git::preview::Mode, CommandId),
+    ReadExcerpt(Uuid, i64, u64),
     Inspect(history::Query),
     ReopenSession(Option<Uuid>),
     AddProfile(String),
@@ -175,6 +176,22 @@ impl Workspace {
         path: PathBuf,
     ) -> Result<CommandId, Error> {
         self.submit(Action::CheckChange(project, revision, path))
+    }
+
+    pub fn read_excerpt(&self, uuid: Uuid, run_us: i64, core: u64) -> Result<CommandId, Error> {
+        self.submit(Action::ReadExcerpt(uuid, run_us, core))
+    }
+
+    pub fn withdraw_excerpt(&self, request: CommandId) {
+        if request != 0
+            && self
+                .mailbox
+                .excerpt
+                .compare_exchange(request, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let _ = self.mailbox.send(Message::WithdrawExcerpt(request));
+        }
     }
 
     pub(crate) fn preview_change(
@@ -550,6 +567,10 @@ impl State {
                 self.queue_preview(request, project, revision, &path, mode, previous);
                 return;
             }
+            Action::ReadExcerpt(uuid, run_us, core) => {
+                self.read_excerpt(request, uuid, run_us, core);
+                return;
+            }
             Action::Inspect(query) => {
                 self.inspect(request, query);
                 return;
@@ -683,6 +704,7 @@ impl State {
             | Action::ListChanges(..)
             | Action::CheckChange(..)
             | Action::PreviewChange(..)
+            | Action::ReadExcerpt(..)
             | Action::Inspect(..)
             | Action::ReopenSession(..)
             | Action::CreateSession(..)

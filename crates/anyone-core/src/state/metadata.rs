@@ -13,6 +13,9 @@ const PROBE_DELAYS_MS: [u64; 4] = [200, 500, 1500, 4000];
 #[derive(Default)]
 pub(super) struct VendorLookup {
     due: BTreeSet<Instant>,
+    // An agy log has no per-record conversation ID. Its exit-time
+    // directory fallback can never grant access to message bodies.
+    pub(super) live_agy_run: Option<i64>,
 }
 
 fn claimed(peers: &[store::VendorPeer], binding: &VendorSession) -> bool {
@@ -198,6 +201,10 @@ impl State {
                 return Ok(());
             }
             self.bind_vendor(index, found)?;
+            let session = &mut self.sessions[index];
+            if !exiting && session.row.agent_kind == "agy" {
+                session.vendor_lookup.live_agy_run = session.row.dispatched_at;
+            }
         }
         Ok(())
     }

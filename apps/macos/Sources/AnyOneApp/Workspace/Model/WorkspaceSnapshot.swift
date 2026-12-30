@@ -55,6 +55,7 @@ struct WorkspaceSnapshot: Equatable, Sendable {
     let lastError: String?
     var recoveryConfirmation: Bool = false
     var adopted = false
+    var canExcerpt = false
     let visible: Bool
     let displaced: Bool
     let createdAt: Date
@@ -238,7 +239,7 @@ extension WorkspaceSnapshot {
         exitCode: $0.exit_kind == UInt32(AnyoneExitCode.rawValue) ? $0.exit_value : nil,
         exitSignal: $0.exit_kind == UInt32(AnyoneExitSignal.rawValue) ? $0.exit_value : nil,
         lastError: copy($0.last_error), recoveryConfirmation: $0.recovery_confirmation,
-        adopted: $0.adopted,
+        adopted: $0.adopted, canExcerpt: $0.can_excerpt,
         visible: $0.visible, displaced: $0.displaced,
         createdAt: Date(timeIntervalSince1970: Double($0.created_at) / 1000),
         lastActiveAt: Date(timeIntervalSince1970: Double($0.last_active_at) / 1000),

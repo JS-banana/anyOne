@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 const USER: usize = 1;
 const TIMER: usize = 1;
 
-pub(super) struct Queue {
+pub(crate) struct Queue {
     fd: OwnedFd,
     #[cfg(test)]
     fail_add: std::sync::Mutex<Option<(u64, i16)>>,
 }
 
-pub(super) fn event(
+pub(crate) fn event(
     ident: usize,
     filter: i16,
     flags: u16,

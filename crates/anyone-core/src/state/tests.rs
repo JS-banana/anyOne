@@ -2,6 +2,7 @@ pub(super) mod benchmark;
 mod commands;
 mod companion;
 mod daemon_update;
+mod excerpt;
 mod history;
 mod metadata;
 mod reconciliation;

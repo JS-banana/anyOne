@@ -1,6 +1,6 @@
 //! The single kqueue driver: dispatch mailbox commands and service terminal readiness.
 mod daemon;
-mod kqueue;
+pub(crate) mod kqueue;
 mod runtime;
 mod session;
 

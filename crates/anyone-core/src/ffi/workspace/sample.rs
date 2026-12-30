@@ -145,6 +145,7 @@ fn session(row: u8, variant: usize) -> SessionSnapshot {
         last_error: text("error"),
         recovery_confirmation: bit([false, true, false]),
         adopted: bit([true, false, false]),
+        can_excerpt: (variant, row) == (2, 1),
         visible: bit([false, false, true]),
         displaced: bit([true, true, false]),
         created_at: [1_700_000_000_036, i64::MAX, i64::MIN][row as usize],
@@ -305,6 +306,29 @@ pub(super) fn emit(variant: usize, callback: ForeignCallback) -> bool {
         7 => callback.emit(state::Event::FilePreview {
             request: 81,
             result: Err(git::preview::Problem::Changed),
+        }),
+        8 => callback.emit(state::Event::Excerpt {
+            request: u64::MAX - 9,
+            result: Ok(&[
+                state::ExcerptTurn {
+                    time_ms: None,
+                    prompt: "  原文\n第二行  ".into(),
+                    reply: None,
+                },
+                state::ExcerptTurn {
+                    time_ms: Some(1_800_000_001_000),
+                    prompt: "test".into(),
+                    reply: Some("答复".into()),
+                },
+            ]),
+        }),
+        9 => callback.emit(state::Event::Excerpt {
+            request: u64::MAX - 9,
+            result: Err(state::ExcerptProblem::Changed),
+        }),
+        10 => callback.emit(state::Event::Excerpt {
+            request: 82,
+            result: Ok(&[]),
         }),
         _ => return false,
     }

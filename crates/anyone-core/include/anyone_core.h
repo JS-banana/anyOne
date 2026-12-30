@@ -162,6 +162,7 @@ enum AnyoneWorkspaceEventKind
   AnyoneWorkspaceNotification = 6,
   AnyoneWorkspaceSubcallLog = 7,
   AnyoneWorkspaceSubcallTimeline = 8,
+  AnyoneWorkspaceExcerpt = 9,
 };
 #if __STDC_VERSION__ >= 202311L
 typedef enum AnyoneWorkspaceEventKind AnyoneWorkspaceEventKind;
@@ -530,6 +531,25 @@ typedef enum AnyonePreviewLineKind AnyonePreviewLineKind;
 typedef uint32_t AnyonePreviewLineKind;
 #endif // __STDC_VERSION__ >= 202311L
 
+enum AnyoneExcerptStatus
+#if __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // __STDC_VERSION__ >= 202311L
+ {
+  AnyoneExcerptReady = 0,
+  AnyoneExcerptMissing = 1,
+  AnyoneExcerptDenied = 2,
+  AnyoneExcerptChanged = 3,
+  AnyoneExcerptInvalid = 4,
+  AnyoneExcerptTooLong = 5,
+  AnyoneExcerptUnavailable = 6,
+};
+#if __STDC_VERSION__ >= 202311L
+typedef enum AnyoneExcerptStatus AnyoneExcerptStatus;
+#else
+typedef uint32_t AnyoneExcerptStatus;
+#endif // __STDC_VERSION__ >= 202311L
+
 enum AnyoneProfileField
 #if __STDC_VERSION__ >= 202311L
   : uint32_t
@@ -757,6 +777,10 @@ typedef struct {
    * The process was attached without a verifiable launch snapshot.
    */
   bool adopted;
+  /**
+   * Only a capability. No excerpt, vendor path or vendor ID is in the snapshot.
+   */
+  bool can_excerpt;
   bool visible;
   bool displaced;
   /**
@@ -1118,6 +1142,27 @@ typedef struct {
   size_t line_count;
 } AnyoneFilePreview;
 
+typedef struct {
+  /**
+   * Unix milliseconds, or zero if the transcript supplied no time.
+   */
+  int64_t time_ms;
+  AnyoneText prompt;
+  /**
+   * Empty for a question without a verified visible reply.
+   */
+  AnyoneText reply;
+} AnyoneExcerptTurn;
+
+typedef struct {
+  AnyoneExcerptStatus status;
+  /**
+   * Newest first. A non-ready status always revokes the displayed body.
+   */
+  const AnyoneExcerptTurn *turns;
+  size_t count;
+} AnyoneExcerpt;
+
 /**
  * All pointers are valid only for the callback. Inactive fields are zero/NULL.
  */
@@ -1130,7 +1175,7 @@ typedef struct {
    */
   AnyoneStatus status;
   /**
-   * Command only. A result can arrive before the enqueuing call returns.
+   * Command or excerpt. A result can arrive before the enqueuing call returns.
    */
   uint64_t request;
   AnyoneWorkspaceOutcome outcome;
@@ -1186,6 +1231,10 @@ typedef struct {
    * FilePreview command only. All nested data is borrowed for this callback.
    */
   const AnyoneFilePreview *preview;
+  /**
+   * Only for AnyoneWorkspaceExcerpt. Borrowed by this callback only.
+   */
+  const AnyoneExcerpt *excerpt;
 } AnyoneWorkspaceEvent;
 
 typedef struct {
@@ -1493,7 +1542,8 @@ AnyoneStatus anyone_workspace_open(AnyoneText home,
 
 /**
  * Synchronously calls back once with a fixed snapshot (variants 0 to 3)
- * or session/subcall notification (4 or 5) or file preview (6 or 7).
+ * or session/subcall notification (4 or 5), file preview (6 or 7),
+ * or excerpt (8 ready, 9 withdrawn, 10 empty).
  * No I/O or workspace state;
  * checks that the Swift side decodes this header's layout. As for a live
  * update, the event, its arrays and all nested strings are borrowed only
@@ -1639,6 +1689,29 @@ AnyoneStatus anyone_workspace_validate_directory(const AnyoneWorkspace *ws,
                                                  int64_t project_id,
                                                  AnyoneText cwd,
                                                  uint64_t *request);
+
+/**
+ * Request a bounded excerpt of the current primary run. A successful
+ * delivery can be followed by a revocation with the same request ID.
+ * A new request replaces any previous read for this workspace.
+ *
+ * # Safety
+ * Pass a live workspace or NULL and writable request output.
+ */
+AnyoneStatus anyone_workspace_read_excerpt(const AnyoneWorkspace *ws,
+                                           AnyoneUuid uuid,
+                                           int64_t run_us,
+                                           uint64_t core_id,
+                                           uint64_t *request);
+
+/**
+ * Withdraw a particular read and its file watch. An older ID cannot
+ * withdraw a newer request. Discard late callbacks on the receiving side.
+ *
+ * # Safety
+ * Pass a live workspace or NULL, excluding concurrent close/free.
+ */
+void anyone_workspace_withdraw_excerpt(const AnyoneWorkspace *ws, uint64_t request);
 
 /**
  * Searches archived sessions by project, title, agent or launch model.
