@@ -109,7 +109,7 @@ struct LaunchPicker: View {
       Image(systemName: "folder").font(.system(size: 15))
         .foregroundStyle(DesignTokens.Semantic.project.color)
         .frame(width: 21)
-      VStack(alignment: .leading, spacing: 3) {
+      VStack(alignment: .leading, spacing: 1) {
         Text(verbatim: project.isEmpty ? "/" : project)
           .font(.system(size: 14, weight: .semibold))
           .lineLimit(1).truncationMode(.middle)
@@ -150,9 +150,9 @@ struct LaunchPicker: View {
       .help("取消新建会话（Esc）")
     }
     .padding(.leading, 18).padding(.trailing, 10)
+    .padding(.top, 4)
     .frame(height: LaunchPickerLayout.head)
     .onHover { if $0 { state.track(.gap, at: state.pointer() ?? .zero) } }
-    .overlay(alignment: .bottom) { divider.padding(.horizontal, 15) }
   }
 
   private var footer: some View {
