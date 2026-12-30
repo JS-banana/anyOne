@@ -287,7 +287,6 @@ struct WorkspaceSidebar: View {
       .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
       .accessibilityLabel("全部活动")
       .help("查看全部活动会话（⇧⌘J 直接定位）")
-      .background(WorkspaceControlAnchor(register: registerActivity).allowsHitTesting(false))
     }
     .disabled(!state.canManage)
     .padding(.horizontal, 12)
@@ -386,8 +385,18 @@ struct WorkspaceSidebar: View {
           }
         }
         .padding(.top, state.showsCompanion ? 6 : 8)
-        if !state.content.activity.ordered.isEmpty { activityStrip }
-        footer
+        VStack(spacing: 0) {
+          if !state.content.activity.ordered.isEmpty { activityStrip }
+          footer
+        }
+        // Keep the anchor alive through an empty result while a list owns
+        // the current Return gesture. It has no hit area or idle height.
+        .background(alignment: .topTrailing) {
+          WorkspaceControlAnchor(register: registerActivity)
+            .frame(width: 26, height: 26)
+            .padding(.top, 4).padding(.trailing, 12)
+            .allowsHitTesting(false)
+        }
       }
       .background(alignment: .top) {
         if state.showsCompanion {
