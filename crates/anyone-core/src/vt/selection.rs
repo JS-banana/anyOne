@@ -238,6 +238,33 @@ impl Drop for Gesture {
 }
 
 impl Terminal {
+    /// One-based first visible row and the rightmost column the selection
+    /// can occupy. A wrapped hit reaches the right margin. Never walk cells.
+    pub(crate) fn selection_extent(&self) -> Option<(u32, u16)> {
+        let selection = self.selection().ok()??;
+        let visible = |reference: &GridRef| {
+            let mut point = Coordinate { x: 0, y: 0 };
+            // SAFETY: selection() returned live refs on this screen. The terminal
+            // lock is held with no intervening mutation. VIEWPORT is point.h tag 1.
+            let status = unsafe {
+                ghostty_terminal_point_from_grid_ref(
+                    self.handle.as_ptr(),
+                    reference,
+                    super::VIEWPORT,
+                    &mut point,
+                )
+            };
+            (status == SUCCESS).then_some(point)
+        };
+        match (visible(&selection.start), visible(&selection.end)) {
+            (Some(a), Some(b)) if a.y == b.y => Some((a.y + 1, a.x.max(b.x) + 1)),
+            (Some(a), Some(b)) => Some((a.y.min(b.y) + 1, self.size.cols)),
+            (Some(a), None) => Some((a.y + 1, self.size.cols)),
+            (None, Some(_)) => Some((1, self.size.cols)),
+            (None, None) => None,
+        }
+    }
+
     fn farther_endpoint(&self, selection: &Selection, click: &GridRef) -> Option<GridRef> {
         let terminal = self.handle.as_ptr();
         let index = |reference: &GridRef| {

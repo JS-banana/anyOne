@@ -278,6 +278,10 @@ pub struct AnyoneScreenText {
 #[derive(Clone, Copy)]
 pub struct AnyoneFindResult {
     pub status: AnyoneStatus,
+    /// One-based first row of the visible hit, or zero when outside the viewport.
+    pub viewport_row: u32,
+    /// One-based rightmost hit column. Wrapped selections reach the right edge.
+    pub viewport_column: u16,
     /// One-based index from newest to oldest. Zero means no selected match.
     pub index: usize,
     pub total: usize,
@@ -325,6 +329,8 @@ pub unsafe extern "C" fn anyone_session_find(
 ) -> AnyoneFindResult {
     let failed = |status| AnyoneFindResult {
         status,
+        viewport_row: 0,
+        viewport_column: 0,
         index: 0,
         total: 0,
     };
@@ -346,11 +352,16 @@ pub unsafe extern "C" fn anyone_session_find(
             cancelled.is_some_and(|check| unsafe { check(context) })
         };
         match runtime.find(id, needle, action, cancelled) {
-            Ok((index, total)) => AnyoneFindResult {
-                status: AnyoneStatus::AnyoneOk,
-                index,
-                total,
-            },
+            Ok(hit) => {
+                let (viewport_row, viewport_column) = hit.extent.unwrap_or_default();
+                AnyoneFindResult {
+                    status: AnyoneStatus::AnyoneOk,
+                    viewport_row,
+                    viewport_column,
+                    index: hit.index,
+                    total: hit.total,
+                }
+            }
             Err(error) => failed(error.into()),
         }
     })

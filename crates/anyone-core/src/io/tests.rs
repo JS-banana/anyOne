@@ -90,7 +90,8 @@ fn cancelled_search_does_not_scroll_or_replace_the_selection() {
         terminal.write(b"visible");
     }
     let selected = rt.find(id, "visible", ANYONE_FIND_FIRST, || false).unwrap();
-    assert_eq!(selected, (1, 1));
+    assert_eq!((selected.index, selected.total), (1, 1));
+    assert_eq!(selected.extent, Some((u32::from(SIZE.rows), 7)));
     let original = screen.lock().unwrap().viewport_offset();
     let checks = std::cell::Cell::new(0);
     let result = rt.find(id, "target", ANYONE_FIND_FIRST, || {
@@ -100,10 +101,9 @@ fn cancelled_search_does_not_scroll_or_replace_the_selection() {
     assert_eq!(result, Err(Error::Stopped));
     assert_eq!(screen.lock().unwrap().viewport_offset(), original);
     assert_eq!(rt.selection_text(id).unwrap(), "visible");
-    assert_eq!(
-        rt.find(id, "target", ANYONE_FIND_FIRST, || false),
-        Ok((1, 1))
-    );
+    let found = rt.find(id, "target", ANYONE_FIND_FIRST, || false).unwrap();
+    assert_eq!((found.index, found.total), (1, 1));
+    assert_eq!(found.extent, Some((1, 6)));
     assert!(screen.lock().unwrap().viewport_offset() < original);
     assert_eq!(rt.selection_text(id).unwrap(), "target");
     rt.shutdown().unwrap();

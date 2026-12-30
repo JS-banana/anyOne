@@ -57,6 +57,13 @@ pub enum Error {
     DaemonStartup(String),
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct FindMatch {
+    pub index: usize,
+    pub total: usize,
+    pub extent: Option<(u32, u16)>,
+}
+
 pub(crate) enum AttachFailure {
     UnknownSession,
     Connection(Error),
@@ -849,7 +856,7 @@ impl Runtime {
         needle: &str,
         action: u32,
         cancelled: impl Fn() -> bool,
-    ) -> Result<(usize, usize), Error> {
+    ) -> Result<FindMatch, Error> {
         let screen = self.after_selection_commands(id)?;
         {
             let mut terminal = screen.lock().unwrap();
@@ -861,7 +868,7 @@ impl Runtime {
                 .map_err(|()| Error::System)?;
         }
         if needle.is_empty() {
-            return Ok((0, 0));
+            return Ok(FindMatch::default());
         }
         loop {
             // No inbox lock and no IO-thread search. Allow input, output and
@@ -874,7 +881,17 @@ impl Runtime {
                 if cancelled() {
                     return Err(Error::Stopped);
                 }
-                return terminal.finish_find(action).map_err(|()| Error::System);
+                let (index, total) = terminal.finish_find(action).map_err(|()| Error::System)?;
+                // Observe the viewport of that exact match before releasing the lock.
+                return Ok(FindMatch {
+                    index,
+                    total,
+                    extent: if index > 0 {
+                        terminal.selection_extent()
+                    } else {
+                        None
+                    },
+                });
             }
         }
     }

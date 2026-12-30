@@ -231,6 +231,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let findWidth = findBar.widthAnchor.constraint(
       equalToConstant: WorkspaceToolbarLayout.findWidth)
     findWidth.priority = .init(300)
+    let findTop = findBar.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 6)
+    let findBottom = findBar.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8)
+    findBar.onPlacement = { below in
+      (below ? findTop : findBottom).isActive = false
+      (below ? findBottom : findTop).isActive = true
+    }
     topBar.translatesAutoresizingMaskIntoConstraints = false
     split.view.translatesAutoresizingMaskIntoConstraints = false
     NSLayoutConstraint.activate([
@@ -254,7 +260,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
       findBar.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
       findBar.widthAnchor.constraint(lessThanOrEqualTo: terminalPane.widthAnchor, constant: -24),
       findWidth,
-      findBar.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 6),
+      findTop,
       findBar.heightAnchor.constraint(equalToConstant: 46),
       split.view.topAnchor.constraint(equalTo: topBar.bottomAnchor),
       split.view.bottomAnchor.constraint(equalTo: root.bottomAnchor),

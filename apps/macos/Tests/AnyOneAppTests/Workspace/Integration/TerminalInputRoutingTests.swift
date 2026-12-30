@@ -250,6 +250,49 @@ extension WorkspaceIntegrationTests {
     }
   }
 
+  @Test @MainActor func findMovesOnlyTheBarWhenAVisibleHitIsUnderIt() async throws {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: .init(x: 0, y: 0, width: 720, height: 440),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { main, workspace, project, preset, cwd in
+      let (id, _) = try await createPair(
+        workspace, project: project.id, preset: preset.id, cwd: cwd)
+      main.selectSession(id)
+      let terminal = try #require(main.terminal)
+      let root = try #require(native.contentView)
+      root.layoutSubtreeIfNeeded()
+      let core = try await waitForBinding(id, view: terminal, workspace: workspace)
+      let input = try #require(terminal.inputSession)
+      let runtime = try #require(workspace.terminalRuntime)
+      try await waitForTerminalModes(runtime, readyText: [(core, project.name)])
+      let sample = "\u{1b}[2J\u{1b}[1;20H右上目标\u{1b}[10;5H下一个目标"
+      await onUtility { input.send(.text(sample)) }
+      try await waitForTerminalModes(runtime, readyText: [(core, "下一个目标")])
+      let original = terminal.frame
+      try #require(main.perform(.find))
+      let bar = main.findBar
+      root.layoutSubtreeIfNeeded()
+      let top = bar.frame
+      let editor = try #require(bar.field.currentEditor())
+      bar.field.stringValue = "右上目标"
+      bar.controlTextDidChange(.init(name: NSControl.textDidChangeNotification))
+      try await poll { bar.count.stringValue == "1/1" && bar.atBottom }
+      root.layoutSubtreeIfNeeded()
+      #expect(bar.frame.maxY < top.minY && terminal.frame == original)
+      #expect(native.firstResponder === editor)
+      let selected = try await Task.detached { try input.selectionSnapshot().get() }.value
+      #expect(selected == "右上目标")
+      bar.field.stringValue = "下一个目标"
+      bar.controlTextDidChange(.init(name: NSControl.textDidChangeNotification))
+      try await poll { bar.count.stringValue == "1/1" && !bar.atBottom }
+      root.layoutSubtreeIfNeeded()
+      #expect(bar.frame == top && terminal.frame == original && native.firstResponder === editor)
+      bar.dismiss(restoreFocus: true)
+      #expect(native.firstResponder === terminal && !bar.atBottom)
+    }
+  }
+
   @Test @MainActor func terminalFindKeepsTheViewportAndConsumesItsOwnKeys() async throws {
     _ = NSApplication.shared
     let window = VisibleWorkspaceWindow(

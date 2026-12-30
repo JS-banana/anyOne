@@ -172,11 +172,24 @@ mod tests {
     }
 
     #[test]
+    fn selection_extent_is_relative_to_the_viewport_and_ignores_non_matches() {
+        let mut t = Terminal::new(16, 6).unwrap();
+        t.write(b"0123456789abcdef\r\nshort");
+        assert_eq!(find(&mut t, "cdef", 0), (1, 1));
+        assert_eq!(t.selection_extent(), Some((1, 16)));
+        assert_eq!(find(&mut t, "short", 0), (1, 1));
+        assert_eq!(t.selection_extent(), Some((2, 5)));
+        assert_eq!(find(&mut t, "absent", 0), (0, 0));
+        assert_eq!(t.selection_extent(), None);
+    }
+
+    #[test]
     fn finds_unicode_across_soft_wraps_and_only_on_the_active_screen() {
         let mut t = Terminal::new(8, 3).unwrap();
         t.write("123456中文报错".as_bytes());
         assert_eq!(find(&mut t, "中文报错", 0), (1, 1));
         assert_eq!(t.selection_text().unwrap(), "中文报错");
+        assert_eq!(t.selection_extent(), Some((1, 8)));
         t.write(b"\x1b[?1049h\x1b[Halternate");
         assert_eq!(find(&mut t, "中文报错", 1), (0, 0));
         assert_eq!(find(&mut t, "alternate", 0), (1, 1));

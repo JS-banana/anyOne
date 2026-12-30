@@ -1409,6 +1409,14 @@ typedef struct {
 typedef struct {
   AnyoneStatus status;
   /**
+   * One-based first row of the visible hit, or zero when outside the viewport.
+   */
+  uint32_t viewport_row;
+  /**
+   * One-based rightmost hit column. Wrapped selections reach the right edge.
+   */
+  uint16_t viewport_column;
+  /**
    * One-based index from newest to oldest. Zero means no selected match.
    */
   size_t index;

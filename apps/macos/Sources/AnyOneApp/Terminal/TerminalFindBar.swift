@@ -7,6 +7,10 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
   let field = NSSearchField()
   let count = NSTextField(labelWithString: "")
   var onDismiss: () -> Void = {}
+  var onPlacement: (Bool) -> Void = { _ in }
+  private(set) var atBottom = false
+  private var match: (row: Int, column: Int)?
+
   private weak var terminal: TerminalView?
   private var pending: Task<Void, Never>?
   private var refresh: Task<Void, Never>?
@@ -30,12 +34,14 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
     field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     field.setContentHuggingPriority(.defaultLow, for: .horizontal)
     field.maximumNumberOfLines = 1
+    field.font = .systemFont(ofSize: 13)
+    field.focusRingType = .default
     count.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
     count.textColor = .secondaryLabelColor
     count.alignment = .center
     count.lineBreakMode = .byTruncatingMiddle
     count.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    count.widthAnchor.constraint(equalToConstant: 72).isActive = true
+    count.widthAnchor.constraint(equalToConstant: 54).isActive = true
     addArrangedSubview(field)
     addArrangedSubview(count)
     for (icon, label, action) in [
@@ -89,8 +95,8 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
       let fade = CABasicAnimation(keyPath: "opacity")
       fade.fromValue = 0.0
       fade.toValue = 1.0
-      let slide = CABasicAnimation(keyPath: "transform.translation.x")
-      slide.fromValue = 8
+      let slide = CABasicAnimation(keyPath: "transform.translation.y")
+      slide.fromValue = -4
       slide.toValue = 0
       let group = CAAnimationGroup()
       group.animations = [fade, slide]
@@ -99,6 +105,29 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
       group.preferredFrameRateRange = MotionTokens.interactiveFrameRate
       layer.add(group, forKey: "anyone.findbar.show")
     }
+  }
+
+  // Geometry comes from the same VT search as the counter. Only the
+  // floating control moves: no extra selection, resize, scroll or PTY input.
+  private func position() {
+    let below: Bool
+    if let terminal, let hit = match, hit.row > 0, hit.column > 0 {
+      if let cursor = terminal.cursor {
+        let metrics = cursor.metrics
+        let top = CGFloat(metrics.inset.y + (hit.row - 1) * metrics.height) / cursor.scale
+        // Leave one cell for a wide glyph ending at the reported column.
+        let right = CGFloat(metrics.inset.x + (hit.column + 1) * metrics.width) / cursor.scale
+        let origin = convert(NSPoint.zero, from: terminal)
+        below = top < bounds.height + 6 && origin.x + right > 0
+      } else {
+        below = hit.row <= 4
+      }
+    } else {
+      below = false
+    }
+    guard atBottom != below else { return }
+    atBottom = below
+    onPlacement(below)
   }
 
   @objc private func close() { dismiss(restoreFocus: true) }
@@ -125,6 +154,8 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
     terminal?.findBar = nil
     if restoreFocus, let terminal { window?.makeFirstResponder(terminal) }
     self.terminal = nil
+    match = nil
+    position()
     needle = ""
     searching = false
     count.stringValue = ""
@@ -208,7 +239,12 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
         if self.outputPending { self.outputChanged() }
         let label = result.map { "\($0.index)/\($0.total)" } ?? "—"
         self.count.stringValue = text.isEmpty ? "" : label
-        self.count.toolTip = result == nil ? "无法查找" : label
+        self.count.toolTip = result == nil ? "无法查找" : result?.total == 0 ? "没有匹配结果" : label
+        self.count.setAccessibilityLabel(self.count.toolTip)
+        self.count.textColor =
+          result?.total == 0 ? DesignTokens.Semantic.waiting.native : .secondaryLabelColor
+        self.match = result.map { ($0.row, $0.column) }
+        self.position()
         if action != UInt32(ANYONE_FIND_REFRESH) { terminal.wake(force: true) }
       }
     }

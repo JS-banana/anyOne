@@ -317,6 +317,7 @@ final class TerminalView: NSView {
       // to its old dimensions. The regular resize draw can take over.
       readingFrame?.attempt = nil
     }
+    if surface != size { findBar?.outputChanged() }
     surfaceAttached = attached
     surface = size
     visible = showing
