@@ -723,13 +723,18 @@ struct CompanionTests {
     let projects = (1...13).map {
       WorkspaceSnapshot.Project(id: Int64($0), name: "P\($0)", root: "/tmp/\($0)")
     }
+    // Projects without sessions now appear under "其他项目". Keep the
+    // intervening projects folded but occupied so P13 genuinely starts offscreen.
+    let middle = (2...12).map { id in
+      WorkspaceSnapshot.Session.make(
+        projectID: Int64(id), cwd: "/tmp/\(id)", lifecycle: AnyoneDormant.rawValue)
+    }
     let source = WorkspaceSnapshot.make(
       projects: projects,
-      sessions: [
-        row(a, AnyoneRunning.rawValue),
-        .make(id: b, projectID: 13, cwd: "/tmp/13", lifecycle: AnyoneDormant.rawValue),
+      sessions: [row(a, AnyoneRunning.rawValue)] + middle + [
+        .make(id: b, projectID: 13, cwd: "/tmp/13", lifecycle: AnyoneDormant.rawValue)
       ], focused: a)
-    main.showSnapshot(source, selected: a, collapsed: [13], now: Date(), preview: nil)
+    main.showSnapshot(source, selected: a, collapsed: Set(2...13), now: Date(), preview: nil)
     let host = try #require(main.window.contentView)
     host.layoutSubtreeIfNeeded()
     // Let the hosting view finish installing its initial scroll target

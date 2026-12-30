@@ -20,11 +20,9 @@ struct WorkspaceSidebarSubcalls: View {
           Button(action: toggle) {
             header(expanded: expanded)
           }
-          .buttonStyle(
-            SidebarRowStyle(
-              radius: DesignTokens.Radius.compact,
-              leadingInset: SidebarAppearance.sessionIconInset)
-          )
+          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
+          .padding(.leading, 38)
+          .padding(.trailing, 10)
           .focusable(interactions: .activate)
           .onKeyPress(.return) {
             toggle()
@@ -39,6 +37,7 @@ struct WorkspaceSidebarSubcalls: View {
           .help(([summary.text] + row.alerts).joined(separator: "\n"))
         } else {
           header(expanded: nil)
+            .padding(.leading, 38).padding(.trailing, 10)
             .accessibilityLabel(summary.text)
         }
         if expanded {
@@ -59,79 +58,59 @@ struct WorkspaceSidebarSubcalls: View {
         }
       }
       .animation(MotionTokens.animation(.disclosure, reduceMotion: reduceMotion), value: expanded)
-      .padding(.bottom, 2)
+      .padding(.top, -5)
+      .padding(.bottom, 4)
     }
   }
 
   private func header(expanded: Bool?) -> some View {
     let running = row.runningSubcalls
     let total = running + row.endedSubcalls
-    let trunkX = DesignTokens.SidebarGeometry.subcallTrunkInList
-    return VStack(alignment: .leading, spacing: 2) {
-      HStack(spacing: 4) {
-        Image(systemName: "chevron.right")
-          .rotationEffect(.degrees(expanded == true ? 90 : 0))
-          .animation(
-            MotionTokens.animation(.disclosure, reduceMotion: reduceMotion), value: expanded
-          )
-          .font(.system(size: 9, weight: .semibold))
-          .foregroundStyle(DesignTokens.Text.tertiary.color)
-          .opacity(expanded == nil ? 0 : 1)
-          .frame(width: 12)
-          .accessibilityHidden(true)
-        if expanded == true {
-          Text("子调用 · \(total)").fixedSize()
-          if running > 0 {
-            Text("· \(running) 运行").foregroundStyle(DesignTokens.Semantic.running.color).fixedSize()
+    let trunk = DesignTokens.SidebarGeometry.subcallTrunkInList - 38
+    return VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 5) {
+        if row.warning == nil {
+          HStack(spacing: 2) {
+            ForEach(row.subcalls.prefix(2)) { call in
+              SidebarAgentMark(agent: call.agentKind, compact: true)
+            }
           }
-          if let warning = row.warning {
-            Text("· \(row.warningCount) 告警").foregroundStyle(warning.tone.color).fixedSize()
-          }
-          Rectangle()
-            .fill(DesignTokens.Stroke.hairline.color)
-            .frame(height: 0.5)
-            .padding(.leading, 4)
-        } else {
-          Text("\(total) 个子调用")
-          if running > 0 {
-            Text("· \(running) 运行").foregroundStyle(DesignTokens.Semantic.running.color)
-          } else {
-            Text("· 已结束")
-          }
-          if let warning = row.warning {
-            Text("· \(row.warningCount) 告警").foregroundStyle(warning.tone.color).fixedSize()
-          }
-          Spacer(minLength: 0)
         }
+        Text("\(total) 个子调用").lineLimit(1)
+        if let warning = row.warning {
+          Label("\(row.warningCount) 告警", systemImage: "exclamationmark.triangle")
+            .foregroundStyle(warning.tone.color).layoutPriority(1)
+        } else if running == 0 {
+          Text("已结束").foregroundStyle(DesignTokens.Text.tertiary.color)
+        } else if running != total || expanded == true {
+          Text("\(running) 运行").foregroundStyle(DesignTokens.Semantic.running.color)
+        }
+        if let expanded {
+          Image(systemName: "chevron.right")
+            .font(.system(size: 9, weight: .semibold))
+            .rotationEffect(.degrees(expanded ? 90 : 0))
+            .animation(
+              MotionTokens.animation(.disclosure, reduceMotion: reduceMotion), value: expanded)
+        }
+        Spacer(minLength: 0)
       }
       .lineLimit(1)
-      .minimumScaleFactor(0.92)
-      .frame(minHeight: 22)
+      .padding(.leading, 24)
+      .frame(height: 26)
       if row.extraRunningSubcalls > 0 {
-        Text("其中 \(row.extraRunningSubcalls) 个未列出").padding(.leading, 16)
+        Text("其中 \(row.extraRunningSubcalls) 个未列出").padding(.leading, 24)
       }
     }
-    .font(.system(size: 11, weight: .medium).monospacedDigit())
+    .font(.system(size: 11.5).monospacedDigit())
     .foregroundStyle(DesignTokens.Text.secondary.color)
-    .padding(.vertical, 2)
-    .padding(.leading, trunkX - 6)
-    .padding(.trailing, 6)
     .overlay(alignment: .leading) {
-      if expanded == true {
-        GeometryReader { proxy in
-          let x = trunkX + 0.5
-          Path { path in
-            path.move(to: CGPoint(x: x, y: 20))
-            path.addLine(to: CGPoint(x: x, y: proxy.size.height))
-          }
-          .stroke(
-            DesignTokens.Stroke.tree.color,
-            lineWidth: contrast == .increased ? 1.4 : 1)
-        }
+      SidebarBranch(last: expanded != true, elbow: 13, curveRadius: 5)
+        .stroke(DesignTokens.Stroke.tree.color, lineWidth: contrast == .increased ? 1.4 : 1)
+        .frame(width: 11).padding(.leading, trunk)
         .allowsHitTesting(false)
-      }
     }
-    .contentShape(Rectangle())
+    // Only the connector overlaps the selection rim.
+    .contentShape(Rectangle().inset(by: 2))
   }
 
   private func toggle() {

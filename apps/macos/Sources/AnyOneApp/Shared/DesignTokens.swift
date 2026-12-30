@@ -91,6 +91,7 @@ enum DesignTokens {
     static let iconTile = Tone(
       0xffffff, 0x0f172a, darkAlpha: 0.055, lightAlpha: 0.045,
       darkHC: 0x252a38, lightHC: 0xeceff4, darkHCAlpha: 1, lightHCAlpha: 1)
+    static let stageEdge = Tone(0x191d2a, 0xf3f4f7, darkHC: 0x12141c, lightHC: 0xeceef2)
     static let signalBase = Tone(0x1c2030, 0xe8edf7, darkHC: 0x151926, lightHC: 0xdce4f4)
   }
 
@@ -186,7 +187,6 @@ enum DesignTokens {
     static let cardHeaderHeight: CGFloat = 40
     static let plusSize: CGFloat = 28
     static let plusTrailing: CGFloat = 7
-    static let gitRowHeight: CGFloat = 26
     static let sessionInset: CGFloat = 6
     static let sessionVerticalPad: CGFloat = 3
     static let sessionPillHeight: CGFloat = 52

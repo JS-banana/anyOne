@@ -3,10 +3,11 @@ import SwiftUI
 /// The name, checkout and launch action have independent targets. Reserving
 /// the menu slot keeps both the title and the plus still during tracking.
 struct ProjectHeader<MenuContent: View>: View {
-  private enum Target { case name, branch, more, launch }
+  private enum Target { case name, branch, more }
   let group: WorkspaceSidebarContent.Group
   let active: Bool
   let narrow: Bool
+  @FocusState.Binding var launchFocus: Int64?
   let launching: Bool
   let copiedRoot: Bool
   let canManage: Bool
@@ -16,6 +17,8 @@ struct ProjectHeader<MenuContent: View>: View {
   let changes: () -> Void
   let newSession: () -> Void
   let registerLaunch: (NSView) -> Void
+  let move: (Int) -> Void
+  let returnToSessions: () -> Void
   @ViewBuilder let menu: () -> MenuContent
 
   @State private var hovering = false
@@ -25,14 +28,42 @@ struct ProjectHeader<MenuContent: View>: View {
   private var tint: Color { SidebarAppearance.folderColor(group.id) }
   private var root: String { WorkspaceDirectory.display(group.root) }
   private var branch: String? { group.git.isReady ? group.git.branch : nil }
-  private var reveal: Bool { hovering || focused != nil || launching || contrast == .increased }
+  private var other: Bool { group.sessions.isEmpty }
+  private var launchFocused: Bool { launchFocus == group.id }
+  private var reveal: Bool {
+    hovering || focused != nil || launchFocused || launching || contrast == .increased
+  }
 
   var body: some View {
     HStack(spacing: 4) {
       name
         .layoutPriority(1)
+      if let hint = group.parentHint {
+        Text(verbatim: hint)
+          .lineLimit(1).truncationMode(.middle)
+          .font(.system(size: 11))
+          .foregroundStyle(DesignTokens.Text.secondary.color)
+          .help(root)
+          .layoutPriority(0.5)
+      }
       if group.git.isReady {
         checkout
+      } else if group.git.failed || group.git.refreshing {
+        Button(action: changes) {
+          Image(
+            systemName: group.git.failed
+              ? "exclamationmark.triangle" : "arrow.triangle.2.circlepath"
+          )
+          .font(.system(size: 11)).frame(width: 24, height: 26)
+          .foregroundStyle(
+            group.git.failed
+              ? DesignTokens.Semantic.warning.color : DesignTokens.Text.secondary.color
+          )
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
+        .accessibilityLabel(group.git.failed ? "读取改动失败，重新检查" : "正在核对工作树")
+        .help(group.git.failed ? "读取失败，点按重试" : "正在核对工作树…")
       }
       Spacer(minLength: 0)
       Menu {
@@ -65,22 +96,40 @@ struct ProjectHeader<MenuContent: View>: View {
       }
       .buttonStyle(
         ProjectLaunchStyle(
-          current: active, open: launching, focused: focused == .launch,
+          current: active, open: launching, focused: launchFocused, other: other,
           highContrast: contrast == .increased)
       )
-      .focusable(interactions: .activate)
-      .focused($focused, equals: .launch)
+      .focusable(interactions: [.activate, .edit])
+      .focusEffectDisabled()
+      .focused($launchFocus, equals: group.id)
+      .onKeyPress(.return) {
+        newSession()
+        return .handled
+      }
+      .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { key in
+        move(key.key == .upArrow ? -1 : 1)
+        return .handled
+      }
+      .onKeyPress(.rightArrow) {
+        guard !other else { return .ignored }
+        returnToSessions()
+        return .handled
+      }
       .accessibilityLabel("在\(group.name)新建会话")
       .background(WorkspaceControlAnchor(register: registerLaunch).allowsHitTesting(false))
       .accessibilityValue(launching ? "已展开" : "")
       .accessibilityHint("按住 ⌥ 选择工作目录")
       .help("在\(group.name)新建会话（按住 ⌥ 选择工作目录）")
     }
-    .padding(.leading, 11)
+    .padding(.leading, other ? 12 : 11)
     .padding(.trailing, DesignTokens.SidebarGeometry.plusTrailing)
-    .frame(height: SidebarAppearance.projectHeader)
+    .frame(height: other ? 36 : SidebarAppearance.projectHeader)
     .background {
-      if active {
+      if other {
+        if hovering || launching || launchFocused {
+          RoundedRectangle(cornerRadius: 8).fill(DesignTokens.Fill.rowHover.color)
+        }
+      } else if active {
         DesignTokens.Surface.cardHeaderActive.color
         tint.opacity(0.07)
       } else if !group.collapsed {
@@ -100,25 +149,36 @@ struct ProjectHeader<MenuContent: View>: View {
   }
 
   private var name: some View {
-    Button(action: toggle) {
-      HStack(spacing: 6) {
-        Image(systemName: "chevron.right")
-          .font(.system(size: 9, weight: .semibold))
-          .rotationEffect(.degrees(group.collapsed ? 0 : 90))
-          .animation(
-            MotionTokens.animation(.disclosure, reduceMotion: reduceMotion), value: group.collapsed
-          )
-          .frame(width: 11)
-          .foregroundStyle(DesignTokens.Text.tertiary.color)
-        if !narrow || copiedRoot || branch == nil {
+    Button(action: other ? newSession : toggle) {
+      HStack(spacing: other ? 9 : 6) {
+        if !other {
+          Image(systemName: "chevron.right")
+            .font(.system(size: 9, weight: .semibold))
+            .rotationEffect(.degrees(group.collapsed ? 0 : 90))
+            .animation(
+              MotionTokens.animation(.disclosure, reduceMotion: reduceMotion),
+              value: group.collapsed
+            )
+            .frame(width: 11)
+            .foregroundStyle(DesignTokens.Text.tertiary.color)
+        }
+        if other || !narrow || copiedRoot || branch == nil {
           Image(systemName: copiedRoot ? "checkmark.circle.fill" : "folder")
             .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(copiedRoot ? DesignTokens.Semantic.success.color : tint)
+            .foregroundStyle(
+              copiedRoot
+                ? DesignTokens.Semantic.success.color
+                : other ? DesignTokens.Text.tertiary.color : tint
+            )
             .frame(width: 16)
         }
         Text(group.name)
-          .font(.system(size: 14, weight: active ? .semibold : .medium))
-          .foregroundStyle(DesignTokens.Text.primary.color)
+          .font(
+            .system(size: other ? 13 : 14, weight: other ? .regular : active ? .semibold : .medium)
+          )
+          .foregroundStyle(
+            other ? DesignTokens.Text.secondary.color : DesignTokens.Text.primary.color
+          )
           .lineLimit(1)
           .truncationMode(.middle)
       }
@@ -130,7 +190,7 @@ struct ProjectHeader<MenuContent: View>: View {
     .accessibilityLabel(group.name)
     .accessibilityValue(
       [
-        group.collapsed ? "已折叠" : "已展开", group.git.scope(in: group.root),
+        other ? "没有会话，点按新建" : group.collapsed ? "已折叠" : "已展开", group.git.scope(in: group.root),
         branch.map { "分支 \($0)" }, pointDetail, copiedRoot ? "已拷贝项目根路径" : root,
       ].compactMap { $0 }.joined(separator: "，")
     )
@@ -147,7 +207,9 @@ struct ProjectHeader<MenuContent: View>: View {
     ].compactMap { $0 }.joined(separator: " · ")
     return Button(action: changes) {
       HStack(spacing: 3) {
-        if !narrow && !summary.showsChanges || branch == nil { GitBranchIcon(size: 10) }
+        if !other && !group.collapsed && !narrow && !summary.showsChanges || branch == nil {
+          GitBranchIcon(size: 10)
+        }
         if let branch {
           Text(branch).lineLimit(1).truncationMode(.middle)
         }
@@ -182,6 +244,7 @@ private struct ProjectLaunchStyle: ButtonStyle {
   let current: Bool
   let open: Bool
   let focused: Bool
+  let other: Bool
   let highContrast: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.isEnabled) private var enabled
@@ -193,12 +256,18 @@ private struct ProjectLaunchStyle: ButtonStyle {
     let action = DesignTokens.Semantic.action.color
     let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
     return configuration.label
-      .foregroundStyle(open ? DesignTokens.Text.onAccent.color : action)
+      .foregroundStyle(
+        open
+          ? DesignTokens.Text.onAccent.color
+          : other && !highlighted ? DesignTokens.Text.secondary.color : action
+      )
       .rotationEffect(.degrees(open ? 45 : 0))
       .background {
-        shape.fill(action.opacity(open ? 1 : highlighted ? 0.24 : current ? 0.16 : 0.07))
+        shape.fill(
+          action.opacity(open ? 1 : highlighted ? 0.24 : current ? 0.16 : other ? 0 : 0.07))
         shape.strokeBorder(
-          action.opacity(highContrast || focused ? 1 : highlighted ? 0.75 : current ? 0.44 : 0.23),
+          action.opacity(
+            highContrast || focused ? 1 : highlighted ? 0.75 : current ? 0.44 : other ? 0 : 0.23),
           lineWidth: focused ? 2 : 1)
       }
       .opacity(enabled ? 1 : 0.45)

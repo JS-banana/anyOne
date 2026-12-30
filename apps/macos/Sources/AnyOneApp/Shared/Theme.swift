@@ -33,8 +33,8 @@ enum Theme {
   static let muted = DesignTokens.Text.tertiary
   static let amber = DesignTokens.Semantic.waiting
   static let warning = DesignTokens.Semantic.warning
-  static let running = DesignTokens.Semantic.accent
-  static let ready = DesignTokens.Semantic.gitAdded
+  static let running = DesignTokens.Semantic.running
+  static let ready = DesignTokens.Semantic.success
   static let error = DesignTokens.Semantic.error
   static let highlight = DesignTokens.Semantic.running
   static let success = DesignTokens.Semantic.success

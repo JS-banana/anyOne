@@ -54,6 +54,85 @@ struct SidebarFlowTests {
     }
   }
 
+  @Test(arguments: [240.0, 300, 308, 390, 420])
+  func activityAndOverflowDoNotMoveTheLaunchColumnOrFirstProject(width: CGFloat) throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 1353, height: 853))
+    defer { main.window.close() }
+    let root = try #require(main.window.contentView)
+    for busy in [false, true, false] {
+      let sample = WorkspaceScenes.snapshot(busy: busy)
+      let folded: Set<Int64> = [busy ? 3 : 2]
+      main.showSnapshot(
+        sample, selected: sample.focused, collapsed: folded, now: WorkspaceScenes.now, preview: nil)
+      main.setSidebarPreferences(.init(width: width, collapsed: folded), persist: false)
+      root.layoutSubtreeIfNeeded()
+      _ = try #require(main.snapshotPNG())
+      let state = main.sidebarState
+      let first = try #require(state.projectAnchors.object(forKey: 1))
+      let pet = try #require(state.companion)
+      let area = try #require(first.enclosingScrollView)
+      #expect(pet.bounds.height == 88)
+      #expect(first.convert(first.bounds, to: pet).minY == 95)
+      #expect(area.bounds.height == (busy ? 639 : 673))
+      for group in state.content.groups {
+        let key = NSNumber(value: group.id)
+        let card = try #require(state.projectAnchors.object(forKey: key))
+        let button = try #require(state.launchAnchors.object(forKey: key))
+        #expect(card.bounds.height == (group.sessions.isEmpty ? 36 : 40))
+        let frame = button.convert(button.bounds, to: root)
+        #expect(frame.width == 28 && frame.height == 28)
+        #expect(abs(frame.midX - (width - 32)) <= 0.5)
+      }
+      let selected = try #require(sample.focused)
+      let target = try #require(state.sessionAnchors.object(forKey: selected as NSUUID))
+      let row = target.convert(target.bounds, to: pet)
+      #expect(row == CGRect(x: 15, y: 140, width: width - 31, height: 52))
+      #expect(main.selection == selected)
+    }
+  }
+
+  @Test(arguments: [499, 500])
+  func hidingCompanionReclaimsOnlyItsOwnStage(height: Int) throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 960, height: height + 44))
+    defer { main.window.close() }
+    let sample = WorkspaceScenes.snapshot(busy: true)
+    main.showSnapshot(
+      sample, selected: sample.focused, collapsed: [3], now: WorkspaceScenes.now, preview: nil)
+    let state = main.sidebarState
+    for shown in [true, false, true] {
+      main.setSidebarPreferences(
+        .init(width: 308, showsCompanion: shown, collapsed: [3]), persist: false)
+      _ = try #require(main.snapshotPNG())
+      let header = try #require(state.projectAnchors.object(forKey: 1))
+      let host = main.sidebarHost.view
+      let f = header.convert(header.bounds, to: host)
+      let top = host.isFlipped ? f.minY : host.bounds.height - f.maxY
+      #expect(top == (shown ? (height == 499 ? 83 : 95) : 9))
+      #expect(main.selection == sample.focused)
+      #expect(state.content.bridge.count == (shown ? sample.projects.count : 0))
+      if shown {
+        let stage = try #require(state.companion)
+        #expect(stage.bounds.height == (height == 499 ? 76 : 88))
+      }
+    }
+  }
+
+  @Test func duplicateProjectsAndWorktreeLeavesKeepTheirParents() throws {
+    let a = WorkspaceSnapshot.Project(id: 1, name: "App", root: "/A/App")
+    let b = WorkspaceSnapshot.Project(id: 2, name: "App", root: "/B/App")
+    let rows = ["/A/App", "/A/wt/ui", "/B/wt2/ui", "/C/wt/docs"].map {
+      WorkspaceSnapshot.Session.make(projectID: 1, cwd: $0, agentKind: "shell", title: "服务")
+    }
+    let content = WorkspaceSidebarContent(snapshot: .make(projects: [a, b], sessions: rows))
+    #expect(content.groups.map(\.parentHint) == ["A", "B"])
+    let group = try #require(content.groups.first)
+    #expect(group.sessions.map(\.checkoutLabel) == [nil, "wt/ui", "wt2/ui", "docs"])
+    #expect(group.sessions.map(\.directory?.path) == rows.map(\.cwd))
+    #expect(content.visibleSessions == rows.map(\.id))
+  }
+
   @Test func onlyAnExplicitSelectionHighlightsItsProjectAndRing() {
     let a = WorkspaceSnapshot.Project(id: 1, name: "alpha", root: "/alpha")
     let b = WorkspaceSnapshot.Project(id: 2, name: "beta", root: "/beta")
@@ -90,7 +169,7 @@ struct SidebarFlowTests {
     #expect(!state.showsFlow(reduceMotion: false))
   }
 
-  @Test(arguments: [true, false], [(240.0, 9), (300, 12), (390, 16), (420, 16)])
+  @Test(arguments: [true, false], [(240.0, 9), (300, 12), (308, 12), (390, 16), (420, 16)])
   func bridgeTargetsStayBetweenTheCompanionAndActivityButtons(
     compact: Bool, dimensions: (CGFloat, Int)
   ) {

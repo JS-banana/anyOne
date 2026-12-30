@@ -177,6 +177,7 @@ struct WorkspaceSidebar: View {
   var registerActivity: (NSView) -> Void = { _ in }
   var manageProject: (WorkspaceSidebarContent.Group, ProjectAction) -> Void = { _, _ in }
   var selectSession: (UUID) -> Void = { _ in }
+  var leaveSidebar: () -> Void = {}
   var visitBridge: (BridgePoint) -> Void = { _ in }
   var showCompanion: () -> Void = {}
   var stroll: () -> Void = {}
@@ -192,21 +193,16 @@ struct WorkspaceSidebar: View {
   var openSettings: () -> Void = {}
   var showShortcuts: () -> Void = {}
   var registerShortcuts: (NSView) -> Void = { _ in }
-  @Environment(\.colorScheme) private var colorScheme
   @Environment(\.colorSchemeContrast) private var systemContrast
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var previewContrast: ColorSchemeContrast?
   private var contrast: ColorSchemeContrast { previewContrast ?? Theme.contrast(systemContrast) }
+  @FocusState private var focusedLauncher: Int64?
   @FocusState private var focusedSession: UUID?
   @FocusState private var addProjectFocused: Bool
 
   private func header(width: CGFloat, stage: Stage) -> some View {
-    let badges = state.content.activity.badges
     let lane = state.notice.map { CompanionLane($0, content: state.content, width: width) }
-    let inset = SidebarAppearance.inset
-    let projects = state.content.groups.count
-    let sessions = state.content.groups.reduce(0) { $0 + $1.sessions.count }
-
     return VStack(spacing: 0) {
       if state.showsCompanion {
         let allowCompanionMotion =
@@ -251,214 +247,120 @@ struct WorkspaceSidebar: View {
           allowCompanionMotion ? MotionTokens.animation(.panel, reduceMotion: false) : nil,
           value: state.notice)
       }
-
-      if !state.content.groups.isEmpty {
-        activityStrip(width: width, badges: badges)
-          .padding(.horizontal, inset)
-          .padding(.top, state.showsCompanion ? 2 : 8)
-      }
-
-      sectionBar(width: width, projects: projects, sessions: sessions, inset: inset, stage: stage)
     }
   }
 
-  private func activityStrip(
-    width: CGFloat, badges: [WorkspaceSidebarContent.Activity.Badge]
-  ) -> some View {
-    let strip = RoundedRectangle(cornerRadius: DesignTokens.Radius.strip, style: .continuous)
-    let innerRadius = DesignTokens.Radius.row
-    let buttonWidth: CGFloat = width < 276 ? 26 : 30
-    // Keep the popover anchor on the same container when the counters
-    // replace the idle label and vice versa.
-    return VStack(spacing: 0) {
-      if badges.isEmpty {
-        let allSessions = state.content.groups.flatMap(\.sessions)
-        let allReady =
-          !allSessions.isEmpty && allSessions.allSatisfy { !$0.displaced && $0.status.ready }
-        let statusText = allReady ? "全部就绪" : "暂无活动"
-        let dotColor =
-          allReady ? DesignTokens.Semantic.success.color : DesignTokens.Text.tertiary.color
-        let label = HStack(spacing: 6) {
-          Circle()
-            .fill(dotColor)
-            .frame(width: 6, height: 6)
-            .accessibilityHidden(true)
-          Text(statusText)
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(
-              allReady ? DesignTokens.Text.primary.color : DesignTokens.Text.secondary.color)
-          Spacer(minLength: 0)
-          if state.showsCompanion {
-            Text("此刻")
-              .font(.system(size: 11))
-              .foregroundStyle(DesignTokens.Text.secondary.color)
-            Image(systemName: "chevron.right")
-              .font(.system(size: 9, weight: .semibold))
-              .foregroundStyle(DesignTokens.Text.tertiary.color)
-              .accessibilityHidden(true)
-          }
-        }
-        .padding(.horizontal, 10)
-        .frame(maxWidth: .infinity, minHeight: 26)
-        .contentShape(Rectangle())
-
-        if state.showsCompanion {
-          Button(action: showCompanion) {
-            label
-          }
-          .buttonStyle(SidebarRowStyle(radius: innerRadius))
-          .disabled(!state.canManage)
-          .accessibilityLabel("\(statusText)，点按查看此刻")
-          .help("\(statusText)，点按打开「此刻」")
-        } else {
-          label
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(statusText)
-        }
-      } else {
-        HStack(spacing: 0) {
-          ForEach(WorkspaceSidebarContent.Activity.counterOrder, id: \.self) { kind in
-            let count = state.content.activity[kind].count
-            let enabled = count > 0
-            Button {
-              openActivity(kind)
-            } label: {
-              HStack(alignment: .firstTextBaseline, spacing: width < 276 ? 3 : 4) {
-                Text(verbatim: count > 99 ? "99+" : String(count))
-                  .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                  .foregroundStyle(enabled ? kind.tint.color : DesignTokens.Text.tertiary.color)
-                Text(kind.rawValue)
-                  .font(.system(size: width < 276 ? 11 : 11.5, weight: .medium))
-                  .foregroundStyle(
-                    enabled ? DesignTokens.Text.primary.color : DesignTokens.Text.tertiary.color)
-              }
-              .lineLimit(1)
-              .minimumScaleFactor(0.9)
-              .frame(maxWidth: .infinity, minHeight: 26)
-              .contentShape(Rectangle())
+  private var activityStrip: some View {
+    let activity = state.content.activity
+    return HStack(spacing: 3) {
+      ForEach(WorkspaceSidebarContent.Activity.counterOrder, id: \.self) { kind in
+        let count = activity[kind].count
+        if count > 0 {
+          Button {
+            openActivity(kind)
+          } label: {
+            HStack(spacing: 4) {
+              Text(verbatim: count > 99 ? "99+" : String(count)).monospacedDigit().fontWeight(
+                .semibold)
+              Text(kind == .working ? "运行" : kind.rawValue)
             }
-            .buttonStyle(SidebarRowStyle(radius: innerRadius))
-            .disabled(!state.canManage || !enabled)
-            .accessibilityLabel("\(kind.rawValue)，\(count) 个会话")
-            .accessibilityHint("打开\(kind.rawValue)列表")
-            .help("查看\(kind.rawValue)的会话")
-            Rectangle()
-              .fill(DesignTokens.Stroke.subtle.color)
-              .frame(width: 0.5, height: 12)
-              .accessibilityHidden(true)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(kind.tint.color)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, minHeight: 27)
+            .contentShape(Rectangle())
           }
-          projectButton("list.bullet", "全部活动") { openActivity(nil) }
-            .frame(width: buttonWidth)
+          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
+          .accessibilityLabel("\(count) \(kind.rawValue)")
+          .help("查看\(kind.rawValue)的会话")
         }
       }
-    }
-    .padding(2)
-    .frame(height: 30)
-    .background(alignment: .trailing) {
-      WorkspaceControlAnchor(register: registerActivity)
-        .frame(width: buttonWidth)
-        .allowsHitTesting(false)
-    }
-    .background(DesignTokens.Surface.card.color.opacity(0.75), in: strip)
-    .overlay {
-      strip.strokeBorder(
-        DesignTokens.Stroke.hairline.color,
-        lineWidth: contrast == .increased ? 1 : 0.5)
-    }
-  }
-
-  private func sectionBar(
-    width: CGFloat, projects: Int, sessions: Int, inset: CGFloat, stage: Stage
-  ) -> some View {
-    let counts = HStack(spacing: 6) {
-      Text("项目")
-        .font(.system(size: 11.5, weight: .semibold))
-        .foregroundStyle(DesignTokens.Text.secondary.color)
-      Text(verbatim: String(projects))
-        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-        .foregroundStyle(DesignTokens.Text.primary.color)
-        .padding(.horizontal, 5.5)
-        .padding(.vertical, 1)
-        .background(
-          DesignTokens.Fill.chip.color,
-          in: RoundedRectangle(cornerRadius: DesignTokens.Radius.chip, style: .continuous))
-      if width >= 268 {
-        Text("· \(sessions) 会话")
-          .font(.system(size: 11).monospacedDigit())
+      Button {
+        openActivity(nil)
+      } label: {
+        Image(systemName: "waveform.path.ecg")
           .foregroundStyle(DesignTokens.Text.secondary.color)
-          .lineLimit(1)
+          .font(.system(size: 14))
+          .frame(width: 26, height: 26)
+          .contentShape(Rectangle())
       }
+      .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
+      .accessibilityLabel("全部活动")
+      .help("查看全部活动会话（⇧⌘J 直接定位）")
+      .background(WorkspaceControlAnchor(register: registerActivity).allowsHitTesting(false))
     }
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel("\(projects) 个项目，\(sessions) 个会话")
-    .accessibilityAddTraits(.isHeader)
-
-    return HStack(spacing: 4) {
-      if state.content.bridge.count == 1, let point = state.content.bridge.first {
-        Button {
-          visitBridge(point)
-        } label: {
-          counts.frame(minHeight: SidebarArch.targetSize).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("展开并定位项目，保留当前会话")
-        .help("定位项目 \(point.help)")
-        .disabled(!state.canManage)
-      } else {
-        counts.help("\(projects) 个项目，\(sessions) 个主会话")
-      }
-      Spacer(minLength: 0)
-      addProjectPill
-    }
-    .padding(.leading, inset + 2)
-    .padding(.trailing, inset)
-    .frame(height: stage.compact ? 30 : 34)
+    .disabled(!state.canManage)
+    .padding(.horizontal, 12)
+    .frame(height: 34)
+    .background(DesignTokens.Fill.rowHover.color)
   }
 
-  private var addProjectPill: some View {
-    let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.compact, style: .continuous)
-    return Button(action: addProject) {
-      HStack(spacing: 4) {
-        Image(systemName: "plus")
-          .font(.system(size: 10.5, weight: .semibold))
-        Text("添加项目")
-          .font(.system(size: 11.5, weight: .medium))
-      }
-      .foregroundStyle(DesignTokens.Text.primary.color)
-      .padding(.horizontal, 8)
-      .frame(height: 22)
-      .background(DesignTokens.Fill.chip.color, in: shape)
-      .overlay {
-        shape.strokeBorder(
-          DesignTokens.Stroke.hairline.color,
-          lineWidth: contrast == .increased ? 1 : 0.5)
-      }
-      .contentShape(Rectangle())
+  private var addProjectButton: some View {
+    Button(action: addProject) {
+      Label("添加项目", systemImage: "folder.badge.plus")
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(DesignTokens.Text.secondary.color)
+        .fixedSize()
+        .padding(.horizontal, 7)
+        .frame(height: 29)
+        .contentShape(Rectangle())
     }
     .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
-    .focusable(interactions: .activate)
+    .focusable(interactions: [.activate, .edit])
     .focused($addProjectFocused)
     .accessibilityLabel("添加项目")
     .help("添加项目（⇧⌘O）")
     .disabled(!state.canManage)
   }
 
+  private func projects(width: CGFloat) -> some View {
+    let groups = state.content.groups
+    let open = groups.filter { !$0.sessions.isEmpty }
+    let other = groups.filter { $0.sessions.isEmpty }
+    return VStack(spacing: 0) {
+      ForEach(open + other) { group in
+        if group.id == other.first?.id {
+          HStack(spacing: 7) {
+            Text("其他项目").font(.system(size: 12, weight: .medium))
+            Text(verbatim: "\(other.count)").font(.system(size: 11).monospacedDigit())
+          }
+          .foregroundStyle(DesignTokens.Text.secondary.color)
+          .accessibilityElement(children: .combine)
+          .accessibilityAddTraits(.isHeader)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.leading, 8)
+          .frame(height: 22)
+          .padding(.top, open.isEmpty ? 0 : 13)
+          .padding(.bottom, 5)
+        }
+        projectGroup(group, width: width)
+          .id(group.id)
+          .padding(.top, !group.sessions.isEmpty && group.id != open.first?.id ? 10 : 0)
+      }
+    }
+    .padding(.horizontal, SidebarAppearance.inset)
+    .padding(.trailing, 1)
+    .padding(.bottom, 12)
+  }
+
   var body: some View {
     GeometryReader { geometry in
+      let stage = Stage(compact: geometry.size.height < 500)
       VStack(spacing: 0) {
-        header(width: geometry.size.width, stage: Stage(compact: geometry.size.height < 500))
+        header(width: geometry.size.width, stage: stage)
 
         ScrollViewReader { scroll in
           ScrollView {
-            VStack(spacing: 10) {
-              ForEach(state.content.groups) { group in
-                projectGroup(group, width: geometry.size.width)
-                  .id(group.id)
-              }
+            projects(width: geometry.size.width)
+          }
+          // A legacy scroll gutter must not shift the launch targets when a
+          // session, activity count or subcall first causes overflow.
+          .scrollIndicators(.never, axes: .vertical)
+          .onChange(of: focusedLauncher) { _, id in
+            if let id {
+              let key = state.launchAnchors.object(forKey: NSNumber(value: id))
+              if key?.visibleRect.size != key?.bounds.size { scroll.scrollTo(id, anchor: .top) }
             }
-            .padding(.horizontal, SidebarAppearance.inset)
-            .padding(.trailing, 1)
-            .padding(.bottom, 12)
           }
           .sidebarFlow(
             enabled: state.content.selectedProjectID != nil
@@ -483,12 +385,19 @@ struct WorkspaceSidebar: View {
             }
           }
         }
-
-        Rectangle()
-          .fill(DesignTokens.Stroke.hairline.color)
-          .frame(height: 0.5)
-          .accessibilityHidden(true)
+        .padding(.top, state.showsCompanion ? 6 : 8)
+        if !state.content.activity.ordered.isEmpty { activityStrip }
         footer
+      }
+      .background(alignment: .top) {
+        if state.showsCompanion {
+          LinearGradient(
+            colors: [DesignTokens.Surface.stageEdge.color, .clear],
+            startPoint: .top, endPoint: .bottom
+          )
+          .frame(height: 34).padding(.top, stage.height)
+          .allowsHitTesting(false)
+        }
       }
     }
     .background(WorkspaceBackdrop(area: .sidebar, highContrast: contrast == .increased))
@@ -511,6 +420,13 @@ struct WorkspaceSidebar: View {
     } isTargeted: {
       targetingFolder = $0
     }
+    .onKeyPress(.escape) {
+      guard focusedSession != nil || focusedLauncher != nil || addProjectFocused else {
+        return .ignored
+      }
+      leaveSidebar()
+      return .handled
+    }
     .onChange(of: reduceMotion) { cancelGuide() }
     .onChange(of: state.focusRequest) {
       let visible = state.content.visibleSessions
@@ -518,6 +434,8 @@ struct WorkspaceSidebar: View {
         focusedSession = selected
       } else if let first = visible.first {
         focusedSession = first
+      } else if state.canManage, let first = state.content.groups.first {
+        focusedLauncher = first.id
       } else if state.canManage {
         addProjectFocused = true
       }
@@ -527,27 +445,32 @@ struct WorkspaceSidebar: View {
   private var footer: some View {
     let updating = state.content.daemonUpdating || state.daemonRestartRequested
     return HStack(spacing: 4) {
-      footerButton("gearshape", "设置", "⌘,", action: openSettings)
-      footerButton("command", "键盘快捷键", "⌘/", action: showShortcuts)
-        .background(WorkspaceControlAnchor(register: registerShortcuts).allowsHitTesting(false))
-      Spacer(minLength: 3)
+      addProjectButton
+      Spacer(minLength: 0)
       if state.content.daemonOutdated || updating {
-        Button(updating ? "正在更新…" : "守护进程待更新", action: restartDaemon)
-          .buttonStyle(.bordered)
-          .controlSize(.small)
-          .disabled(updating || !state.content.daemonAliveSessionsValid)
-      } else {
-        projectButton(
-          "clock.arrow.circlepath", "历史会话", text: "历史会话",
-          tint: DesignTokens.Text.secondary.color, action: openHistory
-        )
-        .help("历史会话（⌘Y）")
+        Button(action: restartDaemon) {
+          Image(systemName: updating ? "hourglass" : "exclamationmark.triangle")
+            .foregroundStyle(DesignTokens.Semantic.warning.color)
+            .frame(width: 26, height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
+        .disabled(updating || !state.content.daemonAliveSessionsValid)
+        .accessibilityLabel(updating ? "正在更新守护进程" : "守护进程待更新")
+        .help(updating ? "正在更新守护进程" : "守护进程待更新，点按查看详情")
       }
+      footerButton("clock.arrow.circlepath", "历史会话", "⌘Y", action: openHistory)
+      footerButton("keyboard", "键盘快捷键", "⌘/", action: showShortcuts)
+        .background(WorkspaceControlAnchor(register: registerShortcuts).allowsHitTesting(false))
+      footerButton("gearshape", "设置", "⌘,", action: openSettings)
     }
     .foregroundStyle(DesignTokens.Text.secondary.color)
-    .padding(.horizontal, 10)
-    .frame(height: 34)
+    .padding(.horizontal, 11)
+    .frame(height: 42)
     .background(DesignTokens.Surface.chrome.color)
+    .overlay(alignment: .top) {
+      Rectangle().fill(DesignTokens.Stroke.hairline.color).frame(height: 0.5)
+        .accessibilityHidden(true)
+    }
   }
 
   private func footerButton(
@@ -555,8 +478,8 @@ struct WorkspaceSidebar: View {
   ) -> some View {
     Button(action: action) {
       Image(systemName: symbol)
-        .font(.system(size: 13, weight: .medium))
-        .frame(width: 26, height: 24)
+        .font(.system(size: 14, weight: .regular))
+        .frame(width: 28, height: 28)
         .contentShape(Rectangle())
     }
     .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
@@ -570,11 +493,12 @@ struct WorkspaceSidebar: View {
     let folderAccent = SidebarAppearance.folderColor(group.id)
     let active = state.content.selectedProjectID == group.id
     let point = group.collapsed ? BridgePoint(group) : nil
-    let showsGitRow = group.git.failed || (!group.git.isReady && group.git.refreshing)
+    let other = group.sessions.isEmpty
     return VStack(spacing: 0) {
       VStack(spacing: 0) {
         ProjectHeader(
           group: group, active: active, narrow: width < 278,
+          launchFocus: $focusedLauncher,
           launching: state.launchProject == group.id,
           copiedRoot: state.confirmsRootCopy(for: group),
           canManage: state.canManage, contrast: contrast, pointDetail: point?.detail,
@@ -588,6 +512,15 @@ struct WorkspaceSidebar: View {
           registerLaunch: { view in
             state.launchAnchors.setObject(view, forKey: NSNumber(value: group.id))
           },
+          move: { step in moveLauncher(from: group.id, step: step) },
+          returnToSessions: {
+            if group.collapsed { toggleProject(group.id) }
+            if let row = group.sessions.first(where: { $0.id == state.content.selected })
+              ?? group.sessions.first
+            {
+              focusedSession = row.id
+            }
+          },
           menu: { projectMenu(group) }
         )
         .background {
@@ -597,7 +530,7 @@ struct WorkspaceSidebar: View {
           .allowsHitTesting(false)
         }
         .padding(.horizontal, 1)
-        .padding(.top, 1)
+        .padding(.top, other ? 0 : 1)
 
         if state.content.selected != nil, let picked = state.pickedDirectory,
           picked.project == group.id, picked.root.utf8.elementsEqual(group.root.utf8)
@@ -636,17 +569,6 @@ struct WorkspaceSidebar: View {
         if let point, point.status != .quiet {
           collapsedActivity(group, point: point)
         }
-        if showsGitRow {
-          WorkspaceGitSummaryRow(
-            summary: group.git,
-            projectRoot: group.root,
-            branch: nil,
-            showsShortcut: group.sessions.contains { $0.id == state.content.selected },
-            hasSessionsBelow: !group.collapsed && !group.sessions.isEmpty
-          ) { openChanges(group.id) }
-          .disabled(!state.canManage)
-          .transition(.opacity)
-        }
       }
 
       if !group.collapsed, !group.sessions.isEmpty {
@@ -682,22 +604,25 @@ struct WorkspaceSidebar: View {
               removal: .opacity))
       }
     }
-    .padding(.bottom, 1)
+    .padding(.bottom, other ? 0 : 1)
     .clipShape(SidebarAppearance.projectCard)
     .background {
       SidebarAppearance.projectCard.fill(
-        active ? DesignTokens.Surface.currentProject.color : DesignTokens.Surface.project.color)
+        other
+          ? .clear
+          : active ? DesignTokens.Surface.currentProject.color : DesignTokens.Surface.project.color)
     }
     .overlay {
       SidebarAppearance.projectCard.strokeBorder(
-        active && contrast != .increased
-          ? folderAccent.opacity(0.32)
-          : active ? DesignTokens.Stroke.activeCard.color : DesignTokens.Stroke.hairline.color,
+        other
+          ? .clear
+          : active && contrast != .increased
+            ? folderAccent.opacity(0.32)
+            : active ? DesignTokens.Stroke.activeCard.color : DesignTokens.Stroke.hairline.color,
         lineWidth: contrast == .increased ? 1.5 : 1
       )
       .allowsHitTesting(false)
     }
-    .animation(MotionTokens.animation(.disclosure, reduceMotion: reduceMotion), value: showsGitRow)
   }
 
   @ViewBuilder
@@ -706,8 +631,8 @@ struct WorkspaceSidebar: View {
     Text("项目根  \(path.count > 52 ? "…" + path.suffix(51) : path)").help(path)
     Divider()
     Button("新建终端", systemImage: "terminal") { newTerminal(group.id) }
-    if group.git.isReady {
-      Button("查看改动", systemImage: "doc.on.doc") { openChanges(group.id) }
+    if group.git.isReady || group.git.failed {
+      Button("查看改动", systemImage: "doc.text") { openChanges(group.id) }
     }
     Button("选择工作目录新建…", systemImage: "folder.badge.plus") {
       manageProject(group, .chooseDirectory)
@@ -753,9 +678,10 @@ struct WorkspaceSidebar: View {
   }
 
   private func sessionRow(_ row: WorkspaceSidebarContent.Row, width: CGFloat) -> some View {
-    SessionActions(action: state.canManage ? row.closeTitle : nil, title: row.title) {
-      closeSession(row.id)
-    } label: { showingAction in
+    SessionActions(
+      title: row.title, active: state.canManage, focused: focusedSession == row.id,
+      actions: { sessionMenu(row) }
+    ) { showingAction in
       sessionButton(row, width: width, showingAction: showingAction)
     }
     .id(row.id)
@@ -782,7 +708,7 @@ struct WorkspaceSidebar: View {
             }
           }
         VStack(alignment: .leading, spacing: 2) {
-          HStack(spacing: 5) {
+          HStack(spacing: 0) {
             HStack(spacing: 4) {
               Text(row.title)
                 .truncationMode(row.agent == "shell" ? .middle : .tail)
@@ -840,6 +766,7 @@ struct WorkspaceSidebar: View {
             }
           }
           .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.trailing, width >= 300 && low == nil ? 32 : 0)
           .frame(height: 16)
           .font(.system(size: 11.5))
           .foregroundStyle(
@@ -884,8 +811,14 @@ struct WorkspaceSidebar: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.row))
-    .focusable(interactions: .activate)
+    .focusable(interactions: [.activate, .edit])
+    .focusEffectDisabled()
     .focused($focusedSession, equals: row.id)
+    .onKeyPress(.leftArrow) {
+      guard let project = row.directory?.projectID else { return .ignored }
+      focusedLauncher = project
+      return .handled
+    }
     .onKeyPress(.return) {
       selectSession(row.id)
       return .handled
@@ -912,17 +845,19 @@ struct WorkspaceSidebar: View {
       .compactMap { $0 }.joined(separator: "，")
     )
     .accessibilityAddTraits(selected ? .isSelected : [])
-    .contextMenu {
-      Button("改名") { renameSession(row.id) }
-      Divider()
-      Button(row.closeTitle ?? "关闭中") { closeSession(row.id) }
-        .disabled(row.closeTitle == nil)
-    }
+    .contextMenu { sessionMenu(row) }
     .background {
       WorkspaceControlAnchor { view in
         state.sessionAnchors.setObject(view, forKey: row.id as NSUUID)
       }.allowsHitTesting(false)
     }
+  }
+
+  @ViewBuilder private func sessionMenu(_ row: WorkspaceSidebarContent.Row) -> some View {
+    Button("改名", systemImage: "pencil") { renameSession(row.id) }
+    Divider()
+    Button(row.closeTitle ?? "关闭中", systemImage: "xmark") { closeSession(row.id) }
+      .disabled(row.closeTitle == nil)
   }
 
   @ViewBuilder
@@ -957,7 +892,7 @@ struct WorkspaceSidebar: View {
         Image(systemName: "envelope").accessibilityHidden(true)
       }
     }
-    if let label = row.directory?.label, !important || repeated || width >= 300 {
+    if let label = row.checkoutLabel, !important || repeated || width >= 300 {
       HStack(spacing: 3) {
         Image(systemName: "folder").font(.system(size: 10)).accessibilityHidden(true)
         Text(verbatim: label).truncationMode(.middle)
@@ -1010,27 +945,15 @@ struct WorkspaceSidebar: View {
     }
   }
 
-  private func projectButton(
-    _ symbol: String, _ label: String, text: String? = nil,
-    tint: Color = DesignTokens.Text.secondary.color, action: @escaping () -> Void
-  ) -> some View {
-    Button(action: action) {
-      HStack(spacing: 4) {
-        Image(systemName: symbol).font(.system(size: 12, weight: .medium))
-        if let text { Text(text).font(.system(size: 11.5, weight: .medium)) }
-      }
-      .fixedSize()
-      .padding(.horizontal, text == nil ? 0 : 6)
-      .frame(minWidth: 24, minHeight: 24)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
-    .focusable(interactions: .activate)
-    .foregroundStyle(tint)
-    .accessibilityLabel(label)
-    .help(label)
-    .disabled(!state.canManage)
+  private func moveLauncher(from id: Int64, step: Int) {
+    let groups = state.content.groups
+    let ordered = groups.filter { !$0.sessions.isEmpty } + groups.filter { $0.sessions.isEmpty }
+    guard let index = ordered.firstIndex(where: { $0.id == id }),
+      ordered.indices.contains(index + step)
+    else { return }
+    focusedLauncher = ordered[index + step].id
   }
+
 }
 
 /// Shared by the sidebar and title bar. The hint stays legible when the
@@ -1047,41 +970,43 @@ struct SessionPositionLabel: View {
   }
 }
 
-/// The close action is a sibling of the selection button. Keep the timestamp
-/// in layout, so pointer movement never changes title wrapping or hit areas.
-private struct SessionActions<Label: View>: View {
-  let action: String?
+/// The menu is a sibling of the selection button. Keep the timestamp in
+/// layout so a pointer crossing its slot cannot displace the title.
+private struct SessionActions<Label: View, Actions: View>: View {
   let title: String
-  let close: () -> Void
+  let active: Bool
+  let focused: Bool
+  @ViewBuilder let actions: () -> Actions
   @ViewBuilder let label: (Bool) -> Label
   @State private var hovering = false
+  @FocusState private var menuFocused: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
-    let visible = hovering && action != nil
+    let visible = active && (hovering || focused || menuFocused)
     label(visible)
       .overlay(alignment: .topTrailing) {
-        if visible, let action {
-          Button(action: close) {
-            Image(systemName: "xmark")
-              .font(.system(size: 10, weight: .semibold))
-              .foregroundStyle(DesignTokens.Text.secondary.color)
-              .frame(width: 24, height: 24)
-              .contentShape(Rectangle())
-          }
-          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
-          .focusable(false)
-          .accessibilityLabel("\(action) \(title)")
-          .help("\(action) \(title)")
-          .padding(.top, 4)
-          .padding(.trailing, 4)
-          .transition(.opacity)
+        Menu {
+          actions()
+        } label: {
+          Image(systemName: "ellipsis")
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(DesignTokens.Text.secondary.color)
+            .frame(width: 26, height: 24)
+            .contentShape(Rectangle())
         }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 26, height: 24)
+        .padding(.top, 5).padding(.trailing, 7)
+        .focused($menuFocused)
+        .accessibilityLabel("管理会话 \(title)")
+        .help("管理会话 \(title)")
+        .opacity(visible ? 1 : 0)
+        .allowsHitTesting(visible)
+        .disabled(!active)
       }
-      .onHover { inside in
-        withAnimation(MotionTokens.animation(.hover, reduceMotion: reduceMotion)) {
-          hovering = inside
-        }
-      }
+      .animation(MotionTokens.animation(.hover, reduceMotion: reduceMotion), value: visible)
+      .onHover { hovering = $0 }
   }
 }

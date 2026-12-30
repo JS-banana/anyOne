@@ -28,6 +28,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
   var onTerminalFontChanged: ((TerminalFont) -> Void)?
   private lazy var sidebarCollapse = SidebarCollapseController(main: self, split: split)
   var sidebarTarget: Bool? { sidebarCollapse.target }
+  private var sidebarFocusIntent: (revision: UInt64, input: Double)?
   private var sidebarCollapseObservation: NSKeyValueObservation?
   private(set) var snapshotValue: WorkspaceSnapshot?
   private var directoryChecks = WorkspaceDirectoryChecks()
@@ -278,7 +279,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
     sidebarHost.rootView.addProject = { [weak self] in self?.addProject(nil) }
     sidebarHost.rootView.dropProject = { [weak self] url in self?.addDroppedProject(url) }
-    sidebarHost.rootView.newSession = { [weak self] id in self?.projectPlus(id) }
+    sidebarHost.rootView.newSession = { [weak self] id in
+      self?.holdSidebarActivation()
+      self?.projectPlus(id)
+    }
     sidebarHost.rootView.openPickedDirectory = { [weak self] picked in
       guard let self, sidebarState.pickedDirectory == picked,
         snapshotValue?.projects.contains(where: {
@@ -294,7 +298,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
     sidebarHost.rootView.manageProject = { [weak self] group, action in
       self?.manageProject(group, action)
     }
-    sidebarHost.rootView.selectSession = { [weak self] id in self?.selectSession(id) }
+    sidebarHost.rootView.selectSession = { [weak self] id in
+      self?.holdSidebarActivation()
+      self?.selectSession(id)
+    }
+    sidebarHost.rootView.leaveSidebar = { [weak self] in
+      self?.holdSidebarActivation()
+      self?.restoreTerminalFocusIfNeeded()
+    }
     sidebarHost.rootView.visitBridge = { [weak self] in self?.visitBridge($0) }
     sidebarHost.rootView.openNotice = { [weak self] in self?.companion.openNotice($0) }
     sidebarHost.rootView.canInteract = { [weak self] in self?.companion.canInteract == true }
@@ -1604,6 +1615,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  // Pressing Return on a row can move the first responder synchronously.
+  // Its repeats and release still belong to the sidebar, never to the new PTY.
+  private func holdSidebarActivation() {
+    guard let key = NSApp.currentEvent, key.window === window, key.type == .keyDown,
+      [36, 49, 53, 76].contains(key.keyCode)
+    else { return }
+    window.holdPopoverKey(key.keyCode)
+  }
+
   private func toggleProject(_ id: Int64) {
     companion.dismissNotice()
     if sidebarPreferences.collapsed.remove(id) == nil {
@@ -1808,6 +1828,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     companion.dismissNotice()
     companion.stopFlow()
     panels.close(.shortcuts)
+    sidebarFocusIntent =
+      sender == nil && sidebar.isCollapsed && !isComposing && findBar.isHidden
+      ? (selectionRevision, window.lastTerminalInput) : nil
     sidebarCollapse.toggle(
       animated: isWindowVisible && !window.inLiveResize
         && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
@@ -1818,8 +1841,14 @@ final class MainWindow: NSObject, NSWindowDelegate {
   func sidebarDidSettle(expanded: Bool) {
     if expanded {
       sidebarState.revealSelection()
-      sidebarState.focusRequest &+= 1
+      if let intent = sidebarFocusIntent, intent.revision == selectionRevision,
+        intent.input == window.lastTerminalInput, window.isKeyWindow, !isComposing,
+        terminal?.hasPendingInput != true, panels.open.isEmpty, findBar.isHidden
+      {
+        sidebarState.focusRequest &+= 1
+      }
     }
+    sidebarFocusIntent = nil
     companion.updateFlow()
     companion.retryRecap()
   }
@@ -2021,11 +2050,7 @@ extension MainWindow {
     }
 
     if let anchor = visibleProjectAnchor(id) {
-      let visible = anchor.visibleRect
-      let row = NSRect(
-        x: visible.minX, y: visible.minY, width: visible.width,
-        height: min(visible.height, WorkspaceGitSummaryRow.height))
-      changes.show(relativeTo: row, of: anchor)
+      changes.show(relativeTo: anchor.visibleRect, of: anchor)
     } else {
       let top = NSRect(x: 12, y: container.bounds.maxY - 86, width: 1, height: 28)
       changes.show(relativeTo: top, of: container)
