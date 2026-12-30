@@ -180,10 +180,17 @@ extension MainWindow {
     return alert
   }
 
-  func showProfiles(for project: Int64?, cwd: String? = nil, fromProject: Bool = false) {
+  func showProfiles(
+    for project: Int64?, cwd: String? = nil, fromProject: Bool = false,
+    preferred: WorkspaceSnapshot.Profile? = nil
+  ) {
     guard let view = window.contentView, window.attachedSheet == nil,
       let picker = profilePicker(for: project, cwd: cwd)
     else { return }
+    if let preferred {
+      guard picker.profiles.contains(preferred) else { return }
+      picker.select(preferred.id)
+    }
     if !fromProject, selection == nil, let anchor = welcomePresetButton,
       anchor.window === window, !anchor.isHiddenOrHasHiddenAncestor, !anchor.visibleRect.isEmpty
     {

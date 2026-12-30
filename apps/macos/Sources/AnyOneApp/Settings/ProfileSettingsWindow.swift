@@ -2,9 +2,7 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource,
-  NSTableViewDelegate, NSComboBoxDelegate
-{
+final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSComboBoxDelegate {
   typealias Field = LaunchProfileForm.Field
   typealias Submit = (WorkspaceRuntime.Command, WorkspaceRuntime.Completion?) -> Void
 
@@ -15,11 +13,13 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
 
   let window: WorkspaceWindow
   private let submit: Submit?
-  private let table = NSTableView()
+  private let picker = NSPopUpButton()
+  private let advanced = NSButton(title: "高级选项", target: nil, action: nil)
+  private let additional = NSStackView()
+  private var expanded = false
   private let name = NSTextField()
   private let model = NSComboBox()
-  private let agentImage = NSImageView()
-  private let agentName = NSTextField(labelWithString: "")
+  private let defaultIndicator = NSTextField(labelWithString: "默认")
   private let effort = NSComboBox()
   private let args = NSTextField()
   private let env = ProfileEnvironmentTextView()
@@ -31,6 +31,8 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     symbol: "minus", accessibilityDescription: "删除预设", pointSize: 12, weight: .semibold)
   let state: SettingsState
   private let editor = NSView()
+  private let fields = NSScrollView()
+  private let previewArea = NSStackView()
   var onSubcallsChanged: ((SubcallPreferences) -> Void)? {
     get { state.onSubcallsChanged }
     set { state.onSubcallsChanged = newValue }
@@ -45,7 +47,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private var groups: [Field: NSStackView] = [:]
   private var errors: [Field: NSTextField] = [:]
   private var profiles: [WorkspaceSnapshot.Profile] = []
-  private var selectingRow = false
+  private var selectingProfile = false
   private var selection: WorkspaceSnapshot.Profile?
   private var pendingEdits: [EditKey: (token: UUID, value: String)] = [:]
   private var saveErrors: [EditKey: String] = [:]
@@ -63,7 +65,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     state = SettingsState(page: page)
     self.submit = submit
     window = WorkspaceWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 900, height: 606),
+      contentRect: NSRect(x: 0, y: 0, width: 866, height: 598),
       styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered,
       defer: false)
     super.init()
@@ -82,6 +84,17 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       }
       return true
     }
+    window.handlePopoverKey = { [weak window, weak state] event in
+      guard let window, event.keyCode == 53,
+        event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+        !(window.firstResponder is NSTextView), window.attachedSheet == nil
+      else { return false }
+      if !event.isARepeat {
+        state?.main?.window.holdPopoverKey(event.keyCode)
+        window.performClose(nil)
+      }
+      return true
+    }
     buildPresetEditor()
     state.finishEditing = { [weak self] in
       // Leave keyboard focus on the category list when arrowing past presets.
@@ -97,7 +110,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     window.titleVisibility = .hidden
     window.titlebarAppearsTransparent = true
     window.contentMinSize = NSSize(width: 760, height: 568)
-    window.setContentSize(NSSize(width: 900, height: 606))
+    window.setContentSize(NSSize(width: 866, height: 598))
     window.backgroundColor = Theme.settingsBody.native
     window.contentView?.layoutSubtreeIfNeeded()
     window.center()
@@ -159,31 +172,39 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     self.profiles = ordered
     let ids = Set(ordered.map(\.id))
     saveErrors = saveErrors.filter { ids.contains($0.key.profile) }
-    selectingRow = true
-    table.reloadData()
-    selectingRow = false
+    picker.removeAllItems()
+    let names = Dictionary(grouping: ordered, by: \.displayName)
+    for (index, profile) in ordered.enumerated() {
+      let suffix = names[profile.displayName]?.count == 1 ? "" : " · \(index + 1)"
+      let item = NSMenuItem(title: profile.displayName + suffix, action: nil, keyEquivalent: "")
+      item.image = AgentAppearance.menuImage(profile.agentKind)
+      item.representedObject = profile.id
+      item.toolTip = profile.spokenName
+      item.setAccessibilityLabel(profile.spokenName + suffix)
+      picker.menu?.addItem(item)
+    }
     select(ordered.first { $0.id == selection?.id }?.id ?? ordered.first?.id)
   }
 
   func select(_ id: Int64?, focusName: Bool = false) {
     let profile = profiles.first { $0.id == id }
     let changed = selection?.id != profile?.id
-    if changed, state.page == .profiles, window.firstResponder !== table {
+    if changed, state.page == .profiles, window.firstResponder !== picker {
       window.makeFirstResponder(nil)
     }
-    defer { selectingRow = false }
-    selectingRow = true
+    defer { selectingProfile = false }
+    selectingProfile = true
     selection = profile
-    if let index = profiles.firstIndex(where: { $0.id == id }) {
-      table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
-      if changed { table.scrollRowToVisible(index) }
-    } else {
-      table.deselectAll(nil)
-    }
-    defaultButton.isHidden =
-      profile?.isDefault != false || profile?.hasAlternatives(in: profiles) != true
+    picker.selectItem(at: profiles.firstIndex { $0.id == id } ?? -1)
+    picker.isEnabled = profile != nil
+    picker.toolTip = profile?.spokenName
+    defaultIndicator.isHidden = profile?.isDefault != true
+    defaultButton.isHidden = profile == nil
+    defaultButton.title = profile?.isDefault == true ? "用预设新建" : "设为默认"
+    defaultButton.toolTip = profile?.isDefault == true ? "回到工作台，选择目录并确认启动" : "设为此工具的默认预设"
     removeButton.isEnabled = profile != nil
     form.isHidden = profile == nil
+    previewArea.isHidden = profile == nil
     empty.isHidden = profile != nil
     if changed {
       draftErrors.removeAll()
@@ -195,8 +216,8 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       for field in Field.allCases {
         groups[field]?.isHidden = isShell && [.model, .effort, .extraArgs].contains(field)
       }
-      agentImage.image = AgentAppearance.menuImage(profile.agentKind)
-      agentName.stringValue = AgentAppearance.name(profile.agentKind)
+      updateAdvanced(false)
+      fields.contentView.scroll(to: .zero)
     }
     if changed { window.recalculateKeyViewLoop() }
     // An immediate save must not reshuffle the menu under the pointer.
@@ -267,6 +288,12 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
       unsaved || preview.toolTip == nil
       ? DesignTokens.Semantic.waiting.native : DesignTokens.Text.secondary.native
     preview.setAccessibilityLabel(status)
+    defaultButton.isEnabled =
+      !pending && !unsaved && preview.toolTip != nil
+      && !Field.allCases.contains(where: { fieldError($0) != nil })
+    defaultButton.contentTintColor =
+      defaultButton.isEnabled
+      ? DesignTokens.Text.accent.native : DesignTokens.Text.tertiary.native
   }
 
   private func isEditing(_ field: Field) -> Bool {
@@ -282,7 +309,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
 
   // All native control events and the offscreen error fixture use this path.
   func commit(_ field: Field, value: String) {
-    guard let selection, !selectingRow, !finishing,
+    guard let selection, !selectingProfile, !finishing,
       profiles.contains(where: { $0.id == selection.id })
     else { return }
     defer { updatePreviewStatus() }
@@ -334,6 +361,16 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private func setFieldError(_ reason: String?, for field: Field) {
     errors[field]?.stringValue = reason ?? ""
     errors[field]?.isHidden = reason == nil
+    errors[field]?.setAccessibilityLabel(reason.map { "\(field.title)，\($0)" })
+    if reason != nil, [.extraArgs, .extraEnv, .optionAsAlt].contains(field) {
+      if !expanded { updateAdvanced(true) }
+      if let group = groups[field], state.page == .profiles,
+        !Field.allCases.contains(where: { $0 != field && isEditing($0) })
+      {
+        editor.layoutSubtreeIfNeeded()
+        group.scrollToVisible(group.bounds)
+      }
+    }
   }
 
   private func setCommandError(_ reason: String?) {
@@ -367,30 +404,16 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   }
 
   private func buildPresetEditor() {
-    let content = editor
-    let listTitle = Self.label("我的预设", size: 11.5, weight: .semibold)
-    listTitle.textColor = DesignTokens.Text.secondary.native
-    let listBackground = ThemePane(
-      DesignTokens.Surface.card, border: DesignTokens.Stroke.hairline, borderWidth: 0.5)
-    listBackground.layer?.cornerRadius = DesignTokens.Radius.settingsCard
-    let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("preset"))
-    column.resizingMask = .autoresizingMask
-    table.addTableColumn(column)
-    table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-    table.headerView = nil
-    table.rowHeight = 34
-    table.style = .plain
-    table.intercellSpacing.height = 2
-    table.backgroundColor = .clear
-    table.dataSource = self
-    table.delegate = self
-    table.setAccessibilityLabel("启动预设列表")
-    let listScroll = NSScrollView()
-    listScroll.documentView = table
-    listScroll.drawsBackground = false
-    listScroll.hasVerticalScroller = true
-    listScroll.autohidesScrollers = true
-
+    picker.isEnabled = false
+    picker.target = self
+    picker.action = #selector(chooseProfile)
+    picker.setAccessibilityLabel("启动预设列表")
+    picker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    picker.widthAnchor.constraint(lessThanOrEqualToConstant: 240).isActive = true
+    defaultIndicator.font = .systemFont(ofSize: 11.5, weight: .medium)
+    defaultIndicator.textColor = DesignTokens.Text.secondary.native
+    defaultIndicator.setAccessibilityLabel("此工具的默认预设")
+    defaultIndicator.isHidden = true
     let add = HoverIconButton(
       symbol: "plus", accessibilityDescription: "新建预设", pointSize: 12, weight: .semibold,
       target: self, action: #selector(showAddMenu(_:)))
@@ -399,8 +422,6 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     removeButton.action = #selector(confirmDelete)
     configureListButton(removeButton, label: "删除预设")
     removeButton.isEnabled = false
-    let listActions = NSStackView(views: [add, removeButton])
-    listActions.spacing = 4
 
     name.placeholderString = "预设名称"
     model.placeholderString = "选择或输入模型，留空沿用 CLI"
@@ -449,135 +470,168 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     for control in [name, model, effort, args] {
       control.font = .systemFont(ofSize: 13)
       control.delegate = self
+      control.textColor = DesignTokens.Text.primary.native
+      control.backgroundColor = DesignTokens.Surface.field.native
       control.lineBreakMode = .byClipping
       control.usesSingleLineMode = true
       control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     }
-    for field in [name, args] {
-      field.bezelStyle = .roundedBezel
-      field.isBezeled = true
-    }
+    args.bezelStyle = .roundedBezel
+    name.isBezeled = false
+    name.isBordered = false
+    name.drawsBackground = false
+    name.alignment = .right
     args.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
     alt.addItems(withTitles: LaunchProfileForm.options.map { $0.0 })
     alt.target = self
     alt.action = #selector(changeAlt)
     alt.setAccessibilityLabel(Field.optionAsAlt.title)
     defaultButton.target = self
-    defaultButton.action = #selector(setDefault)
-    agentImage.imageScaling = .scaleProportionallyUpOrDown
-    agentImage.setAccessibilityElement(false)
-    agentImage.widthAnchor.constraint(equalToConstant: 22).isActive = true
-    agentImage.heightAnchor.constraint(equalToConstant: 22).isActive = true
-    agentName.font = .systemFont(ofSize: 17, weight: .semibold)
-    let header = NSStackView(views: [agentImage, agentName, NSView(), defaultButton])
-    header.distribution = .fill
-    header.spacing = 9
-    header.heightAnchor.constraint(greaterThanOrEqualToConstant: 27).isActive = true
+    defaultButton.action = #selector(presetAction)
+    defaultButton.isBordered = false
+    defaultButton.contentTintColor = DesignTokens.Text.accent.native
+    defaultButton.font = .systemFont(ofSize: 12, weight: .semibold)
+    defaultButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
+    defaultButton.isHidden = true
+    let header = NSStackView(views: [
+      picker, defaultIndicator, NSView(), add, removeButton, defaultButton,
+    ])
+    header.spacing = 8
+    header.setCustomSpacing(16, after: removeButton)
+    header.heightAnchor.constraint(equalToConstant: 30).isActive = true
 
-    let options = NSStackView(views: [alt, NSView()])
-    options.distribution = .fill
     form.orientation = .vertical
     form.alignment = .leading
-    form.spacing = 12
-    form.addArrangedSubview(header)
-    header.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
+    form.spacing = 14
+    let basic = NSStackView()
+    configureSection(basic)
+    advanced.target = self
+    advanced.action = #selector(toggleAdvanced)
+    advanced.isBordered = false
+    advanced.setAccessibilityLabel("高级选项")
+    advanced.imagePosition = .imageLeading
+    advanced.alignment = .left
+    advanced.widthAnchor.constraint(equalToConstant: 90).isActive = true
+    advanced.font = .systemFont(ofSize: 12, weight: .medium)
+    advanced.heightAnchor.constraint(greaterThanOrEqualToConstant: 25).isActive = true
+    form.addArrangedSubview(advanced)
+    configureSection(additional)
+    updateAdvanced(false)
 
-    let basic = panel(inset: 14)
-    let extra = panel(inset: 14)
     for (field, control) in [
-      (Field.name, name), (.model, model), (.effort, effort), (.optionAsAlt, options),
+      (Field.name, name), (.model, model), (.effort, effort), (.optionAsAlt, alt),
       (.extraArgs, args), (.extraEnv, envField),
     ] as [(Field, NSView)] {
-      let section = [.extraArgs, .extraEnv].contains(field) ? extra : basic
-      let label = Self.label(field.title, size: 12, weight: .medium)
-      let caption = vertical([label], spacing: 0)
-      caption.edgeInsets = NSEdgeInsets(
-        top: field == .extraEnv ? 7 : 3, left: 0, bottom: 3, right: 0)
-      caption.widthAnchor.constraint(equalToConstant: 82).isActive = true
+      let compact = field == .model || field == .effort || field == .optionAsAlt
+      let section = [.optionAsAlt, .extraArgs, .extraEnv].contains(field) ? additional : basic
+      let label = Self.label(field.title, size: 13)
+      label.textColor = DesignTokens.Text.primary.native
       let error = Self.errorLabel()
       if let textField = control as? NSTextField {
         textField.setAccessibilityLabel(field.title)
         textField.cell?.isScrollable = true
       }
       let column = vertical([control, error], spacing: 4)
-      column.setContentHuggingPriority(.defaultLow, for: .horizontal)
+      column.edgeInsets = .init(top: 8, left: 0, bottom: 8, right: 0)
       control.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
       error.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
       error.isHidden = true
-      let group = NSStackView(views: [caption, column])
-      group.alignment = .top
-      group.distribution = .fill
+      let group = NSStackView(views: [label, NSView(), column])
+      group.alignment = .centerY
       group.spacing = 8
       section.addArrangedSubview(group)
-      let inset = section.edgeInsets
-      group.widthAnchor.constraint(
-        equalTo: section.widthAnchor, constant: -inset.left - inset.right
-      ).isActive = true
+      group.heightAnchor.constraint(greaterThanOrEqualToConstant: 50).isActive = true
+      group.widthAnchor.constraint(equalTo: section.widthAnchor, constant: -30).isActive = true
+      if compact {
+        column.widthAnchor.constraint(equalToConstant: 229).isActive = true
+      } else {
+        column.widthAnchor.constraint(equalTo: group.widthAnchor, constant: -118).isActive = true
+      }
+      if field != .name && field != .optionAsAlt {
+        let rule = ThemePane(DesignTokens.Stroke.hairline)
+        rule.translatesAutoresizingMaskIntoConstraints = false
+        group.addSubview(rule, positioned: .below, relativeTo: nil)
+        NSLayoutConstraint.activate([
+          rule.heightAnchor.constraint(equalToConstant: 1),
+          rule.topAnchor.constraint(equalTo: group.topAnchor),
+          rule.leadingAnchor.constraint(equalTo: group.leadingAnchor),
+          rule.trailingAnchor.constraint(equalTo: group.trailingAnchor),
+        ])
+      }
       groups[field] = group
       errors[field] = error
     }
-    preview.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-    preview.textColor = .secondaryLabelColor
+    preview.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+    preview.textColor = DesignTokens.Text.primary.native
     preview.isSelectable = true
     preview.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     preview.maximumNumberOfLines = 3
     preview.cell?.truncatesLastVisibleLine = true
     previewTitle.font = .systemFont(ofSize: 11.5, weight: .medium)
     previewTitle.textColor = DesignTokens.Text.secondary.native
-    let previewGroup = vertical([previewTitle, preview], spacing: 7)
-    form.addArrangedSubview(previewGroup)
-    previewGroup.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
-    preview.widthAnchor.constraint(equalTo: previewGroup.widthAnchor).isActive = true
+    let command = vertical([preview], spacing: 0)
+    command.edgeInsets = .init(top: 11, left: 11, bottom: 11, right: 11)
+    addSurface(to: command, radius: 8)
+    let footer = NSTextField(wrappingLabelWithString: "仅影响新建会话。已有会话和历史记录保留原来的启动参数。")
+    footer.font = .systemFont(ofSize: 11.5)
+    footer.textColor = DesignTokens.Text.secondary.native
+    previewArea.orientation = .vertical
+    previewArea.spacing = 9
+    previewArea.alignment = .leading
+    for view in [previewTitle, command, footer] { previewArea.addArrangedSubview(view) }
+    command.widthAnchor.constraint(equalTo: previewArea.widthAnchor).isActive = true
+    preview.widthAnchor.constraint(equalTo: command.widthAnchor, constant: -22).isActive = true
+    footer.widthAnchor.constraint(equalTo: previewArea.widthAnchor).isActive = true
+    previewArea.isHidden = true
     form.isHidden = true
-    empty.textColor = .secondaryLabelColor
-    commandError.font = .systemFont(ofSize: 11)
-    commandError.textColor = .systemRed
+    empty.textColor = DesignTokens.Text.secondary.native
+    commandError.font = .systemFont(ofSize: 11.5)
+    commandError.textColor = DesignTokens.Semantic.error.native
     commandError.isHidden = true
-    let footer = Self.label(
-      "预设仅影响新建会话。已有会话和历史记录保留原来的启动参数。", size: 11)
-    footer.textColor = .secondaryLabelColor
-    let bottom = vertical([commandError, footer], spacing: 6)
-    let separator = NSBox()
-    separator.boxType = .separator
 
-    for view in [listBackground, form, empty, separator, bottom] {
+    fields.drawsBackground = false
+    fields.hasVerticalScroller = true
+    fields.autohidesScrollers = true
+    let controls = vertical([header, commandError], spacing: 8)
+    let content = vertical([form, empty], spacing: 0)
+    let document = PresetDocument()
+    fields.documentView = document
+    document.translatesAutoresizingMaskIntoConstraints = false
+    content.translatesAutoresizingMaskIntoConstraints = false
+    document.addSubview(content)
+    for view in [controls, fields, previewArea] {
       view.translatesAutoresizingMaskIntoConstraints = false
-      content.addSubview(view)
+      editor.addSubview(view)
     }
-    for view in [listTitle, listScroll, listActions] {
-      view.translatesAutoresizingMaskIntoConstraints = false
-      listBackground.addSubview(view)
-    }
+    // Keep the last valid command in view even with several errors. Only
+    // the form scrolls; a short form leaves the preview just below it.
+    let clip = fields.contentView
+    let natural = fields.heightAnchor.constraint(equalTo: document.heightAnchor)
+    natural.priority = .init(240)
     NSLayoutConstraint.activate([
-      listBackground.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-      listBackground.topAnchor.constraint(equalTo: content.topAnchor),
-      listBackground.bottomAnchor.constraint(equalTo: separator.topAnchor),
-      listBackground.widthAnchor.constraint(equalToConstant: 168),
-      listTitle.topAnchor.constraint(equalTo: listBackground.topAnchor, constant: 18),
-      listTitle.leadingAnchor.constraint(equalTo: listBackground.leadingAnchor, constant: 15),
-      listScroll.topAnchor.constraint(equalTo: listTitle.bottomAnchor, constant: 8),
-      listScroll.leadingAnchor.constraint(equalTo: listBackground.leadingAnchor, constant: 8),
-      listScroll.trailingAnchor.constraint(equalTo: listBackground.trailingAnchor, constant: -8),
-      listScroll.bottomAnchor.constraint(equalTo: listActions.topAnchor, constant: -5),
-      listActions.leadingAnchor.constraint(equalTo: listTitle.leadingAnchor, constant: -3),
-      listActions.bottomAnchor.constraint(equalTo: listBackground.bottomAnchor, constant: -9),
-      form.leadingAnchor.constraint(equalTo: listBackground.trailingAnchor, constant: 16),
-      form.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-      form.topAnchor.constraint(equalTo: content.topAnchor, constant: 6),
-      form.bottomAnchor.constraint(lessThanOrEqualTo: separator.topAnchor, constant: -10),
-      empty.leadingAnchor.constraint(equalTo: form.leadingAnchor),
-      empty.topAnchor.constraint(equalTo: form.topAnchor, constant: 2),
-      separator.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-      separator.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-      separator.bottomAnchor.constraint(equalTo: bottom.topAnchor, constant: -9),
-      bottom.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 15),
-      bottom.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -15),
-      bottom.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -10),
-      commandError.widthAnchor.constraint(equalTo: bottom.widthAnchor),
+      fields.leadingAnchor.constraint(equalTo: editor.leadingAnchor),
+      fields.trailingAnchor.constraint(equalTo: editor.trailingAnchor),
+      controls.leadingAnchor.constraint(equalTo: editor.leadingAnchor),
+      controls.trailingAnchor.constraint(equalTo: editor.trailingAnchor),
+      controls.topAnchor.constraint(equalTo: editor.topAnchor),
+      fields.topAnchor.constraint(equalTo: controls.bottomAnchor, constant: 16),
+      natural,
+      previewArea.leadingAnchor.constraint(equalTo: editor.leadingAnchor),
+      previewArea.trailingAnchor.constraint(equalTo: editor.trailingAnchor),
+      previewArea.topAnchor.constraint(equalTo: fields.bottomAnchor, constant: 14),
+      previewArea.bottomAnchor.constraint(lessThanOrEqualTo: editor.bottomAnchor),
+      document.widthAnchor.constraint(equalTo: clip.widthAnchor),
+      document.topAnchor.constraint(equalTo: clip.topAnchor),
+      document.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+      content.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+      content.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+      content.topAnchor.constraint(equalTo: document.topAnchor),
+      content.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -8),
+      header.widthAnchor.constraint(equalTo: controls.widthAnchor),
+      form.widthAnchor.constraint(equalTo: content.widthAnchor),
+      commandError.widthAnchor.constraint(equalTo: controls.widthAnchor),
     ])
-
-    // AppKit includes the SwiftUI category list in the window's key loop.
-    if state.page == .profiles { window.initialFirstResponder = table }
+    if state.page == .profiles { window.initialFirstResponder = picker }
   }
 
   private func configureListButton(_ button: HoverIconButton, label: String) {
@@ -598,7 +652,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   private static func errorLabel() -> NSTextField {
     let error = NSTextField(wrappingLabelWithString: "")
     error.font = .systemFont(ofSize: 11)
-    error.textColor = .systemRed
+    error.textColor = DesignTokens.Semantic.error.native
     return error
   }
 
@@ -610,65 +664,69 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
     return stack
   }
 
-  private func panel(inset: CGFloat) -> NSStackView {
-    let panel = vertical([], spacing: 13)
-    panel.edgeInsets = NSEdgeInsets(top: inset, left: inset, bottom: inset, right: inset)
-    let surface = ThemePane(
-      DesignTokens.Surface.card, border: DesignTokens.Stroke.hairline, borderWidth: 0.5)
-    surface.frame = panel.bounds
+  private func addSurface(to stack: NSStackView, radius: CGFloat) {
+    let surface = ThemePane(DesignTokens.Surface.settingsGroup)
+    surface.frame = stack.bounds
     surface.autoresizingMask = [.width, .height]
-    surface.layer?.cornerRadius = DesignTokens.Radius.settingsCard
-    panel.addSubview(surface, positioned: .below, relativeTo: nil)
-    form.addArrangedSubview(panel)
-    panel.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
-    return panel
+    surface.layer?.cornerRadius = radius
+    stack.addSubview(surface, positioned: .below, relativeTo: nil)
   }
 
-  /// Every row in the visible area has its view. The table creates them on a
-  /// later main-actor turn after reloadData; offscreen snapshots wait for this.
-  var visibleRowsLoaded: Bool {
-    let rows = table.rows(in: table.visibleRect)
-    return rows.length > 0
-      && (rows.location..<rows.location + rows.length).allSatisfy {
-        table.view(atColumn: 0, row: $0, makeIfNecessary: false) != nil
+  private func configureSection(_ section: NSStackView) {
+    section.orientation = .vertical
+    section.alignment = .leading
+    section.spacing = 0
+    section.edgeInsets = .init(top: 0, left: 15, bottom: 0, right: 15)
+    addSurface(to: section, radius: DesignTokens.Radius.settingsCard)
+    form.addArrangedSubview(section)
+    section.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
+  }
+
+  private func updateAdvanced(_ visible: Bool) {
+    expanded = visible
+    additional.isHidden = !visible
+    advanced.image = NSImage(
+      systemSymbolName: visible ? "chevron.down" : "chevron.right", accessibilityDescription: nil)
+    advanced.setAccessibilityValue(visible ? "已展开" : "已收起")
+    window.recalculateKeyViewLoop()
+  }
+
+  @objc private func toggleAdvanced() {
+    if expanded {
+      guard window.makeFirstResponder(advanced) else { return }
+      if [.extraArgs, .extraEnv, .optionAsAlt].contains(where: { fieldError($0) != nil }) {
+        return
       }
-  }
-
-  func numberOfRows(in tableView: NSTableView) -> Int { profiles.count }
-
-  func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-    PresetTableRow()
-  }
-
-  func tableView(
-    _ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int
-  ) -> NSView? {
-    let profile = profiles[row]
-    let icon = NSImageView()
-    icon.image = AgentAppearance.menuImage(profile.agentKind)
-    icon.imageScaling = .scaleProportionallyUpOrDown
-    icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
-    icon.setAccessibilityLabel(AgentAppearance.name(profile.agentKind))
-    let label = Self.label(profile.displayName, size: 13, weight: .medium)
-    label.lineBreakMode = .byTruncatingTail
-    label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    let line = NSStackView(views: [icon, label, NSView()])
-    line.distribution = .fill
-    line.spacing = 9
-    line.edgeInsets = NSEdgeInsets(top: 0, left: 9, bottom: 0, right: 10)
-    if profile.isDefault && profile.hasAlternatives(in: profiles) {
-      let check = NSImageView()
-      check.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "默认预设")
-      check.contentTintColor = .secondaryLabelColor
-      line.addArrangedSubview(check)
     }
-    line.toolTip = profile.name
-    return line
+    updateAdvanced(!expanded)
   }
 
-  func tableViewSelectionDidChange(_ notification: Notification) {
-    guard !selectingRow, profiles.indices.contains(table.selectedRow) else { return }
-    select(profiles[table.selectedRow].id)
+  @objc private func chooseProfile() {
+    guard !selectingProfile, let id = picker.selectedItem?.representedObject as? Int64,
+      profiles.contains(where: { $0.id == id })
+    else { return }
+    select(id)
+  }
+
+  @objc private func presetAction() {
+    guard !finishing, window.attachedSheet == nil, let profile = selection,
+      window.makeFirstResponder(nil), selection == profile, defaultButton.isEnabled
+    else { return }
+    if !profile.isDefault {
+      setDefault()
+      return
+    }
+    // Switch to the existing launcher. Only an explicit confirmation there
+    // can submit a session, after checking the project and launch permissions.
+    guard let main = state.main, main.canOpenDirectoryPanel,
+      main.snapshotValue?.profiles.contains(profile) == true
+    else {
+      setCommandError("预设或工作区已变化，请重新选择。")
+      return
+    }
+    window.performClose(nil)
+    if !main.window.isKeyWindow { main.window.makeKeyAndOrderFront(nil) }
+    main.showProfiles(for: main.currentProject?.id, preferred: profile)
   }
 
   func controlTextDidEndEditing(_ notification: Notification) {
@@ -696,7 +754,7 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
   }
 
   func comboBoxSelectionDidChange(_ notification: Notification) {
-    guard !selectingRow, let box = notification.object as? NSComboBox,
+    guard !selectingProfile, let box = notification.object as? NSComboBox,
       let choice = box.objectValueOfSelectedItem as? String
     else { return }
     commit(box === model ? .model : .effort, value: choice)
@@ -769,21 +827,8 @@ final class ProfileSettingsWindow: NSObject, NSWindowDelegate, NSTableViewDataSo
 }
 
 @MainActor
-private final class PresetTableRow: NSTableRowView {
-  override func drawSelection(in dirtyRect: NSRect) {
-    let rect = bounds.insetBy(dx: 1, dy: 1)
-    let path = NSBezierPath(
-      roundedRect: rect, xRadius: DesignTokens.Radius.compact, yRadius: DesignTokens.Radius.compact)
-    DesignTokens.Fill.rowSelected.native.setFill()
-    path.fill()
-    DesignTokens.Stroke.selectedRim.native.setStroke()
-    path.lineWidth = 0.5
-    path.stroke()
-    let bar = NSRect(
-      x: rect.minX + 1.5, y: rect.midY - 8, width: 2.5, height: 16)
-    DesignTokens.Semantic.accent.native.setFill()
-    NSBezierPath(roundedRect: bar, xRadius: 1.25, yRadius: 1.25).fill()
-  }
+private final class PresetDocument: NSView {
+  override var isFlipped: Bool { true }
 }
 
 @MainActor

@@ -314,7 +314,7 @@ struct UISnapshot: Sendable {
     pages.append(
       ("settings-quotas-narrow", try await settingsPNG(error: false, page: .quotas, compact: true)))
     pages.append(("settings-profiles-narrow", try await settingsPNG(error: true, compact: true)))
-    for page in [SettingsPage.appearance, .terminal, .companion, .about] {
+    for page in SettingsPage.allCases where page != .quotas && page != .profiles {
       let png = try await settingsPNG(error: false, page: page, compact: true)
       pages.append(("settings-" + String(describing: page) + "-narrow", png))
     }
@@ -858,15 +858,6 @@ struct UISnapshot: Sendable {
       settings.commit(.extraArgs, value: value)
     }
     settings.window.contentView?.layoutSubtreeIfNeeded()
-    if page == .profiles {
-      var turns = 0
-      while !settings.visibleRowsLoaded {
-        guard turns < 100 else { throw Failure.window }
-        turns += 1
-        await Task.yield()
-        settings.window.contentView?.layoutSubtreeIfNeeded()
-      }
-    }
     settings.window.displayIfNeeded()
     guard let view = settings.window.contentView, let png = Self.png(for: view) else {
       throw Failure.window

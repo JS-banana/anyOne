@@ -17,10 +17,10 @@ struct ProfileSettingsTests {
     settings.receive([codex, shell])
     settings.select(codex.id)
     root.layoutSubtreeIfNeeded()
-    let table = try #require(control(NSTableView.self, labeled: "启动预设列表", in: root))
-    #expect(table.numberOfRows == 2)
-    #expect(table.rows(in: table.visibleRect).length == 2)
-    #expect(table.selectedRow == 0)
+    let picker = try #require(control(NSPopUpButton.self, labeled: "启动预设列表", in: root))
+    #expect(picker.numberOfItems == 2 && picker.isEnabled && !picker.visibleRect.isEmpty)
+    #expect(picker.itemArray.map(\.title) == [codex.displayName, shell.displayName])
+    #expect(picker.selectedItem?.representedObject as? Int64 == codex.id)
     let model = try #require(control(NSComboBox.self, labeled: "模型", in: root))
     let effort = try #require(control(NSComboBox.self, labeled: "思考档位", in: root))
     #expect(model.isEditable && effort.isEditable)
@@ -37,10 +37,114 @@ struct ProfileSettingsTests {
       return
     }
     settings.select(shell.id)
-    #expect(table.selectedRow == 1)
+    #expect(picker.indexOfSelectedItem == 1)
+    #expect(picker.selectedItem?.representedObject as? Int64 == shell.id)
     settings.select(codex.id)
     settings.commit(.model, value: "custom:model")
     #expect(settings.value(for: .model) == "custom:model")
+  }
+
+  @Test @MainActor func duplicatePresetNamesKeepTheirIDsAndCurrentValues() throws {
+    _ = NSApplication.shared
+    let settings = ProfileSettingsWindow(instance: .isolated(32))
+    defer { settings.window.close() }
+    let first = profile(id: 1, name: "日常")
+    let second = profile(id: 2, name: "日常", model: "manual")
+    settings.receive([second, first])
+    let root = try #require(settings.window.contentView)
+    root.layoutSubtreeIfNeeded()
+    let picker = try #require(control(NSPopUpButton.self, labeled: "启动预设列表", in: root))
+    #expect(picker.numberOfItems == 2)
+    #expect(Set(picker.itemArray.map(\.title)).count == 2)
+    picker.selectItem(at: 1)
+    try #require(picker.sendAction(picker.action, to: picker.target))
+    #expect(settings.value(for: .model) == "manual")
+    #expect(picker.selectedItem?.representedObject as? Int64 == second.id)
+    settings.receive([first])
+    #expect(picker.numberOfItems == 1 && settings.value(for: .model).isEmpty)
+    settings.receive([])
+    #expect(picker.numberOfItems == 0 && !picker.isEnabled)
+    #expect(control(NSButton.self, labeled: "新建预设", in: root)?.isEnabled == true)
+  }
+
+  @Test @MainActor func narrowPresetEditorKeepsErrorsAndLastCommandVisible() throws {
+    _ = NSApplication.shared
+    let settings = ProfileSettingsWindow(instance: .isolated(33))
+    defer { settings.window.close() }
+    let window = settings.window
+    window.setContentSize(window.contentMinSize)
+    settings.receive([profile(id: 1)])
+    let root = try #require(window.contentView)
+    root.layoutSubtreeIfNeeded()
+    let picker = try #require(control(NSPopUpButton.self, labeled: "启动预设列表", in: root))
+    let anchor = picker.convert(picker.bounds, to: root)
+    settings.setValue("--bad '", for: .extraArgs)
+    settings.commit(.extraArgs, value: "--bad '")
+    settings.setValue("invalid", for: .extraEnv)
+    settings.commit(.extraEnv, value: "invalid")
+    root.layoutSubtreeIfNeeded()
+    let message = try #require(control(NSTextField.self, labeled: "上次有效命令 · 当前编辑未保存", in: root))
+    let command = try #require(control(NSButton.self, labeled: "用预设新建", in: root))
+    let env = try #require(control(NSTextView.self, labeled: "环境变量", in: root))
+    #expect(picker.convert(picker.bounds, to: root) == anchor && !picker.visibleRect.isEmpty)
+    #expect(!command.isEnabled && !env.visibleRect.isEmpty)
+    #expect(root.bounds.contains(message.convert(message.bounds, to: root)))
+    #expect(settings.fieldError(.extraEnv) != nil && settings.fieldError(.extraArgs) != nil)
+    settings.commit(.extraArgs, value: "")
+    settings.commit(.extraEnv, value: "")
+    #expect(command.isEnabled && message.accessibilityLabel() == "启动命令预览")
+  }
+
+  @Test @MainActor func usingASavedPresetOnlyOpensTheExactLauncherChoice() async throws {
+    _ = NSApplication.shared
+    let native = VisibleWorkspaceWindow(
+      contentRect: .init(x: 0, y: 0, width: 900, height: 600), styleMask: .titled,
+      backing: .buffered, defer: false)
+    try await withWorkspaceWindow(withDaemon: false, nativeWindow: native) {
+      main, workspace, project, shell, _ in
+      let settings = ProfileSettingsWindow(instance: .isolated(34))
+      defer { settings.window.close() }
+      settings.state.connect(to: main)
+      let profiles = try #require(workspace.snapshot?.profiles)
+      settings.receive(profiles)
+      settings.select(shell.id)
+      let root = try #require(settings.window.contentView)
+      root.layoutSubtreeIfNeeded()
+      let action = try #require(control(NSButton.self, labeled: "用预设新建", in: root))
+      try #require(action.isEnabled && native.isKeyWindow)
+      action.performClick(nil)
+      let panel = try #require(main.panels.open[.launch] as? LaunchPopover)
+      #expect(panel.state.selected == shell)
+      #expect(panel.state.targetName == project.name && panel.state.directory == project.root)
+      #expect(workspace.snapshot?.sessions.isEmpty == true)
+      main.closePicker()
+    }
+  }
+
+  @Test @MainActor func appearanceControlsFillOneColumnAndChangeOnlyTheChosenPreference() throws {
+    _ = NSApplication.shared
+    let settings = ProfileSettingsWindow(instance: .isolated(92), page: .appearance)
+    defer { settings.window.close() }
+    let root = try #require(settings.window.contentView)
+    for size in [settings.window.contentMinSize, NSSize(width: 866, height: 598)] {
+      settings.window.setContentSize(size)
+      root.layoutSubtreeIfNeeded()
+      let mode = try #require(control(NSSegmentedControl.self, labeled: "窗口外观", in: root))
+      let terminal = try #require(control(NSSegmentedControl.self, labeled: "终端配色", in: root))
+      let first = mode.convert(mode.bounds, to: root)
+      let second = terminal.convert(terminal.bounds, to: root)
+      #expect(first.width == 229 && first.maxX == size.width - 45)
+      #expect(first.width == second.width && first.maxX == second.maxX)
+      #expect(mode.segmentCount == 3 && terminal.segmentCount == 2)
+      mode.selectedSegment = 1
+      try #require(mode.sendAction(mode.action, to: mode.target))
+      #expect(settings.state.appearance.mode == .light)
+      terminal.selectedSegment = 1
+      try #require(terminal.sendAction(terminal.action, to: terminal.target))
+      #expect(settings.state.appearance.terminal == .dark)
+      #expect(settings.state.appearance.darkPalette == .midnight)
+      #expect(settings.state.appearance.style(dark: false, contrast: false).palette == .midnight)
+    }
   }
 
   @Test @MainActor func onlyTheTerminalSettingsPageAcceptsFontShortcuts() throws {
@@ -156,6 +260,7 @@ struct ProfileSettingsTests {
     let root = try #require(settings.window.contentView)
     root.layoutSubtreeIfNeeded()
     let preview = try #require(control(NSTextField.self, labeled: "启动命令预览", in: root))
+    try #require(control(NSButton.self, labeled: "高级选项", in: root)).performClick(nil)
     let field = try #require(control(NSTextField.self, labeled: "额外参数", in: root))
     let previous = preview.stringValue
     #expect(previous.hasSuffix("--old"))
@@ -202,6 +307,7 @@ struct ProfileSettingsTests {
     let preview = try #require(
       control(NSTextField.self, labeled: "启动命令预览", in: view))
     let lineHeight = preview.frame.height
+    try #require(control(NSButton.self, labeled: "高级选项", in: view)).performClick(nil)
     let args = try #require(control(NSTextField.self, labeled: "额外参数", in: view))
     #expect(args.cell?.isScrollable == true)
 
@@ -295,6 +401,8 @@ struct ProfileSettingsTests {
     }
     settings.receive([profile(id: 1, env: "BASE=1")])
     let root = try #require(settings.window.contentView)
+    try #require(control(NSButton.self, labeled: "高级选项", in: root)).performClick(nil)
+    root.layoutSubtreeIfNeeded()
     let editor = try #require(control(NSTextView.self, labeled: "环境变量", in: root))
     #expect(settings.window.makeFirstResponder(editor))
     editor.string = "BASE=1\nFINAL=2"
@@ -329,9 +437,11 @@ struct ProfileSettingsTests {
     #expect(Set(fields) == ["名称", "环境变量"])
   }
 
-  private func profile(id: Int64, env: String = "") -> WorkspaceSnapshot.Profile {
+  private func profile(id: Int64, env: String = "", name: String? = nil, model: String? = nil)
+    -> WorkspaceSnapshot.Profile
+  {
     .init(
-      id: id, agentKind: "codex", name: "codex \(id)", model: nil, effort: nil,
+      id: id, agentKind: "codex", name: name ?? "codex \(id)", model: model, effort: nil,
       optionAsAlt: AnyoneAltBoth.rawValue, isDefault: id == 1, extraEnv: env)
   }
 

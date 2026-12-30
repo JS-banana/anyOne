@@ -27,7 +27,7 @@ enum Theme {
   static let banner = DesignTokens.Surface.banner
   static let popover = DesignTokens.Surface.elevated
   static let pickerBody = DesignTokens.Surface.elevated
-  static let settingsBody = DesignTokens.Surface.canvas
+  static let settingsBody = DesignTokens.Surface.settingsBody
 
   static let neutral = DesignTokens.Text.secondary
   static let muted = DesignTokens.Text.tertiary

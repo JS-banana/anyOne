@@ -71,7 +71,8 @@ struct UISnapshotTests {
       "workspace-paste-warning.png",
       "workspace-isolated-directory.png", "workspace-settings.png", "workspace-settings-error.png",
       "workspace-settings-long.png", "workspace-settings-general.png",
-      "workspace-settings-appearance.png",
+      "workspace-settings-appearance.png", "workspace-settings-general-narrow.png",
+      "workspace-settings-shortcuts-narrow.png", "workspace-settings-subcalls-narrow.png",
       "workspace-settings-terminal.png", "workspace-settings-companion.png",
       "workspace-settings-companion-narrow.png",
       "workspace-settings-shortcuts.png",
@@ -136,8 +137,8 @@ struct UISnapshotTests {
       }
       if name.hasPrefix("workspace-settings") || name == "workspace-isolated-settings.png" {
         let compact = name.hasSuffix("-narrow.png")
-        #expect(image.width == (compact ? 760 : 900) * 2)
-        #expect(image.height == (compact ? 568 : 606) * 2)
+        #expect(image.width == (compact ? 760 : 866) * 2)
+        #expect(image.height == (compact ? 568 : 598) * 2)
         continue
       }
       if name == "workspace-shell-agent-narrow.png" {

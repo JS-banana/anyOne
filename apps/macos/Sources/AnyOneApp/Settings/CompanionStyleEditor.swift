@@ -27,14 +27,22 @@ struct CompanionStyleEditor: View {
             swatch(coat)
           }
         }
-        Picker("昼夜", selection: $style.light) {
-          ForEach(CompanionStyle.Light.allCases, id: \.self) { light in
-            Text(light.title).tag(light)
-          }
-        }.pickerStyle(.menu)
-        Toggle("简景", isOn: $style.simple)
-          .toggleStyle(.switch).controlSize(.small)
-          .help("收起远景和天气，保留小卷与项目灯")
+        HStack {
+          Text("昼夜")
+          Spacer()
+          Picker("昼夜", selection: $style.light) {
+            ForEach(CompanionStyle.Light.allCases, id: \.self) { light in
+              Text(light.title).tag(light)
+            }
+          }.labelsHidden().pickerStyle(.menu)
+        }
+        HStack {
+          Text("简景")
+          Spacer()
+          Toggle("简景", isOn: $style.simple)
+            .labelsHidden().toggleStyle(.switch).controlSize(.small)
+            .help("收起远景和天气，保留小卷与项目灯")
+        }
       }.frame(width: 184)
     }.padding(.vertical, 4)
   }
