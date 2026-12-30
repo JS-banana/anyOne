@@ -726,7 +726,9 @@ struct WorkspaceSidebar: View {
                 .lineLimit(1)
               if let hint { SessionPositionLabel(label: hint.label) }
             }
-            .frame(minWidth: row.inShell ? 44 : 0, maxWidth: .infinity, alignment: .leading)
+            .frame(
+              minWidth: row.inShell ? 44 : 0, maxWidth: .infinity, maxHeight: .infinity,
+              alignment: .leading)
             if row.inShell {
               ViewThatFits(in: .horizontal) {
                 Text("终端内").fixedSize()
