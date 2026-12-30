@@ -4,15 +4,19 @@ import SwiftUI
 // width must match the views that can receive pointer events.
 @MainActor struct WorkspaceToolbarLayout {
   typealias Detail = WorkspaceTitleBarContent.Detail
+  static let height: CGFloat = 44
   static let inset: CGFloat = 10
-  static let metricsGap: CGFloat = 12
+  static let metricsGap: CGFloat = 16
   static let controls: CGFloat = 116
   static let markerWidth: CGFloat = 108
-  static let findWidth: CGFloat = 308
+  static let findWidth: CGFloat = 387
   let activityWidth: CGFloat
   let leading: CGFloat
   let pathWidth: CGFloat
   let findX: CGFloat?
+  let speedX: CGFloat?
+  let historyX: CGFloat?
+  let settingsX: CGFloat?
   let quotaX: CGFloat
   let quotaWidth: CGFloat
   let detail: Detail
@@ -22,7 +26,7 @@ import SwiftUI
   let pools: [WorkspaceTitleBarContent.Pool]
 
   static func trailing(_ detail: Detail) -> CGFloat {
-    let tools = inset + WorkspaceHistoryPopover.buttonWidth + 12
+    let tools = inset + 4
     switch detail {
     case .full: return tools + metricsGap + WorkspaceSystemMetricsView.width
     case .compact: return tools + metricsGap + WorkspaceSystemMetricsView.compactWidth
@@ -33,26 +37,27 @@ import SwiftUI
   init(
     width: CGFloat, marked: Bool, content: WorkspaceTitleBarContent, metrics: Bool,
     activity: Bool = false, returning: Bool = false, hasTerminal: Bool = false,
-    searching: Bool = false
+    sidebarHidden: Bool = false
   ) {
     let base = Self.controls + (marked ? Self.markerWidth + 8 : 0)
-    let find: CGFloat = hasTerminal && !searching ? 34 : 0
+    let find: CGFloat = hasTerminal ? 34 : 0
+    let extra: CGFloat = sidebarHidden ? 68 : 0
     let free = width - base - Self.trailing(.minimal) - find - 12
-    activityWidth = activity ? (free >= Self.findWidth + 76 + 92 ? 92 : 36) : 0
+    activityWidth = activity ? (free - extra >= 530 ? 92 : 36) : 0
     leading = base + activityWidth
 
     // Reserve stable columns for values up to 100% and readable model + effort tags.
     // Hide system samples before sacrificing the current tool's readings.
     let count = CGFloat(content.pools.reduce(0) { $0 + $1.limits.count })
     let overview = content.agent == nil
-    let hasTool = !overview || count > 0
+    let hasTool = !overview || count > 0 || content.isShell
     let hasUsage = content.compactUsageSummary != nil
     let speed = content.outputSpeed != nil
-    let preferredPath: CGFloat = returning ? 286 : 248
-    let budget = width - leading - find - preferredPath - 12
+    let preferredPath: CGFloat = returning ? 300 : 248
+    let budget = width - leading - find - preferredPath - extra - 12
     let modelExtra: CGFloat =
       if let display = content.modelDisplay {
-        min(136, CGFloat(display.name.count) * 7.2 + 24)
+        min(156, CGFloat(display.name.count) * 7.2 + 24)
           + (display.effortBadge != nil ? 48 : 0)
       } else {
         76
@@ -65,16 +70,16 @@ import SwiftUI
       } else if count == 0 {
         max(168, modelExtra + 38)
       } else {
-        max(198, modelExtra + 78) + count * 102
+        max(214, modelExtra + 78) + count * 102
       }
     let speedWidth: CGFloat = 78
     let usageWidth: CGFloat = 96
     let withSpeed = regular + (speed ? speedWidth : 0)
     let withUsageAndSpeed = withSpeed + (hasUsage ? usageWidth : 0)
 
-    if metrics && !searching && budget >= withSpeed + Self.trailing(.full) {
+    if metrics && budget >= withSpeed + Self.trailing(.full) {
       detail = .full
-    } else if metrics && !searching && budget >= withSpeed + Self.trailing(.compact) {
+    } else if metrics && budget >= withSpeed + Self.trailing(.compact) {
       detail = .compact
     } else {
       detail = .minimal
@@ -84,36 +89,32 @@ import SwiftUI
     let compact: CGFloat =
       if overview { 132 + count * 104 } else if count == 0 { 92 } else { 142 + count * 88 }
     let compactSpeed = speed && count == 0 && space < withSpeed && space >= compact + speedWidth
-    dense = !searching && hasTool && (space < regular || compactSpeed)
-    showsSpeed = !searching && speed && (space >= withSpeed || compactSpeed)
-    showsUsage = !searching && !dense && hasUsage && space >= withUsageAndSpeed
-    if searching || !hasTool {
+    dense = hasTool && (space < regular || compactSpeed)
+    showsSpeed = speed && (space >= withSpeed || compactSpeed)
+    showsUsage = !dense && hasUsage && space >= withUsageAndSpeed
+    if !hasTool {
       quotaWidth = 0
       pools = []
     } else if !dense {
-      quotaWidth = regular + (showsUsage ? usageWidth : 0) + (showsSpeed ? speedWidth : 0)
+      quotaWidth = regular + (showsUsage ? usageWidth : 0)
       pools = content.pools
-    } else if space >= compact || count <= 1 {
-      quotaWidth = compact + (compactSpeed ? speedWidth : 0)
+    } else if space >= compact || count == 0 {
+      quotaWidth = compact
       pools = content.pools
     } else {
-      quotaWidth = overview ? 240 : 228
+      let available = width - leading - Self.trailing(detail) - find - extra - 122
+      quotaWidth = min(overview ? 240 : 228, max(128, available))
       pools = content.tightestPool.map { [$0] } ?? []
     }
     let right = width - Self.trailing(detail)
-    findX = find > 0 ? right - 13 : nil
-    let rightAnchoredX = right - find - quotaWidth / 2
-    // Float centered over the workspace when wide; hug trailing edge smoothly as space narrows.
-    let centeredX = width * 0.56
-    let minCenterX = leading + preferredPath + 12 + quotaWidth / 2
-    if quotaWidth > 0 && rightAnchoredX >= minCenterX {
-      quotaX = min(rightAnchoredX, max(minCenterX, centeredX))
-    } else {
-      quotaX = rightAnchoredX
-    }
-    let occupied = searching ? Self.findWidth : quotaWidth
-    let rightBound = searching ? right - find - occupied - 12 : quotaX - quotaWidth / 2 - 12
-    pathWidth = max(0, (occupied > 0 ? rightBound : right - find) - leading)
+    settingsX = sidebarHidden ? right - 13 : nil
+    historyX = sidebarHidden ? right - 47 : nil
+    findX = hasTerminal ? right - extra - 13 : nil
+    speedX = showsSpeed ? right - extra - find - speedWidth / 2 : nil
+    let bound = right - extra - find - (showsSpeed ? speedWidth : 0)
+    let leftmost = leading + preferredPath + 12 + quotaWidth / 2
+    quotaX = min(bound - quotaWidth / 2, max(leftmost, width / 2))
+    pathWidth = max(0, (quotaWidth > 0 ? quotaX - quotaWidth / 2 - 12 : bound) - leading)
   }
 }
 
@@ -135,9 +136,12 @@ final class WorkspaceTitleBarState {
     return Self.copyLabel
   }
   var searching = false
+  var sidebarHidden = false
   var hasTerminal = false
   @ObservationIgnored var openActivity: () -> Void = {}
   @ObservationIgnored var goBack: () -> Void = {}
+  @ObservationIgnored var openHistory: () -> Void = {}
+  @ObservationIgnored var openSettings: () -> Void = {}
   @ObservationIgnored var openFind: () -> Void = {}
   @ObservationIgnored var registerActivity: (NSView) -> Void = { _ in }
   @ObservationIgnored var openPath: () -> Void = {}
@@ -165,7 +169,7 @@ struct WorkspaceTitleBar: View {
         width: geometry.size.width, marked: instance.marker != nil,
         content: content, metrics: state.showSystemMetrics,
         activity: activity != nil, returning: backTitle != nil || backIssue != nil,
-        hasTerminal: state.hasTerminal, searching: searching)
+        hasTerminal: state.hasTerminal, sidebarHidden: state.sidebarHidden)
       ZStack(alignment: .leading) {
         if let marker = instance.marker {
           Text(marker)
@@ -265,24 +269,31 @@ struct WorkspaceTitleBar: View {
             .position(x: slots.quotaX, y: geometry.size.height / 2)
             .transition(.opacity)
         }
+        if let x = slots.speedX, let speed = content.outputSpeed {
+          Text(verbatim: speed)
+            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+            .foregroundStyle(DesignTokens.Semantic.running.color)
+            .lineLimit(1)
+            .frame(width: 76, alignment: .trailing)
+            .help(content.speedHelp)
+            .position(x: x - 10, y: geometry.size.height / 2)
+        }
         if let x = slots.findX {
-          Button(action: state.openFind) {
-            Image(systemName: "magnifyingglass")
-              .font(.system(size: 13, weight: .medium))
-              .foregroundStyle(DesignTokens.Text.secondary.color)
-              .frame(width: 26, height: 26)
-              .contentShape(Rectangle())
-          }
-          .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
-          .accessibilityLabel("查找当前终端")
-          .help("查找当前终端（⌘F）")
+          tool(
+            "magnifyingglass", label: "查找当前终端", shortcut: "⌘F", selected: searching,
+            open: state.openFind
+          )
           .position(x: x, y: geometry.size.height / 2)
-          .transition(.opacity)
+        }
+        if let x = slots.historyX {
+          tool("clock.arrow.circlepath", label: "历史会话", shortcut: "⌘Y", open: state.openHistory)
+            .position(x: x, y: geometry.size.height / 2)
+        }
+        if let x = slots.settingsX {
+          tool("gearshape", label: "设置", shortcut: "⌘,", open: state.openSettings)
+            .position(x: x, y: geometry.size.height / 2)
         }
       }
-      .animation(
-        MotionTokens.animation(.selection, reduceMotion: reduceMotion), value: searching
-      )
       .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
       .onChange(of: slots.detail, initial: true) { _, detail in state.onDetailChange(detail) }
     }
@@ -293,6 +304,28 @@ struct WorkspaceTitleBar: View {
         .frame(height: 0.5)
         .accessibilityHidden(true)
     }
+  }
+
+  private func tool(
+    _ symbol: String, label: String, shortcut: String, selected: Bool = false,
+    open: @escaping () -> Void
+  ) -> some View {
+    Button(action: open) {
+      Image(systemName: symbol)
+        .font(.system(size: 14, weight: .regular))
+        .foregroundStyle(
+          selected ? DesignTokens.Semantic.action.color : DesignTokens.Text.secondary.color
+        )
+        .frame(width: 28, height: 28)
+        .background(
+          selected ? DesignTokens.Fill.chip.color : .clear, in: RoundedRectangle(cornerRadius: 7)
+        )
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control))
+    .accessibilityLabel(label)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+    .help("\(label)（\(shortcut)）")
   }
 
   private func copyConfirmationPill(_ text: String) -> some View {
@@ -323,35 +356,28 @@ struct WorkspaceTitleBar: View {
     .compactMap { $0 }.joined(separator: "\n")
     return Button(action: state.openPath) {
       HStack(spacing: 4) {
-        ViewThatFits(in: .horizontal) {
-          if let title = content.title {
-            components(name, branch: content.branch, title: title)
-              .fixedSize(horizontal: true, vertical: false)
-            // Keep the distinguishing ends of a long session name while there
-            // is still room for the project and its working directory.
-            if available >= 208 {
-              components(name, branch: content.branch, title: title)
-                .frame(maxWidth: max(0, available - 26), alignment: .leading)
-            } else if content.positionLabel != nil, available >= 64 {
-              // A repeated name and its position identify the session even
-              // when the project breadcrumb no longer fits.
-              sessionTitle(title)
-                .frame(maxWidth: available - 26, alignment: .leading)
-            }
-          }
-          if content.branch != nil || content.folder != nil {
-            components(name, branch: content.branch, title: nil)
-              .fixedSize(horizontal: true, vertical: false)
-          }
-          Text(name).font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(DesignTokens.Text.primary.color)
+        if let title = content.title, available < 108 {
+          sessionTitle(title)
+        } else {
+          Text(name)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(SidebarAppearance.folderColor(content.directory?.projectID ?? 0))
             .lineLimit(1).truncationMode(.middle)
+            .frame(maxWidth: min(150, max(44, available * 0.38)), alignment: .leading)
+            .fixedSize(horizontal: true, vertical: true)
+          if let title = content.title {
+            Image(systemName: "chevron.right")
+              .font(.system(size: 9, weight: .medium))
+              .foregroundStyle(DesignTokens.Text.tertiary.color)
+              .padding(.horizontal, 4)
+            sessionTitle(title)
+          }
         }
-        if content.directory != nil {
+        if content.directory != nil, available >= 108 {
           Image(systemName: "chevron.up.chevron.down")
             .font(.system(size: 8.5, weight: .semibold))
             .foregroundStyle(DesignTokens.Text.secondary.color)
-            .opacity(hoveringPath ? 0.78 : 0.28)
+            .opacity(hoveringPath ? 0.82 : 0)
             .frame(width: 10)
             .animation(
               MotionTokens.animation(.hover, reduceMotion: reduceMotion), value: hoveringPath
@@ -359,8 +385,8 @@ struct WorkspaceTitleBar: View {
             .accessibilityHidden(true)
         }
       }
-      .padding(.horizontal, 6)
-      .frame(height: 26)
+      .padding(.leading, 12).padding(.trailing, 6)
+      .frame(height: 28)
       .contentShape(Rectangle())
     }
     .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.compact))
@@ -381,48 +407,10 @@ struct WorkspaceTitleBar: View {
   private func sessionTitle(_ title: String) -> some View {
     HStack(spacing: 4) {
       Text(title)
-        .font(.system(size: 12, weight: .medium))
+        .font(.system(size: 12.5, weight: .medium))
         .foregroundStyle(DesignTokens.Text.secondary.color)
         .lineLimit(1).truncationMode(.middle)
       if let label = state.content.positionLabel { SessionPositionLabel(label: label) }
     }
-    .frame(maxWidth: 200, alignment: .leading)
-  }
-
-  private func components(_ name: String, branch: String?, title: String?) -> some View {
-    let folder = state.content.folder
-    return HStack(spacing: 7) {
-      Text(name)
-        .font(.system(size: 12.5, weight: .semibold))
-        .foregroundStyle(DesignTokens.Text.primary.color)
-        .frame(maxWidth: 144, alignment: .leading)
-      if let folder {
-        HStack(spacing: 4) {
-          Image(systemName: "folder").font(.system(size: 11))
-          Text(verbatim: folder)
-        }
-        .foregroundStyle(DesignTokens.Text.secondary.color)
-        .frame(maxWidth: 148, alignment: .leading)
-      }
-      if let branch {
-        HStack(spacing: 4) {
-          GitBranchIcon(size: 10.5)
-            .foregroundStyle(DesignTokens.Semantic.gitBranch.color)
-          Text(branch)
-            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-        }
-        .foregroundStyle(DesignTokens.Text.secondary.color)
-        .frame(maxWidth: 120, alignment: .leading)
-      }
-      if let title {
-        Image(systemName: "chevron.right")
-          .font(.system(size: 9.5, weight: .semibold))
-          .foregroundStyle(DesignTokens.Text.tertiary.color)
-        sessionTitle(title)
-      }
-    }
-    .font(.system(size: 12, weight: .medium))
-    .lineLimit(1)
-    .truncationMode(.middle)
   }
 }

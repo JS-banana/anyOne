@@ -66,8 +66,6 @@ final class MainWindow: NSObject, NSWindowDelegate {
   private var shortcutGuide: WorkspaceShortcutPopover? { panels.panel(.shortcuts) }
   private weak var guideButton: NSView?
   private var historyReopening = false
-  private let historyButton = HoverIconButton(
-    symbol: "clock.arrow.circlepath", accessibilityDescription: "历史会话")
   private let writePathToPasteboard: (String) -> Bool
   private var copyNoticeTask: Task<Void, Never>?
   private var expandedGitProjects: Set<Int64> = []
@@ -128,10 +126,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     window.instance = instance
     titleBarState.instance = instance
     sidebarHost.sizingOptions = []
+    sidebarHost.safeAreaRegions = []
     titleBar.sizingOptions = []
     titleBar.safeAreaRegions = []
     titleBarState.openActivity = { [weak self] in self?.toggleActivity() }
     titleBarState.goBack = { [weak self] in self?.returnFromActivity() }
+    titleBarState.openHistory = { [weak self] in self?.openHistory() }
+    titleBarState.openSettings = { [weak self] in self?.sidebarHost.rootView.openSettings() }
     titleBarState.openFind = { [weak self] in self?.openFind() }
     panels.onChange = { [weak self] in
       self?.withdrawNotification()
@@ -214,31 +215,29 @@ final class MainWindow: NSObject, NSWindowDelegate {
     toggle.target = self
     toggle.action = #selector(toggleSidebar(_:))
     toggle.toolTip = "显示或隐藏边栏（⌃⌘S）"
-    historyButton.target = self
-    historyButton.action = #selector(openHistory)
-    historyButton.toolTip = "历史会话（⌘Y）"
-    historyButton.setAccessibilityLabel("历史会话")
     titleBar.translatesAutoresizingMaskIntoConstraints = false
     systemMetricsView.translatesAutoresizingMaskIntoConstraints = false
     toggle.translatesAutoresizingMaskIntoConstraints = false
-    historyButton.translatesAutoresizingMaskIntoConstraints = false
     findBar.translatesAutoresizingMaskIntoConstraints = false
     topBar.addSubview(titleBar)
     topBar.addSubview(systemMetricsView)
     topBar.addSubview(toggle)
-    topBar.addSubview(historyButton)
-    topBar.addSubview(findBar)
     content.addChild(split)
     root.addSubview(topBar)
     root.addSubview(split.view)
+    // Float above the terminal. A narrow split must not move its divider or resize the PTY.
+    root.addSubview(findBar)
+    let findWidth = findBar.widthAnchor.constraint(
+      equalToConstant: WorkspaceToolbarLayout.findWidth)
+    findWidth.priority = .init(300)
     topBar.translatesAutoresizingMaskIntoConstraints = false
     split.view.translatesAutoresizingMaskIntoConstraints = false
     NSLayoutConstraint.activate([
       topBar.topAnchor.constraint(equalTo: root.topAnchor),
       topBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
       topBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-      topBar.heightAnchor.constraint(equalToConstant: 40),
-      toggle.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 79),
+      topBar.heightAnchor.constraint(equalToConstant: WorkspaceToolbarLayout.height),
+      toggle.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 83),
       toggle.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
       toggle.widthAnchor.constraint(equalToConstant: 28),
       toggle.heightAnchor.constraint(equalToConstant: 26),
@@ -247,19 +246,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
       titleBar.leadingAnchor.constraint(equalTo: topBar.leadingAnchor),
       titleBar.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
       systemMetricsView.trailingAnchor.constraint(
-        equalTo: historyButton.leadingAnchor, constant: -WorkspaceToolbarLayout.metricsGap),
+        equalTo: topBar.trailingAnchor, constant: -WorkspaceToolbarLayout.inset),
       systemMetricsView.topAnchor.constraint(equalTo: topBar.topAnchor),
       systemMetricsView.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
       systemMetricsView.widthAnchor.constraint(equalToConstant: WorkspaceSystemMetricsView.width),
-      historyButton.trailingAnchor.constraint(
-        equalTo: topBar.trailingAnchor, constant: -WorkspaceToolbarLayout.inset),
-      historyButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-      historyButton.widthAnchor.constraint(equalToConstant: WorkspaceHistoryPopover.buttonWidth),
-      historyButton.heightAnchor.constraint(equalToConstant: 26),
-      findBar.trailingAnchor.constraint(equalTo: historyButton.leadingAnchor, constant: -12),
-      findBar.widthAnchor.constraint(equalToConstant: WorkspaceToolbarLayout.findWidth),
-      findBar.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-      findBar.heightAnchor.constraint(equalToConstant: 28),
+      findBar.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+      findBar.widthAnchor.constraint(lessThanOrEqualTo: terminalPane.widthAnchor, constant: -24),
+      findWidth,
+      findBar.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 6),
+      findBar.heightAnchor.constraint(equalToConstant: 46),
       split.view.topAnchor.constraint(equalTo: topBar.bottomAnchor),
       split.view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
       split.view.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -1723,6 +1718,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
   private func updateActivity() {
     let content = sidebarState.content
+    if titleBarState.sidebarHidden != sidebar.isCollapsed {
+      titleBarState.sidebarHidden = sidebar.isCollapsed
+    }
     let activity = sidebar.isCollapsed ? content.activity.badges.first : nil
     if titleBarState.activity != activity { titleBarState.activity = activity }
     activityPopover?.receive(content)
@@ -2078,7 +2076,7 @@ extension MainWindow {
         completion: completion)
     }
     history.state.onOpen = { [weak self] id in self?.reopenSession(id) }
-    history.show(from: historyButton)
+    history.show(from: titleBar)
     history.state.search("")
   }
 
@@ -2146,7 +2144,7 @@ extension MainWindow {
     view.layer?.shadowOpacity = 0.4
     view.layer?.shadowRadius = 10
     container.layoutSubtreeIfNeeded()
-    let anchor = container.convert(historyButton.bounds, from: historyButton)
+    let anchor = container.convert(titleBar.bounds, from: titleBar)
     let size = view.contentSize
     view.frame = NSRect(
       x: min(max(8, anchor.midX - size.width / 2), container.bounds.maxX - size.width - 8),

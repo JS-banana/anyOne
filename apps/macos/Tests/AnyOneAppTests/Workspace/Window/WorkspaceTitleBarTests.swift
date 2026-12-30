@@ -940,6 +940,62 @@ struct WorkspaceTitleBarTests {
     #expect(main.sidebarState.notice == nil)
   }
 
+  @Test func headerAndFindOverlayFitWithoutMovingTheTerminalOrDivider() throws {
+    let main = MainWindow(size: NSSize(width: 1353, height: 853))
+    defer { main.window.close() }
+    let scene = WorkspaceScenes.snapshot(busy: true)
+    main.showSnapshot(
+      scene, selected: scene.focused, collapsed: [3], now: WorkspaceScenes.now, preview: nil)
+    let root = try #require(main.window.contentView)
+    for (width, height, sidebar) in [(1353, 853, 308), (720, 440, 420), (720, 440, 240)] {
+      main.window.setContentSize(NSSize(width: width, height: height))
+      main.setSidebarPreferences(.init(width: CGFloat(sidebar)), persist: false)
+      root.layoutSubtreeIfNeeded()
+      let pane = main.terminalPane
+      let before = pane.convert(pane.bounds, to: root)
+      let bar = main.titleBar.convert(main.titleBar.bounds, to: root)
+      #expect(bar.height == 44)
+      #expect(before.width == CGFloat(width - sidebar))
+      #expect(before.height == CGFloat(height - 44))
+      main.findBar.isHidden = false
+      root.layoutSubtreeIfNeeded()
+      let find = main.findBar.convert(main.findBar.bounds, to: root)
+      #expect(pane.convert(pane.bounds, to: root) == before)
+      #expect(find.width == min(387, before.width - 24))
+      #expect(find.height == 46)
+      #expect(find.maxX == before.maxX - 16 && find.maxY == before.maxY - 6)
+      #expect(before.contains(find))
+      #expect(main.findBar.field.frame.width > 60)
+      main.findBar.isHidden = true
+    }
+  }
+
+  @Test func hiddenSidebarRestoresToolsWithoutCoveringTheTitle() throws {
+    let main = MainWindow(size: .init(width: 720, height: 440), instance: .isolated(500))
+    defer { main.window.close() }
+    let scene = WorkspaceScenes.snapshot(busy: true)
+    main.showSnapshot(
+      scene, selected: scene.focused, collapsed: [3], now: WorkspaceScenes.now, preview: nil)
+    for hidden in [true, false, true, false] {
+      main.toggleSidebar(nil)
+      main.window.contentView?.layoutSubtreeIfNeeded()
+      #expect(main.titleBarState.sidebarHidden == hidden)
+      let layout = WorkspaceToolbarLayout(
+        width: 720, marked: true, content: main.titleContent, metrics: true,
+        activity: main.titleBarState.activity != nil, hasTerminal: true, sidebarHidden: hidden)
+      #expect((layout.settingsX != nil) == hidden)
+      #expect((layout.historyX != nil) == hidden)
+      if hidden {
+        let find = try #require(layout.findX)
+        let history = try #require(layout.historyX)
+        let settings = try #require(layout.settingsX)
+        #expect(history - find >= 28 && settings - history >= 28)
+        #expect(layout.pathWidth >= 109)
+        #expect(layout.quotaX + layout.quotaWidth / 2 <= find - 14)
+      }
+    }
+  }
+
   @Test func compactMetricsLeaveTheTrailingEdgeOfTheTitleInteractive() throws {
     _ = NSApplication.shared
     let main = MainWindow(size: NSSize(width: 1200, height: 440))

@@ -76,16 +76,17 @@ enum DesignTokens {
 
   /// Window surfaces. Terminal palettes are selected independently.
   enum Surface {
-    static let canvas = Tone(0x161822, 0xffffff, darkHC: 0x0e1017, lightHC: 0xffffff)
-    static let chrome = Tone(0x161822, 0xf3f4f7, darkHC: 0x12141c, lightHC: 0xeceef2)
-    static let card = Tone(0x1e212e, 0xffffff, darkHC: 0x171a24, lightHC: 0xffffff)
+    static let toolbar = Tone(0x202232, 0xf9fafb, darkHC: 0x12141c, lightHC: 0xeceef2)
+    static let canvas = Tone(0x1d1e2d, 0xfcfbfa, darkHC: 0x0e1017, lightHC: 0xffffff)
+    static let chrome = Tone(0x222436, 0xeef1f6, darkHC: 0x12141c, lightHC: 0xeceef2)
+    static let card = Tone(0x26283b, 0xffffff, darkHC: 0x171a24, lightHC: 0xffffff)
     static let cardHeader = Tone(0x2a2d42, 0xf7f9fd, darkHC: 0x1c202c, lightHC: 0xf2f4f8)
     static let cardHeaderActive = Tone(0x30374c, 0xdce6f1, darkHC: 0x1f283d, lightHC: 0xe6eefc)
     static let project = Tone(0x26283c, 0xf3f6fb, darkHC: 0x171a24, lightHC: 0xffffff)
     static let currentProject = Tone(0x292d41, 0xe9edf4, darkHC: 0x1f283d, lightHC: 0xe6eefc)
-    static let elevated = Tone(0x1f2330, 0xffffff, darkHC: 0x191c27, lightHC: 0xffffff)
-    static let elevatedSide = Tone(0x181b26, 0xf4f5f8, darkHC: 0x12141c, lightHC: 0xeceef2)
-    static let field = Tone(0x262b3a, 0xf2f4f8, darkHC: 0x222634, lightHC: 0xeaecef)
+    static let elevated = Tone(0x2b2e43, 0xfafbff, darkHC: 0x191c27, lightHC: 0xffffff)
+    static let elevatedSide = Tone(0x222436, 0xeef1f6, darkHC: 0x12141c, lightHC: 0xeceef2)
+    static let field = Tone(0x30344a, 0xeff2f8, darkHC: 0x222634, lightHC: 0xeaecef)
     static let banner = Tone(0x232838, 0xeef3fb, darkHC: 0x1e2434, lightHC: 0xe4ecfa)
     static let iconTile = Tone(
       0xffffff, 0x0f172a, darkAlpha: 0.055, lightAlpha: 0.045,
@@ -132,10 +133,10 @@ enum DesignTokens {
 
   /// WCAG AA/AAA verified text hierarchy.
   enum Text {
-    static let primary = Tone(0xeceff5, 0x14171f, darkHC: 0xffffff, lightHC: 0x0a0c10)
-    static let secondary = Tone(0xaab4c9, 0x465063, darkHC: 0xc8d1e2, lightHC: 0x31394a)
-    static let tertiary = Tone(0x95a0b6, 0x5d677a, darkHC: 0xaab5ca, lightHC: 0x454e60)
-    static let accent = Tone(0x85b8ff, 0x1d52cc, darkHC: 0x9cc6ff, lightHC: 0x133fa3)
+    static let primary = Tone(0xe2e7fc, 0x232939, darkHC: 0xffffff, lightHC: 0x0a0c10)
+    static let secondary = Tone(0xb7bed6, 0x465269, darkHC: 0xc8d1e2, lightHC: 0x31394a)
+    static let tertiary = Tone(0xa2aaca, 0x5c6980, darkHC: 0xaab5ca, lightHC: 0x454e60)
+    static let accent = Tone(0xa1caff, 0x195aa2, darkHC: 0x9cc6ff, lightHC: 0x133fa3)
     static let selected = Tone(0xf4f6ff, 0x152b4b, darkHC: 0xffffff, lightHC: 0x070c12)
     static let selectedDetail = Tone(0xdfe9ff, 0x304667, darkHC: 0xf4f7ff, lightHC: 0x172942)
     static let onAccent = Tone(0x0b1020, 0xffffff, darkHC: 0x070a14, lightHC: 0xffffff)
@@ -147,11 +148,11 @@ enum DesignTokens {
     static let branch = Tone(0xffbed2, 0x883751, darkHC: 0xffdeeb, lightHC: 0x6a1b39)
     static let action = Tone(0xa1caff, 0x195aa2, darkHC: 0xc1dcff, lightHC: 0x123e8a)
     static let accent = Tone(0x6ca6ff, 0x2563eb, darkHC: 0x85b8ff, lightHC: 0x1648b8)
-    static let running = Tone(0x5cd6db, 0x086a73, darkHC: 0x7ae9ee, lightHC: 0x05565e)
-    static let waiting = Tone(0xf2b05e, 0x934d00, darkHC: 0xffc470, lightHC: 0x7a3f00)
+    static let running = Tone(0x8edbde, 0x106a72, darkHC: 0x7ae9ee, lightHC: 0x05565e)
+    static let waiting = Tone(0xffcb8a, 0x8a5100, darkHC: 0xffc470, lightHC: 0x7a3f00)
     static let warning = Tone(0xf2cd77, 0x875300, darkHC: 0xffdc8a, lightHC: 0x6b4100)
-    static let success = Tone(0x57cf95, 0x146e44, darkHC: 0x74e6ac, lightHC: 0x0e5a36)
-    static let error = Tone(0xff858d, 0xbe1e36, darkHC: 0xff9ea4, lightHC: 0xa0162b)
+    static let success = Tone(0xaae3ae, 0x237050, darkHC: 0x74e6ac, lightHC: 0x0e5a36)
+    static let error = Tone(0xff9fae, 0xac354c, darkHC: 0xff9ea4, lightHC: 0xa0162b)
     static let gitBranch = Tone(0xcaa6ea, 0x6b3c94, darkHC: 0xd9b8f5, lightHC: 0x562b7d)
     static let gitAdded = Tone(0x6bd69e, 0x146e44, darkHC: 0x7ae8ae, lightHC: 0x0e5a36)
     static let gitRemoved = Tone(0xf5839b, 0xbe1e36, darkHC: 0xff99ad, lightHC: 0xa0162b)

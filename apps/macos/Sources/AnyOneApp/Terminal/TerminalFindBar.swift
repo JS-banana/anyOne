@@ -1,7 +1,7 @@
 import AppKit
 import CAnyoneCore
 
-/// The editor stays in the title bar. Opening it never resizes the PTY.
+/// The editor floats over the viewport. Opening it never resizes the PTY.
 @MainActor
 final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
   let field = NSSearchField()
@@ -23,7 +23,8 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
     orientation = .horizontal
     alignment = .centerY
     spacing = 4
-    field.placeholderString = "查找"
+    edgeInsets = .init(top: 6, left: 10, bottom: 6, right: 8)
+    field.placeholderString = "查找当前终端"
     field.setAccessibilityLabel("在当前终端中查找")
     field.delegate = self
     field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -53,10 +54,29 @@ final class TerminalFindBar: NSStackView, NSSearchFieldDelegate {
       addArrangedSubview(button)
     }
     wantsLayer = true
+    layer?.cornerRadius = 12
+    layer?.cornerCurve = .continuous
+    layer?.borderWidth = 1
+    layer?.shadowOpacity = 0.22
+    layer?.shadowRadius = 11
+    layer?.shadowOffset = CGSize(width: 0, height: -4)
+    refreshColors()
     isHidden = true
   }
 
   required init?(coder: NSCoder) { nil }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    refreshColors()
+  }
+
+  private func refreshColors() {
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      layer?.backgroundColor = DesignTokens.Surface.elevated.native.cgColor
+      layer?.borderColor = DesignTokens.Stroke.control.native.cgColor
+    }
+  }
 
   func show(for terminal: TerminalView) {
     let wasHidden = isHidden

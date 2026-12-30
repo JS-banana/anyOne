@@ -200,7 +200,8 @@ extension MainWindow {
       let rect = NSRect(x: bounds.minX, y: y, width: bounds.width, height: height)
       showPicker(picker, at: rect, in: anchor, edge: .maxX, project: project)
     } else {
-      let y = view.isFlipped ? view.bounds.minY + 40 : view.bounds.maxY - 40
+      let height = WorkspaceToolbarLayout.height
+      let y = view.isFlipped ? view.bounds.minY + height : view.bounds.maxY - height
       let rect = NSRect(x: view.bounds.midX, y: y, width: 1, height: 1)
       showPicker(picker, at: rect, in: view, edge: .minY, project: project)
     }

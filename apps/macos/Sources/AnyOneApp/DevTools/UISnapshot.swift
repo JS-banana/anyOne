@@ -573,7 +573,8 @@ struct UISnapshot: Sendable {
   @MainActor private func sidebarPNGs(at now: Date) throws -> [(String, Data)] {
     let cards = Self.example(at: now, cards: true)
     guard let selected = cards.focused else { throw Failure.window }
-    let reference = MainWindow(size: NSSize(width: 1280, height: 852))
+    let reference = MainWindow(
+      size: NSSize(width: 1280, height: 812 + WorkspaceToolbarLayout.height))
     reference.showSnapshot(
       cards, selected: selected, collapsed: [], now: now, expandedSubcalls: [selected], preview: nil
     )
@@ -588,12 +589,12 @@ struct UISnapshot: Sendable {
       projects: [project], profiles: cards.profiles, sessions: [terminal],
       runningCount: 0, preventSleep: false, focused: terminal.id, appActive: true,
       environmentRefresh: nil)
-    let solo = MainWindow(size: NSSize(width: 1280, height: 852))
+    let solo = MainWindow(size: NSSize(width: 1280, height: 812 + WorkspaceToolbarLayout.height))
     solo.showSnapshot(
       single, selected: terminal.id, collapsed: [], now: now, preview: nil)
     guard let one = solo.snapshotSidebarPNG(width: 336) else { throw Failure.window }
 
-    let window = MainWindow(size: NSSize(width: 1100, height: 910))
+    let window = MainWindow(size: NSSize(width: 1100, height: 870 + WorkspaceToolbarLayout.height))
     let sample = Self.example(at: now, mixed: true, longNames: true)
     guard let parent = sample.focused else { throw Failure.window }
     window.showSnapshot(
@@ -606,7 +607,8 @@ struct UISnapshot: Sendable {
     else { throw Failure.window }
 
     func boundary(_ height: Int) throws -> Data {
-      let short = MainWindow(size: NSSize(width: 1100, height: height + 40))
+      let short = MainWindow(
+        size: NSSize(width: 1100, height: height + Int(WorkspaceToolbarLayout.height)))
       short.showSnapshot(
         sample, selected: parent, collapsed: [3], now: now, expandedSubcalls: [parent], preview: nil
       )
@@ -711,7 +713,8 @@ struct UISnapshot: Sendable {
         busy
         ? [("busy", 308), ("busy-narrow", 240), ("busy-wide", 420)] : [("idle", 308)]
       for (name, width) in sizes {
-        main.setSidebarPreferences(.init(width: width, collapsed: collapsed), persist: false)
+        main.setSidebarPreferences(
+          .init(width: width, quotas: .init(style: .ring), collapsed: collapsed), persist: false)
         guard let png = main.snapshotPNG() else { throw Failure.window }
         result.append((name, png))
       }

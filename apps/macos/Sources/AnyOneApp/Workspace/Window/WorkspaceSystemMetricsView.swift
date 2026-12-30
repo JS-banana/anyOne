@@ -48,7 +48,7 @@ final class WorkspaceSystemMetricsView: NSView {
     graph.lineWidth = 1
     graph.lineCap = .round
     graph.lineJoin = .round
-    graph.frame = CGRect(x: 55, y: 14, width: 32, height: 12)
+    graph.frame = CGRect(x: 55, y: WorkspaceToolbarLayout.height / 2 - 6, width: 32, height: 12)
     cpu.layer?.addSublayer(graph)
     divider.actions = ["hidden": NSNull()]
     divider.backgroundColor = NSColor.labelColor.withAlphaComponent(0.13).cgColor
@@ -193,19 +193,21 @@ final class WorkspaceSystemMetricsView: NSView {
     // Both label slots are wide enough for their longest normal values.
     let memoryWidth: CGFloat = 62
     let cpuWidth: CGFloat = showGraph ? 50 + Self.graphSpace : 50
+    let height = WorkspaceToolbarLayout.height
+    let labelY = (height - 16) / 2
     let separator: CGFloat = 15
     let right = showGraph ? Self.width - Self.rateWidth * 2 : Self.width
     let memoryLeft = right - memoryWidth
     let cpuRight = showMemory ? memoryLeft - separator : right
-    memory.frame = CGRect(x: memoryLeft, y: 0, width: memoryWidth, height: 40)
-    cpu.frame = CGRect(x: cpuRight - cpuWidth, y: 0, width: cpuWidth, height: 40)
-    memoryText.frame = CGRect(x: 0, y: 12, width: memoryWidth, height: 15)
-    cpuText.frame = CGRect(x: 0, y: 12, width: 50, height: 15)
-    download.frame = CGRect(x: right, y: 0, width: Self.rateWidth, height: 40)
+    memory.frame = CGRect(x: memoryLeft, y: 0, width: memoryWidth, height: height)
+    cpu.frame = CGRect(x: cpuRight - cpuWidth, y: 0, width: cpuWidth, height: height)
+    memoryText.frame = CGRect(x: 0, y: labelY, width: memoryWidth, height: 15)
+    cpuText.frame = CGRect(x: 0, y: labelY, width: 50, height: 15)
+    download.frame = CGRect(x: right, y: 0, width: Self.rateWidth, height: height)
     upload.frame = download.frame.offsetBy(dx: Self.rateWidth, dy: 0)
-    downText.frame = CGRect(x: 0, y: 12, width: Self.rateWidth, height: 15)
+    downText.frame = CGRect(x: 0, y: labelY, width: Self.rateWidth, height: 15)
     upText.frame = downText.frame
-    divider.frame = CGRect(x: memoryLeft - 8, y: 13.5, width: 1, height: 13)
+    divider.frame = CGRect(x: memoryLeft - 8, y: (height - 13) / 2, width: 1, height: 13)
   }
 
   // Publish pixels directly. CATextLayer prepares its own backing store and

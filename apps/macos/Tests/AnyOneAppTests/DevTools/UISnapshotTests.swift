@@ -147,7 +147,7 @@ struct UISnapshotTests {
       }
       if name == "workspace-shell-agent-narrow.png" {
         #expect(image.width == 240 * 2)
-        #expect(image.height == (900 - 40) * 2)
+        #expect(image.height == (900 - 44) * 2)
         continue
       }
       if [
