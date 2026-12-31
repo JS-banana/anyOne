@@ -308,7 +308,10 @@ struct SidebarFlowTests {
 extension WorkspaceIntegrationTests {
   // Each selection change waits for a SwiftUI layout pass. Run these transitions
   // in sequence with the other window integration tests.
-  @Test @MainActor func singleFlowFollowsVisibleSelectionThenProjectThenTreeOrder() async throws {
+  @Test(arguments: [CGFloat(1), 2])
+  @MainActor func singleFlowFollowsVisibleSelectionThenProjectThenTreeOrder(scale: CGFloat)
+    async throws
+  {
     _ = NSApplication.shared
     let first = UUID()
     let owner = UUID()
@@ -334,6 +337,7 @@ extension WorkspaceIntegrationTests {
         }
         .sidebarFlow(enabled: enabled, selected: selected, project: project)
         .frame(width: 300, height: 188)
+        .environment(\.displayScale, scale)
         .onChange(of: revealEnd) { if revealEnd { scroll.scrollTo(hidden, anchor: .bottom) } }
       }
     }
@@ -346,13 +350,16 @@ extension WorkspaceIntegrationTests {
     window.contentView = root
     await Task.yield()
     func expectBranch(top: CGFloat, end: CGFloat, kind: SidebarTrack.Kind = .session) async throws {
+      // SwiftUI aligns the overlay to pixels. The 25 pt icon puts the subcall
+      // rail on a half point, which is representable at 2× but rounds up at 1×.
+      let expectedX = ((kind.inset - 4) * scale).rounded() / scale
       try await poll(
         until: {
           root.layoutSubtreeIfNeeded()
           let found = tracks(root)
           guard found.count == 1, let flow = found.first else { return false }
           let box = flow.convert(flow.bounds, to: root)
-          return abs(box.minX - (kind.inset - 4)) < 0.1 && abs(box.minY - top) < 0.1
+          return abs(box.minX - expectedX) < 0.1 && abs(box.minY - top) < 0.1
             && abs(box.maxY - 4 - end) < 0.1
         }, timeout: .seconds(10), interval: .milliseconds(15))
     }
