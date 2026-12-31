@@ -38,6 +38,8 @@ class WorkspaceWindow: NSWindow {
   }
   var handlePopoverKey: ((NSEvent) -> Bool)?
   weak var fileReader: NSView?
+  weak var overlay: WorkspaceOverlay?
+  private(set) weak var responderBeforeClick: NSResponder?
   // A transient panel can close on key-down. Its repeats and matching
   // release still belong to that gesture, even after the terminal takes focus.
   private var popoverKeys: [UInt16: () -> Void] = [:]
@@ -50,6 +52,17 @@ class WorkspaceWindow: NSWindow {
   }
 
   override func sendEvent(_ event: NSEvent) {
+    if event.type == .leftMouseDown { responderBeforeClick = firstResponder }
+    if event.type == .keyDown { responderBeforeClick = nil }
+    defer { if event.type == .leftMouseUp { responderBeforeClick = nil } }
+    if event.type == .mouseMoved, let overlay, let track = overlay.onPointer {
+      track(overlay.convert(event.locationInWindow, from: nil))
+    }
+    if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .scrollWheel,
+      overlay?.outside(event) == true
+    {
+      return
+    }
     if event.type == .keyUp {
       let fromEditor = editorKeys.remove(event.keyCode) != nil
       if popoverKeys.removeValue(forKey: event.keyCode) != nil
@@ -133,7 +146,7 @@ class WorkspaceWindow: NSWindow {
       handleShortcut?(action) == true
     {
       if action == .activity || action == .returnFromActivity || action == .close
-        || action == .companion
+        || action == .companion || action == .history || action == .choosePreset || action == .find
       {
         holdPopoverKey(event.keyCode)
       }

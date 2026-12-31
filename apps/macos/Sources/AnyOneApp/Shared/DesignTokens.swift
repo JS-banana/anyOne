@@ -74,20 +74,27 @@ enum DesignTokens {
     }
   }
 
-  /// Six disciplined elevation planes locked to Midnight Slate (dark) and Porcelain Mist (light).
+  /// Window surfaces. Terminal palettes are selected independently.
   enum Surface {
-    static let canvas = Tone(0x161822, 0xffffff, darkHC: 0x0e1017, lightHC: 0xffffff)
-    static let chrome = Tone(0x161822, 0xf3f4f7, darkHC: 0x12141c, lightHC: 0xeceef2)
-    static let card = Tone(0x1e212e, 0xffffff, darkHC: 0x171a24, lightHC: 0xffffff)
-    static let cardHeader = Tone(0x222635, 0xf8f9fb, darkHC: 0x1c202c, lightHC: 0xf2f4f8)
-    static let cardHeaderActive = Tone(0x262d40, 0xeff4fc, darkHC: 0x1f283d, lightHC: 0xe6eefc)
-    static let elevated = Tone(0x1f2330, 0xffffff, darkHC: 0x191c27, lightHC: 0xffffff)
-    static let elevatedSide = Tone(0x181b26, 0xf4f5f8, darkHC: 0x12141c, lightHC: 0xeceef2)
-    static let field = Tone(0x262b3a, 0xf2f4f8, darkHC: 0x222634, lightHC: 0xeaecef)
+    static let toolbar = Tone(0x202232, 0xf9fafb, darkHC: 0x12141c, lightHC: 0xeceef2)
+    static let canvas = Tone(0x1d1e2d, 0xfcfbfa, darkHC: 0x0e1017, lightHC: 0xffffff)
+    static let chrome = Tone(0x222436, 0xeef1f6, darkHC: 0x12141c, lightHC: 0xeceef2)
+    static let card = Tone(0x26283b, 0xffffff, darkHC: 0x171a24, lightHC: 0xffffff)
+    static let cardHeader = Tone(0x2a2d42, 0xf7f9fd, darkHC: 0x1c202c, lightHC: 0xf2f4f8)
+    static let cardHeaderActive = Tone(0x30374c, 0xdce6f1, darkHC: 0x1f283d, lightHC: 0xe6eefc)
+    static let project = Tone(0x26283c, 0xf3f6fb, darkHC: 0x171a24, lightHC: 0xffffff)
+    static let currentProject = Tone(0x292d41, 0xe9edf4, darkHC: 0x1f283d, lightHC: 0xe6eefc)
+    static let elevated = Tone(0x2b2e43, 0xfafbff, darkHC: 0x191c27, lightHC: 0xffffff)
+    static let launcherTint = Tone(0x8ea5e8, 0x6885b8, darkHC: 0x191c27, lightHC: 0xffffff)
+    static let elevatedSide = Tone(0x222436, 0xeef1f6, darkHC: 0x12141c, lightHC: 0xeceef2)
+    static let settingsBody = Tone(0x24273a, 0xf6f7fb, darkHC: 0x10131c, lightHC: 0xf4f5f8)
+    static let settingsGroup = Tone(0x2e3144, 0xffffff, darkHC: 0x222637, lightHC: 0xffffff)
+    static let field = Tone(0x30344a, 0xeff2f8, darkHC: 0x222634, lightHC: 0xeaecef)
     static let banner = Tone(0x232838, 0xeef3fb, darkHC: 0x1e2434, lightHC: 0xe4ecfa)
     static let iconTile = Tone(
       0xffffff, 0x0f172a, darkAlpha: 0.055, lightAlpha: 0.045,
       darkHC: 0x252a38, lightHC: 0xeceff4, darkHCAlpha: 1, lightHCAlpha: 1)
+    static let stageEdge = Tone(0x191d2a, 0xf3f4f7, darkHC: 0x12141c, lightHC: 0xeceef2)
     static let signalBase = Tone(0x1c2030, 0xe8edf7, darkHC: 0x151926, lightHC: 0xdce4f4)
   }
 
@@ -100,6 +107,7 @@ enum DesignTokens {
       0xffffff, 0x0f172a, darkAlpha: 0.095, lightAlpha: 0.085,
       darkHCAlpha: 0.17, lightHCAlpha: 0.15)
     static let rowSelected = Tone(0x2a364f, 0xebf2fe, darkHC: 0x243554, lightHC: 0xdce8fc)
+    static let currentSession = Tone(0x414e6b, 0xd3e2fb, darkHC: 0x243554, lightHC: 0xc9dcfa)
     static let chip = Tone(
       0xffffff, 0x0f172a, darkAlpha: 0.065, lightAlpha: 0.055,
       darkHCAlpha: 0.13, lightHCAlpha: 0.11)
@@ -129,21 +137,26 @@ enum DesignTokens {
 
   /// WCAG AA/AAA verified text hierarchy.
   enum Text {
-    static let primary = Tone(0xeceff5, 0x14171f, darkHC: 0xffffff, lightHC: 0x0a0c10)
-    static let secondary = Tone(0xaab4c9, 0x465063, darkHC: 0xc8d1e2, lightHC: 0x31394a)
-    static let tertiary = Tone(0x95a0b6, 0x5d677a, darkHC: 0xaab5ca, lightHC: 0x454e60)
-    static let accent = Tone(0x85b8ff, 0x1d52cc, darkHC: 0x9cc6ff, lightHC: 0x133fa3)
+    static let primary = Tone(0xe2e7fc, 0x232939, darkHC: 0xffffff, lightHC: 0x0a0c10)
+    static let secondary = Tone(0xb7bed6, 0x465269, darkHC: 0xc8d1e2, lightHC: 0x31394a)
+    static let tertiary = Tone(0xa2aaca, 0x5c6980, darkHC: 0xaab5ca, lightHC: 0x454e60)
+    static let accent = Tone(0xa1caff, 0x195aa2, darkHC: 0x9cc6ff, lightHC: 0x133fa3)
+    static let selected = Tone(0xf4f6ff, 0x152b4b, darkHC: 0xffffff, lightHC: 0x070c12)
+    static let selectedDetail = Tone(0xdfe9ff, 0x304667, darkHC: 0xf4f7ff, lightHC: 0x172942)
     static let onAccent = Tone(0x0b1020, 0xffffff, darkHC: 0x070a14, lightHC: 0xffffff)
   }
 
   /// Semantic accent, status, telemetry, and Agent roles.
   enum Semantic {
+    static let project = Tone(0x65dfd1, 0x096c6b, darkHC: 0x8ef2f5, lightHC: 0x005d66)
+    static let branch = Tone(0xffbed2, 0x883751, darkHC: 0xffdeeb, lightHC: 0x6a1b39)
+    static let action = Tone(0xa1caff, 0x195aa2, darkHC: 0xc1dcff, lightHC: 0x123e8a)
     static let accent = Tone(0x6ca6ff, 0x2563eb, darkHC: 0x85b8ff, lightHC: 0x1648b8)
-    static let running = Tone(0x5cd6db, 0x086a73, darkHC: 0x7ae9ee, lightHC: 0x05565e)
-    static let waiting = Tone(0xf2b05e, 0x934d00, darkHC: 0xffc470, lightHC: 0x7a3f00)
+    static let running = Tone(0x8edbde, 0x106a72, darkHC: 0x7ae9ee, lightHC: 0x05565e)
+    static let waiting = Tone(0xffcb8a, 0x8a5100, darkHC: 0xffc470, lightHC: 0x7a3f00)
     static let warning = Tone(0xf2cd77, 0x875300, darkHC: 0xffdc8a, lightHC: 0x6b4100)
-    static let success = Tone(0x57cf95, 0x146e44, darkHC: 0x74e6ac, lightHC: 0x0e5a36)
-    static let error = Tone(0xff858d, 0xbe1e36, darkHC: 0xff9ea4, lightHC: 0xa0162b)
+    static let success = Tone(0xaae3ae, 0x237050, darkHC: 0x74e6ac, lightHC: 0x0e5a36)
+    static let error = Tone(0xff9fae, 0xac354c, darkHC: 0xff9ea4, lightHC: 0xa0162b)
     static let gitBranch = Tone(0xcaa6ea, 0x6b3c94, darkHC: 0xd9b8f5, lightHC: 0x562b7d)
     static let gitAdded = Tone(0x6bd69e, 0x146e44, darkHC: 0x7ae8ae, lightHC: 0x0e5a36)
     static let gitRemoved = Tone(0xf5839b, 0xbe1e36, darkHC: 0xff99ad, lightHC: 0xa0162b)
@@ -161,10 +174,10 @@ enum DesignTokens {
 
   /// Concentric corner radii: inner = outer - inset.
   enum Radius {
-    static let card: CGFloat = 14
+    static let card: CGFloat = 13
     static let settingsCard: CGFloat = 12
     static let strip: CGFloat = 10
-    static let row: CGFloat = 8
+    static let row: CGFloat = 9
     static let control: CGFloat = 7
     static let compact: CGFloat = 6
     static let chip: CGFloat = 5
@@ -174,20 +187,21 @@ enum DesignTokens {
   /// Both hit area and selection span the list. The rail continues inside
   /// that selection, aligned with the disclosure arrow in the card header.
   enum SidebarGeometry {
-    static let cardHeaderHeight: CGFloat = 34
-    static let gitRowHeight: CGFloat = 26
+    static let cardHeaderHeight: CGFloat = 40
+    static let plusSize: CGFloat = 28
+    static let plusTrailing: CGFloat = 7
     static let sessionInset: CGFloat = 6
-    static let sessionVerticalPad: CGFloat = 2
-    static let sessionPillHeight: CGFloat = 48
-    static let sessionSlotHeight: CGFloat = 52
-    static let trunkInList: CGFloat = 8
-    static let elbowWidth: CGFloat = 11
-    static let elbowRadius: CGFloat = 7
+    static let sessionVerticalPad: CGFloat = 3
+    static let sessionPillHeight: CGFloat = 52
+    static let sessionSlotHeight = sessionPillHeight + sessionVerticalPad * 2
+    static let trunkInList: CGFloat = 12
+    static let elbowWidth: CGFloat = 15
+    static let elbowRadius: CGFloat = 9
     static let selectionBarWidth: CGFloat = 2.5
-    static let selectionBarHeight: CGFloat = 18
-    static let iconSize: CGFloat = 24
-    static let iconLeading: CGFloat = trunkInList + elbowWidth + 1
-    static let titleLeading: CGFloat = iconLeading + iconSize + 8
+    static let selectionBarHeight: CGFloat = 34
+    static let iconSize: CGFloat = 25
+    static let iconLeading: CGFloat = trunkInList + elbowWidth + 3
+    static let titleLeading: CGFloat = iconLeading + iconSize + 10
     static let subcallIconSize: CGFloat = 16
     static let subcallTrunkInList: CGFloat = iconLeading + iconSize / 2
     static let subcallElbowWidth: CGFloat = 6

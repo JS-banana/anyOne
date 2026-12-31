@@ -22,7 +22,7 @@ struct QuotaPreview: View {
     ])
     HStack(spacing: 10) {
       ViewThatFits(in: .horizontal) {
-        Text("实时预览")
+        Text("示例预览")
           .font(.system(size: 11.5, weight: .medium))
           .foregroundStyle(DesignTokens.Text.secondary.color)
           .fixedSize()
@@ -57,35 +57,24 @@ struct QuotaSettings: View {
   @ObservedObject var state: SettingsState
 
   var body: some View {
-    Form {
-      Section("顶栏额度") {
-        LabeledContent {
-          Picker("显示窗口", selection: $state.quotas.window) {
-            ForEach(QuotaPreferences.Window.allCases, id: \.self) { Text($0.rawValue) }
-          }
-          .labelsHidden().pickerStyle(.segmented).frame(width: 220)
-        } label: {
-          SettingCaption("显示窗口", "选「自动」时显示剩余比例最低的一项。")
+    SettingsPageContent {
+      SettingsGroup("顶栏额度") {
+        SettingRow("显示窗口", "自动显示剩余比例最低的一项。", divided: true) {
+          SettingSegments(
+            "显示窗口", QuotaPreferences.Window.allCases.map { ($0, $0.rawValue) },
+            selection: $state.quotas.window)
         }
-        LabeledContent("数值") {
-          Picker("数值", selection: $state.quotas.value) {
-            ForEach(QuotaPreferences.Value.allCases, id: \.self) { Text($0.rawValue) }
-          }
-          .labelsHidden().pickerStyle(.segmented).frame(width: 178)
+        SettingRow("数值", divided: true) {
+          SettingSegments(
+            "数值", QuotaPreferences.Value.allCases.map { ($0, $0.rawValue) },
+            selection: $state.quotas.value)
         }
-        HStack {
-          Text("样式")
-          Spacer(minLength: 8)
+        SettingRow("样式", divided: true) {
           HStack(spacing: 9) {
-            ForEach(QuotaPreferences.Style.allCases, id: \.self) { style in
-              styleButton(style)
-            }
+            ForEach(QuotaPreferences.Style.allCases, id: \.self) { style in styleButton(style) }
           }
-          .padding(.vertical, 4)
         }
-        HStack {
-          SettingCaption("低额度提醒", "剩余额度达到或低于阈值时着色。伙伴会提示新出现的低额度。")
-          Spacer(minLength: 8)
+        SettingRow("低额度提醒", "剩余比例达到或低于阈值时着色。伙伴会提示新出现的低额度。") {
           HStack(spacing: 14) {
             Picker("低额度阈值", selection: $state.quotas.threshold) {
               ForEach(QuotaPreferences.thresholds, id: \.self) { amount in
@@ -99,17 +88,16 @@ struct QuotaSettings: View {
           }
         }
       }
-      Section("指标") {
-        Toggle("显示 CPU、内存与网速", isOn: $state.metrics)
-          .help("网速统计本机 en 接口的上下行流量。窗口较窄时隐藏。")
-        Toggle(isOn: $state.quotas.showsUsage) {
-          Text("显示近期均速、token 与费用")
-        }.help("均速包含首个 token 的等待时间。悬停在顶栏额度或路径上查看本次用量。")
-      }.toggleStyle(.switch)
+      SettingsGroup("指标") {
+        SettingRow("显示 CPU、内存与网速", "网速统计本机 en 接口的上下行流量。窗口较窄时隐藏。", divided: true) {
+          Toggle("显示 CPU、内存与网速", isOn: $state.metrics).labelsHidden().toggleStyle(.switch)
+        }
+        SettingRow("显示近期均速、token 与费用", "均速包含首个 token 的等待时间。悬停在顶栏额度或路径上查看本次用量。") {
+          Toggle("显示近期均速、token 与费用", isOn: $state.quotas.showsUsage).labelsHidden().toggleStyle(
+            .switch)
+        }
+      }
     }
-    .font(.system(size: 13))
-    .formStyle(.grouped)
-    .scrollContentBackground(.hidden)
   }
 
   private func styleButton(_ style: QuotaPreferences.Style) -> some View {

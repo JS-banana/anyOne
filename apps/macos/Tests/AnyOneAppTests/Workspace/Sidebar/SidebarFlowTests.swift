@@ -14,7 +14,7 @@ private func tracks(_ view: NSView) -> [SidebarFlowView] {
 
 @MainActor
 struct SidebarFlowTests {
-  @Test(arguments: [240.0, 300, 420])
+  @Test(arguments: [240.0, 300, 308, 390, 420])
   func theSessionHitAreaIncludesTheRailAndStaysInsideTheCard(width: CGFloat) throws {
     _ = NSApplication.shared
     let main = MainWindow(size: NSSize(width: 1080, height: 720))
@@ -37,14 +37,124 @@ struct SidebarFlowTests {
     _ = try #require(main.snapshotSidebarPNG(width: width))
     let card = try #require(
       main.sidebarState.projectAnchors.object(forKey: NSNumber(value: project.id)))
+    let launch = try #require(main.sidebarState.launchAnchors.object(forKey: 1))
+    let key = launch.convert(launch.bounds, to: main.sidebarHost.view)
+    #expect(key.size == CGSize(width: 28, height: 28))
+    #expect(key.midX == width - 32)
+    #expect(card.bounds.height == 40)
+    #expect(launch.convert(launch.bounds, to: card).midY == card.bounds.midY)
     for session in [row, low] {
       let anchor = try #require(
         main.sidebarState.sessionAnchors.object(forKey: session.id as NSUUID))
       let frame = anchor.convert(anchor.bounds, to: card)
-      #expect(abs(frame.minX - 6) <= 0.5)
-      #expect(abs(card.bounds.maxX - frame.maxX - 6) <= 0.5)
-      #expect(frame.height == DesignTokens.SidebarGeometry.sessionPillHeight)
+      #expect(abs(frame.minX - 5) <= 0.5)
+      #expect(abs(card.bounds.maxX - frame.maxX - 5) <= 0.5)
+      #expect(frame.height == 52)
+      #expect(anchor.convert(anchor.bounds, to: main.sidebarHost.view).minX == 15)
     }
+  }
+
+  @Test(arguments: [240.0, 300, 308, 390, 420])
+  func activityAndOverflowDoNotMoveTheLaunchColumnOrFirstProject(width: CGFloat) throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 1353, height: 853))
+    defer { main.window.close() }
+    let root = try #require(main.window.contentView)
+    for busy in [false, true, false] {
+      let sample = WorkspaceScenes.snapshot(busy: busy)
+      let folded: Set<Int64> = [busy ? 3 : 2]
+      main.showSnapshot(
+        sample, selected: sample.focused, collapsed: folded, now: WorkspaceScenes.now, preview: nil)
+      main.setSidebarPreferences(.init(width: width, collapsed: folded), persist: false)
+      root.layoutSubtreeIfNeeded()
+      _ = try #require(main.snapshotPNG())
+      let state = main.sidebarState
+      let first = try #require(state.projectAnchors.object(forKey: 1))
+      let pet = try #require(state.companion)
+      let area = try #require(first.enclosingScrollView)
+      #expect(pet.bounds.height == 88)
+      #expect(first.convert(first.bounds, to: pet).minY == 95)
+      #expect(area.bounds.height == (busy ? 639 : 673))
+      for group in state.content.groups {
+        let key = NSNumber(value: group.id)
+        let card = try #require(state.projectAnchors.object(forKey: key))
+        let button = try #require(state.launchAnchors.object(forKey: key))
+        #expect(card.bounds.height == (group.sessions.isEmpty ? 36 : 40))
+        let frame = button.convert(button.bounds, to: root)
+        #expect(frame.width == 28 && frame.height == 28)
+        #expect(abs(frame.midX - (width - 32)) <= 0.5)
+      }
+      let selected = try #require(sample.focused)
+      let target = try #require(state.sessionAnchors.object(forKey: selected as NSUUID))
+      let row = target.convert(target.bounds, to: pet)
+      #expect(row == CGRect(x: 15, y: 140, width: width - 31, height: 52))
+      #expect(main.selection == selected)
+    }
+  }
+
+  @Test(arguments: [240.0, 280, 281, 308])
+  func compactRowsGiveTheTitleSpaceInsteadOfDrawingTheClock(width: CGFloat) throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 1080, height: 720))
+    defer { main.window.close() }
+    let project = WorkspaceSnapshot.Project(id: 1, name: "Demo", root: "/Demo")
+    let id = UUID()
+    let now = WorkspaceScenes.now
+    func sidebar(_ age: TimeInterval) throws -> Data {
+      let row = WorkspaceSnapshot.Session.make(
+        id: id, cwd: project.root, agentKind: "codex", title: "检查文件访问权限",
+        now: now.addingTimeInterval(-age))
+      main.showSnapshot(
+        .make(projects: [project], sessions: [row]), selected: id, collapsed: [], now: now,
+        preview: nil)
+      main.setSidebarPreferences(.init(width: width, showsCompanion: false), persist: false)
+      return try #require(main.snapshotSidebarPNG(width: width))
+    }
+    let first = try sidebar(120)
+    let second = try sidebar(3_720)
+    let unchanged = first == second
+    #expect(unchanged == (width <= 280))
+  }
+
+  @Test(arguments: [499, 500])
+  func hidingCompanionReclaimsOnlyItsOwnStage(height: Int) throws {
+    _ = NSApplication.shared
+    let main = MainWindow(size: .init(width: 960, height: height + 44))
+    defer { main.window.close() }
+    let sample = WorkspaceScenes.snapshot(busy: true)
+    main.showSnapshot(
+      sample, selected: sample.focused, collapsed: [3], now: WorkspaceScenes.now, preview: nil)
+    let state = main.sidebarState
+    for shown in [true, false, true] {
+      main.setSidebarPreferences(
+        .init(width: 308, showsCompanion: shown, collapsed: [3]), persist: false)
+      _ = try #require(main.snapshotPNG())
+      let header = try #require(state.projectAnchors.object(forKey: 1))
+      let host = main.sidebarHost.view
+      let f = header.convert(header.bounds, to: host)
+      let top = host.isFlipped ? f.minY : host.bounds.height - f.maxY
+      #expect(top == (shown ? (height == 499 ? 83 : 95) : 9))
+      #expect(main.selection == sample.focused)
+      #expect(state.content.bridge.count == (shown ? sample.projects.count : 0))
+      if shown {
+        let stage = try #require(state.companion)
+        #expect(stage.bounds.height == (height == 499 ? 76 : 88))
+      }
+    }
+  }
+
+  @Test func duplicateProjectsAndWorktreeLeavesKeepTheirParents() throws {
+    let a = WorkspaceSnapshot.Project(id: 1, name: "App", root: "/A/App")
+    let b = WorkspaceSnapshot.Project(id: 2, name: "App", root: "/B/App")
+    let rows = ["/A/App", "/A/wt/ui", "/B/wt2/ui", "/C/wt/docs"].map {
+      WorkspaceSnapshot.Session.make(projectID: 1, cwd: $0, agentKind: "shell", title: "服务")
+    }
+    let content = WorkspaceSidebarContent(snapshot: .make(projects: [a, b], sessions: rows))
+    #expect(content.groups.map(\.parentHint) == ["A", "B"])
+    let group = try #require(content.groups.first)
+    #expect(group.sessions.map(\.checkoutLabel) == [nil, "wt/ui", "wt2/ui", "docs"])
+    #expect(group.sessions.map(\.directory?.path) == rows.map(\.cwd))
+    #expect(content.visibleSessions == rows.map(\.id))
   }
 
   @Test func onlyAnExplicitSelectionHighlightsItsProjectAndRing() {
@@ -83,7 +193,7 @@ struct SidebarFlowTests {
     #expect(!state.showsFlow(reduceMotion: false))
   }
 
-  @Test(arguments: [true, false], [(240.0, 9), (300, 12), (390, 16), (420, 16)])
+  @Test(arguments: [true, false], [(240.0, 9), (300, 12), (308, 12), (390, 16), (420, 16)])
   func bridgeTargetsStayBetweenTheCompanionAndActivityButtons(
     compact: Bool, dimensions: (CGFloat, Int)
   ) {
@@ -184,7 +294,24 @@ struct SidebarFlowTests {
     #expect(SidebarTrack.State(.init(AnyoneReady.rawValue, unread: true)) == .completed)
   }
 
-  @Test func singleFlowFollowsVisibleSelectionThenProjectThenTreeOrder() async throws {
+  @Test func anExpandedParentKeepsTheSameElbowAndTheSpineReachesTheNextRow() {
+    let rect = CGRect(x: 0, y: 0, width: 18, height: 242)
+    let end = SidebarBranch(last: true, elbow: 28).path(in: rect).cgPath
+    let branch = SidebarBranch(last: false, elbow: 28).path(in: rect).cgPath
+    #expect(end.currentPoint == CGPoint(x: 18, y: 28))
+    #expect(branch.currentPoint == CGPoint(x: 0.5, y: rect.maxY))
+    let subcall = SidebarBranch(last: true).path(in: CGRect(x: 0, y: 0, width: 15, height: 40))
+    #expect(subcall.cgPath.currentPoint == CGPoint(x: 15, y: 20))
+  }
+}
+
+extension WorkspaceIntegrationTests {
+  // Each selection change waits for a SwiftUI layout pass. Run these transitions
+  // in sequence with the other window integration tests.
+  @Test(arguments: [CGFloat(1), 2])
+  @MainActor func singleFlowFollowsVisibleSelectionThenProjectThenTreeOrder(scale: CGFloat)
+    async throws
+  {
     _ = NSApplication.shared
     let first = UUID()
     let owner = UUID()
@@ -210,6 +337,7 @@ struct SidebarFlowTests {
         }
         .sidebarFlow(enabled: enabled, selected: selected, project: project)
         .frame(width: 300, height: 188)
+        .environment(\.displayScale, scale)
         .onChange(of: revealEnd) { if revealEnd { scroll.scrollTo(hidden, anchor: .bottom) } }
       }
     }
@@ -222,13 +350,16 @@ struct SidebarFlowTests {
     window.contentView = root
     await Task.yield()
     func expectBranch(top: CGFloat, end: CGFloat, kind: SidebarTrack.Kind = .session) async throws {
+      // SwiftUI aligns the overlay to pixels. The 25 pt icon puts the subcall
+      // rail on a half point, which is representable at 2× but rounds up at 1×.
+      let expectedX = ((kind.inset - 4) * scale).rounded() / scale
       try await poll(
         until: {
           root.layoutSubtreeIfNeeded()
           let found = tracks(root)
           guard found.count == 1, let flow = found.first else { return false }
           let box = flow.convert(flow.bounds, to: root)
-          return abs(box.minX - (kind.inset - 4)) < 0.1 && abs(box.minY - top) < 0.1
+          return abs(box.minX - expectedX) < 0.1 && abs(box.minY - top) < 0.1
             && abs(box.maxY - 4 - end) < 0.1
         }, timeout: .seconds(10), interval: .milliseconds(15))
     }
@@ -252,18 +383,6 @@ struct SidebarFlowTests {
     }
   }
 
-  @Test func anExpandedParentKeepsTheSameElbowAndTheSpineReachesTheNextRow() {
-    let rect = CGRect(x: 0, y: 0, width: 18, height: 242)
-    let end = SidebarBranch(last: true, elbow: 28).path(in: rect).cgPath
-    let branch = SidebarBranch(last: false, elbow: 28).path(in: rect).cgPath
-    #expect(end.currentPoint == CGPoint(x: 18, y: 28))
-    #expect(branch.currentPoint == CGPoint(x: 0.5, y: rect.maxY))
-    let subcall = SidebarBranch(last: true).path(in: CGRect(x: 0, y: 0, width: 15, height: 40))
-    #expect(subcall.cgPath.currentPoint == CGPoint(x: 15, y: 20))
-  }
-}
-
-extension WorkspaceIntegrationTests {
   @Test @MainActor func oneVisibleBranchPulsesUntilInputEvenWhenItsProjectNeedsAttention()
     async throws
   {

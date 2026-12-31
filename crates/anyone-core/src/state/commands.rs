@@ -76,6 +76,7 @@ pub(super) enum Action {
     ListChanges(i64, bool),
     CheckChange(i64, u64, PathBuf),
     PreviewChange(i64, u64, PathBuf, git::preview::Mode, CommandId),
+    ReadExcerpt(Uuid, i64, u64),
     Inspect(history::Query),
     ReopenSession(Option<Uuid>),
     AddProfile(String),
@@ -111,6 +112,18 @@ pub(super) enum Action {
 }
 
 impl Action {
+    pub(super) fn withdraws_excerpt(&self, owner: Uuid) -> bool {
+        match self {
+            Self::SetAppActive(false, _)
+            | Self::SetWindowVisible(false, _)
+            | Self::RestartDaemon { .. } => true,
+            Self::SetVisible(uuid, false, _) | Self::CloseSession(uuid) => *uuid == owner,
+            Self::Focus(uuid, _) | Self::FocusExisting(uuid, _) => *uuid != owner,
+            Self::VisitNotification(target, _) => target.uuid != owner,
+            _ => false,
+        }
+    }
+
     pub(super) fn blocked_during_daemon_update(&self) -> bool {
         matches!(
             self,
@@ -175,6 +188,20 @@ impl Workspace {
         path: PathBuf,
     ) -> Result<CommandId, Error> {
         self.submit(Action::CheckChange(project, revision, path))
+    }
+
+    pub fn read_excerpt(&self, uuid: Uuid, run_us: i64, core: u64) -> Result<CommandId, Error> {
+        self.submit(Action::ReadExcerpt(uuid, run_us, core))
+    }
+
+    pub fn excerpt_is_current(&self, request: CommandId) -> bool {
+        request != 0 && self.mailbox.excerpt.load(Ordering::Acquire) == request
+    }
+
+    pub fn withdraw_excerpt(&self, request: CommandId) {
+        if self.mailbox.expire_excerpt(request) {
+            let _ = self.mailbox.send(Message::WithdrawExcerpt(request, false));
+        }
     }
 
     pub(crate) fn preview_change(
@@ -550,6 +577,10 @@ impl State {
                 self.queue_preview(request, project, revision, &path, mode, previous);
                 return;
             }
+            Action::ReadExcerpt(uuid, run_us, core) => {
+                self.read_excerpt(request, uuid, run_us, core);
+                return;
+            }
             Action::Inspect(query) => {
                 self.inspect(request, query);
                 return;
@@ -683,6 +714,7 @@ impl State {
             | Action::ListChanges(..)
             | Action::CheckChange(..)
             | Action::PreviewChange(..)
+            | Action::ReadExcerpt(..)
             | Action::Inspect(..)
             | Action::ReopenSession(..)
             | Action::CreateSession(..)

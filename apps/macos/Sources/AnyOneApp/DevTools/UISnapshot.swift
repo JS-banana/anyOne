@@ -270,6 +270,7 @@ struct UISnapshot: Sendable {
     let terminals = try await terminalPNGs(at: now, agent: terminal)
     let endings = try endPNGs(at: now, terminal: telemetryTerminal)
     let sidebars = try sidebarPNGs(at: now)
+    let scenes = try await workspacePNGs()
     let moments = try companionPNGs(at: now, terminal: terminal)
     let telemetry = try telemetryPNGs(at: now, terminal: telemetryTerminal)
     let quotas = try quotaPNG(at: now)
@@ -313,7 +314,7 @@ struct UISnapshot: Sendable {
     pages.append(
       ("settings-quotas-narrow", try await settingsPNG(error: false, page: .quotas, compact: true)))
     pages.append(("settings-profiles-narrow", try await settingsPNG(error: true, compact: true)))
-    for page in [SettingsPage.appearance, .terminal, .companion, .about] {
+    for page in SettingsPage.allCases where page != .quotas && page != .profiles {
       let png = try await settingsPNG(error: false, page: page, compact: true)
       pages.append(("settings-" + String(describing: page) + "-narrow", png))
     }
@@ -422,7 +423,9 @@ struct UISnapshot: Sendable {
         try settings.write(to: output(withSuffix: "settings"), options: .atomic)
         try settingsError.write(to: output(withSuffix: "settings-error"), options: .atomic)
         try settingsLong.write(to: output(withSuffix: "settings-long"), options: .atomic)
-        for (suffix, png) in telemetry + sidebars + endings + settingsPages + moments + terminals {
+        for (suffix, png) in telemetry + sidebars + endings + settingsPages + moments + terminals
+          + scenes
+        {
           try png.write(to: output(withSuffix: suffix), options: .atomic)
         }
         return true
@@ -570,7 +573,8 @@ struct UISnapshot: Sendable {
   @MainActor private func sidebarPNGs(at now: Date) throws -> [(String, Data)] {
     let cards = Self.example(at: now, cards: true)
     guard let selected = cards.focused else { throw Failure.window }
-    let reference = MainWindow(size: NSSize(width: 1280, height: 852))
+    let reference = MainWindow(
+      size: NSSize(width: 1280, height: 812 + WorkspaceToolbarLayout.height))
     reference.showSnapshot(
       cards, selected: selected, collapsed: [], now: now, expandedSubcalls: [selected], preview: nil
     )
@@ -585,12 +589,12 @@ struct UISnapshot: Sendable {
       projects: [project], profiles: cards.profiles, sessions: [terminal],
       runningCount: 0, preventSleep: false, focused: terminal.id, appActive: true,
       environmentRefresh: nil)
-    let solo = MainWindow(size: NSSize(width: 1280, height: 852))
+    let solo = MainWindow(size: NSSize(width: 1280, height: 812 + WorkspaceToolbarLayout.height))
     solo.showSnapshot(
       single, selected: terminal.id, collapsed: [], now: now, preview: nil)
     guard let one = solo.snapshotSidebarPNG(width: 336) else { throw Failure.window }
 
-    let window = MainWindow(size: NSSize(width: 1100, height: 910))
+    let window = MainWindow(size: NSSize(width: 1100, height: 870 + WorkspaceToolbarLayout.height))
     let sample = Self.example(at: now, mixed: true, longNames: true)
     guard let parent = sample.focused else { throw Failure.window }
     window.showSnapshot(
@@ -603,7 +607,8 @@ struct UISnapshot: Sendable {
     else { throw Failure.window }
 
     func boundary(_ height: Int) throws -> Data {
-      let short = MainWindow(size: NSSize(width: 1100, height: height + 40))
+      let short = MainWindow(
+        size: NSSize(width: 1100, height: height + Int(WorkspaceToolbarLayout.height)))
       short.showSnapshot(
         sample, selected: parent, collapsed: [3], now: now, expandedSubcalls: [parent], preview: nil
       )
@@ -689,6 +694,114 @@ struct UISnapshot: Sendable {
     ]
   }
 
+  @MainActor private func workspacePNGs() async throws -> [(String, Data)] {
+    var result: [(String, Data)] = []
+    var tools = WelcomeState()
+    tools.read(
+      Detection(
+        mode: "-lc",
+        agents: AgentAppearance.kinds.filter { $0 != "shell" }.map {
+          Agent(kind: $0, path: "/bin/\($0)", nodeOK: true)
+        }))
+    for busy in [false, true] {
+      let terminal = await onUtility {
+        try? TerminalFixture.image(
+          WorkspaceScenes.terminal(busy: busy), grid: .init(cols: 160, rows: 55),
+          scale: Self.scale, style: appearance.terminal)
+      }
+      guard let terminal else { throw Failure.terminal }
+      let snapshot = WorkspaceScenes.snapshot(busy: busy)
+      let collapsed: Set<Int64> = [busy ? 3 : 2]
+      let main = MainWindow(size: size)
+      main.showSnapshot(
+        snapshot, selected: snapshot.focused, collapsed: collapsed, now: WorkspaceScenes.now,
+        preview: SnapshotTerminal(image: terminal))
+      let sizes: [(String, CGFloat)] =
+        busy
+        ? [("busy", 308), ("busy-narrow", 240), ("busy-wide", 420)] : [("idle", 308)]
+      for (name, width) in sizes {
+        main.setSidebarPreferences(
+          .init(width: width, quotas: .init(style: .ring), collapsed: collapsed), persist: false)
+        guard let png = main.snapshotPNG() else { throw Failure.window }
+        result.append((name, png))
+      }
+      if busy {
+        main.setSidebarPreferences(
+          .init(width: 308, quotas: .init(style: .ring), collapsed: collapsed), persist: false)
+        guard
+          let archive = main.snapshotHistoryPNG(WorkspaceScenes.history, now: WorkspaceScenes.now)
+        else { throw Failure.window }
+        result.append(("history-project", archive))
+        let excerpt = WorkspaceExcerptPanel(
+          session: snapshot.sessions[0], project: snapshot.projects[0].name)
+        main.titleBarState.excerptOpen = true
+        excerpt.show(in: main.window, trigger: nil)
+        let turns = WorkspaceScenes.excerpt
+        let variants: [(String, WorkspaceExcerpt)] = [
+          ("recent", .ready(turns)), ("prompts", .ready(turns)),
+          ("question", .ready([.init(date: turns[0].date, prompt: turns[0].prompt, reply: nil)])),
+          ("excerpt-empty", .ready([])), ("excerpt-denied", .denied), ("excerpt-changed", .changed),
+        ]
+        for (name, body) in variants {
+          excerpt.receive(body)
+          excerpt.selectPrompts(name == "prompts")
+          guard let png = main.snapshotPNG() else { throw Failure.window }
+          result.append((name, png))
+        }
+        excerpt.close()
+        main.titleBarState.excerptOpen = false
+        main.showSnapshot(
+          snapshot, selected: snapshot.focused, collapsed: collapsed, now: WorkspaceScenes.now,
+          preview: nil, find: ("焦点", 3, 3))
+        main.setSidebarPreferences(
+          .init(width: 308, quotas: .init(style: .ring), collapsed: collapsed), persist: false)
+        guard let find = main.snapshotPNG() else { throw Failure.window }
+        result.append(("search", find))
+      } else {
+        for (index, kind) in [(0, "codex"), (1, "agy")] {
+          let project = snapshot.projects[index]
+          guard
+            let key = main.sidebarState.launchAnchors.object(forKey: NSNumber(value: project.id))
+          else {
+            throw Failure.window
+          }
+          let picker = LaunchPickerState(
+            profiles: snapshot.profiles, preferred: kind, fallback: nil,
+            directory: project.root, fromSubcall: false, tools: tools)
+          picker.targetName = project.name
+          picker.verified = .init(request: 1, worktree: project.root, branch: "main")
+          picker.locations = [project.root]
+          picker.onChooseDirectory = {}
+          main.showPicker(picker, at: key.bounds, in: key, edge: .maxX, project: project.id)
+          guard let profile = picker.selected else { throw Failure.window }
+          func capture(_ name: String) throws {
+            guard let png = main.snapshotPNG() else { throw Failure.window }
+            result.append((name, png))
+          }
+          if index == 0 { try capture("menu") }
+          picker.expand(profile.id, keyboard: false)
+          try capture(index == 0 ? "hover" : "second-hover")
+          if index == 0 {
+            if let target = picker.models.first(where: { $0.id == "gpt-6.2-astra" }) {
+              picker.choose(target)
+            }
+            picker.setEffort("xhigh")
+            try capture("edited")
+          }
+          main.closePicker()
+        }
+      }
+    }
+    result.append(
+      (
+        "launch-project",
+        try pickerPNG(
+          kind: "codex", tools: tools, directory: WorkspaceScenes.root,
+          profiles: WorkspaceScenes.profiles)
+      ))
+    return result
+  }
+
   @MainActor private func pickerPNG(
     kind: String, tools: WelcomeState,
     directory: String? = "/projects/one-rust-wt/topic/src",
@@ -703,10 +816,17 @@ struct UISnapshot: Sendable {
     let state = LaunchPickerState(
       profiles: profiles, preferred: kind, fallback: nil,
       directory: directory, fromSubcall: kind == "agy", tools: tools)
+    if directory != WorkspaceScenes.root, let selected = state.selected,
+      selected.agentKind != "shell"
+    {
+      state.expand(selected.id, keyboard: false)
+    }
     if let draft { state.model = draft }
     state.modelQuery = filter
     if let effort { state.setEffort(effort) }
-    if directory != nil {
+    if directory == WorkspaceScenes.root {
+      state.verified = .init(request: 1, worktree: WorkspaceScenes.root, branch: "main")
+    } else if directory != nil {
       state.verified = .init(request: 1, worktree: "/projects/one-rust-wt/topic", branch: "topic")
     }
     let view = NSHostingView(rootView: LaunchPicker(state: state))
@@ -756,15 +876,6 @@ struct UISnapshot: Sendable {
       settings.commit(.extraArgs, value: value)
     }
     settings.window.contentView?.layoutSubtreeIfNeeded()
-    if page == .profiles {
-      var turns = 0
-      while !settings.visibleRowsLoaded {
-        guard turns < 100 else { throw Failure.window }
-        turns += 1
-        await Task.yield()
-        settings.window.contentView?.layoutSubtreeIfNeeded()
-      }
-    }
     settings.window.displayIfNeeded()
     guard let view = settings.window.contentView, let png = Self.png(for: view) else {
       throw Failure.window

@@ -4,22 +4,13 @@ import SwiftUI
 struct TerminalSettings: View {
   @ObservedObject var state: SettingsState
   @State private var families: [String] = []
-
-  private var font: Font {
-    let size = state.fontSize.value
-    if let family = state.fontSize.family {
-      return .custom(family, fixedSize: size)
-    }
-    return .system(size: size, design: .monospaced)
-  }
+  @Environment(\.colorScheme) private var scheme
+  @Environment(\.colorSchemeContrast) private var contrast
 
   var body: some View {
-    let appearance = state.appearance
-    Form {
-      Section {
-        HStack {
-          SettingCaption("终端字体", "列出已安装的等宽字体。")
-          Spacer(minLength: 8)
+    SettingsPageContent {
+      SettingsGroup {
+        SettingRow("终端字体", "已安装的等宽字体", divided: true) {
           Picker(
             "终端字体",
             selection: Binding(
@@ -32,52 +23,76 @@ struct TerminalSettings: View {
               Text(current).tag(Optional(current))
             }
             ForEach(families, id: \.self) { Text($0).tag(Optional($0)) }
-          }
-          .labelsHidden().frame(width: 214, alignment: .trailing)
+          }.labelsHidden().lineLimit(1).frame(width: 229, alignment: .trailing)
         }
-        HStack {
-          SettingCaption("终端字号", "适用于所有会话。按 ⌘0 恢复默认字号。")
-          Spacer(minLength: 8)
-          Text("\(state.fontSize.points) 磅").monospacedDigit().accessibilityHidden(true)
-          Stepper(
-            "终端字号",
-            value: Binding(
-              get: { state.fontSize.points },
-              set: { state.fontSize = TerminalFont($0, family: state.fontSize.family) }
-            ), in: TerminalFont.range
-          )
-          .labelsHidden().fixedSize()
-          .accessibilityValue("\(state.fontSize.points) 磅")
+        SettingRow("终端字号", "适用于所有会话。按 ⌘0 恢复默认字号。") {
+          HStack(spacing: 12) {
+            Text("\(state.fontSize.points) 磅").monospacedDigit().accessibilityHidden(true)
+            Stepper(
+              "终端字号",
+              value: Binding(
+                get: { state.fontSize.points },
+                set: { state.fontSize = TerminalFont($0, family: state.fontSize.family) }
+              ), in: TerminalFont.range
+            )
+            .labelsHidden().fixedSize()
+            .accessibilityValue("\(state.fontSize.points) 磅")
+          }
         }
       }
-      Section("预览") {
-        let colors = appearance.style(
-          dark: scheme == .dark, contrast: Theme.contrast(contrast) == .increased
-        ).colors
-        VStack(alignment: .leading, spacing: 6) {
-          Text(verbatim: "anyOne  $  echo '你好，终端'")
-          Text(verbatim: "AaBb  0123  →  ✓").foregroundStyle(
-            Color(nsColor: Theme.solid(colors.ansi.2)))
-        }
-        .font(font).textSelection(.enabled)
-        .foregroundStyle(Color(nsColor: Theme.solid(colors.foreground)))
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(
-          Color(nsColor: Theme.solid(colors.background)), in: RoundedRectangle(cornerRadius: 8)
-        )
-        .padding(.vertical, 5)
+      VStack(alignment: .leading, spacing: 10) {
+        SettingsHeading("字体预览")
+        TerminalSample(
+          style: state.appearance.style(
+            dark: scheme == .dark, contrast: Theme.contrast(contrast) == .increased),
+          font: state.fontSize, showsGlyphs: true)
       }
     }
-    .formStyle(.grouped)
-    .scrollContentBackground(.hidden)
     .task {
       let installed = await onUtility { TerminalFonts.availableFamilies() }
       guard !Task.isCancelled else { return }
       families = installed
     }
   }
+}
 
-  @Environment(\.colorScheme) private var scheme
-  @Environment(\.colorSchemeContrast) private var contrast
+/// Uses only local sample text and the same palette as the terminal renderer.
+struct TerminalSample: View {
+  let style: TerminalStyle
+  let font: TerminalFont
+  var showsGlyphs = false
+
+  private var selectedFont: Font {
+    if let family = font.family { return .custom(family, fixedSize: font.value) }
+    return .system(size: font.value, design: .monospaced)
+  }
+
+  var body: some View {
+    let colors = style.colors
+    let prompt = Color(nsColor: Theme.solid(colors.ansi.2))
+    return VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 0) {
+        Text("➜  ").foregroundStyle(prompt)
+        Text("anyOne  ").fontWeight(.semibold).foregroundStyle(
+          Color(nsColor: Theme.solid(colors.ansi.4)))
+        Text("git status")
+      }
+      HStack(spacing: 0) {
+        Text("On branch ").foregroundStyle(Color(nsColor: Theme.solid(colors.ansi.1)))
+        Text("main")
+      }
+      Text(showsGlyphs ? "你好，终端  AaBb  0123  →  ✓" : "工作树干净。")
+      HStack(spacing: 0) {
+        Text("➜  ").foregroundStyle(prompt)
+        Text("█").foregroundStyle(Color(nsColor: Theme.solid(colors.cursor)))
+      }
+    }
+    .font(selectedFont).textSelection(.enabled)
+    .foregroundStyle(Color(nsColor: Theme.solid(colors.foreground)))
+    .padding(.horizontal, 22).padding(.vertical, 18)
+    .frame(maxWidth: .infinity, minHeight: 130, alignment: .leading)
+    .background(
+      Color(nsColor: Theme.solid(colors.background)),
+      in: RoundedRectangle(cornerRadius: DesignTokens.Radius.settingsCard))
+  }
 }

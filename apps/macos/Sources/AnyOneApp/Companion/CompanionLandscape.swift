@@ -31,7 +31,9 @@ extension CompanionArtwork {
   ) {
     let field: CompanionAction.Field = style.simple ? .simple : field
     let colors = Horizon(field, night: night)
-    let base: Ink = railIsDark ? (contrast ? 0x12141c : 0x191d2a) : (contrast ? 0xeceef2 : 0xf3f4f7)
+    let edge = DesignTokens.Surface.stageEdge
+    let base: Ink =
+      railIsDark ? (contrast ? edge.darkHC : edge.dark) : (contrast ? edge.lightHC : edge.light)
     for row in 0..<rows {
       let v = max(0, Double(row) - 3) / max(1, ridge)
       rect(0, Double(row), width, 1, blend(colors.sky, colors.haze, v * v))

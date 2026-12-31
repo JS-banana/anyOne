@@ -195,6 +195,7 @@ pub(super) struct State {
     pub git_pending: VecDeque<(GitJob, PathBuf)>,
     pub directory_preview: Option<(CommandId, i64, Box<git::LaunchDirectory>)>,
     pub git_changes: git_changes::Changes,
+    pub excerpt: excerpt::Reader,
     pub inventory: Inventory,
     pub closing: super::closing::Closing,
     pub daemon_restart: Option<daemon_update::DaemonRestart>,
@@ -264,6 +265,7 @@ impl State {
             git_pending: VecDeque::new(),
             directory_preview: None,
             git_changes: git_changes::Changes::default(),
+            excerpt: excerpt::Reader::default(),
             inventory: Inventory::default(),
             closing: super::closing::Closing::default(),
             daemon_restart: None,
@@ -374,6 +376,7 @@ impl State {
                 self.push.pending = true;
             }
             self.tick_git_changes(now);
+            self.check_excerpt();
             let reads = (!self.listing()
                 && self.transcript_deadline(now).is_some_and(|due| due <= now))
             .then(|| self.read_transcripts(now));
@@ -569,6 +572,17 @@ impl State {
                 Message::Inspected(request, report) => self.inspected(request, report),
                 Message::ProjectResolved(result) => self.project_resolved(result),
                 Message::FileRead(request, result) => self.preview_finished(request, result),
+                Message::ExcerptReady(request, turns) => self.excerpt_ready(request, &turns),
+                Message::ExcerptEnded(request, reason) => self.excerpt_ended(request, reason),
+                Message::WithdrawExcerpt(request, notify) => {
+                    self.stop_excerpt(request);
+                    if notify {
+                        (self.events)(Event::Excerpt {
+                            request,
+                            result: Err(ExcerptProblem::Changed),
+                        });
+                    }
+                }
                 Message::ChangesCollected(project, result) => {
                     self.changes_collected(project, result)
                 }

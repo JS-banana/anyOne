@@ -152,6 +152,12 @@ struct WorkspaceSetupTests {
       let filtered = try #require(panel(WorkspaceActivityPopover.self, in: main))
       #expect(filtered.filter == .working)
       let revision = main.selectionRevision
+      let left = try key(123, "\u{f702}", windowNumber: native.windowNumber)
+      let right = try key(124, "\u{f703}", windowNumber: native.windowNumber)
+      let enter = try key(36, "\r", windowNumber: native.windowNumber)
+      #expect(filtered.handle(left))
+      #expect(filtered.filter == .waiting && filtered.item(session.id) == nil)
+      #expect(filtered.handle(enter) && main.selectionRevision == revision)
       main.updateWorkspace(
         .make(
           projects: [git],
@@ -160,10 +166,15 @@ struct WorkspaceSetupTests {
               id: session.id, projectID: git.id, cwd: git.root,
               lifecycle: AnyoneWaitingPermission.rawValue)
           ], focused: session.id, appActive: true))
+      #expect(filtered.handle(right))
+      #expect(filtered.filter == .working && filtered.item(session.id) == nil)
       filtered.onVisit(session.id)
       #expect(main.selectionRevision == revision)
       #expect(panel(WorkspaceActivityPopover.self, in: main) === filtered)
       main.updateWorkspace(snapshot)
+      #expect(filtered.handle(left) && filtered.handle(right))
+      #expect(filtered.item(session.id) == nil && filtered.handle(enter))
+      #expect(main.selectionRevision == revision)
       sidebar.rootView.openActivity(.working)
       #expect(panel(WorkspaceActivityPopover.self, in: main) == nil)
       #expect(main.selection == session.id)
@@ -247,13 +258,11 @@ struct WorkspaceSetupTests {
       }
       main.showPicker(picker(), at: anchor, in: view, edge: .maxX)
       let original = try #require(panel(LaunchPopover.self, in: main))
-      panel(NSPopover.self, in: original)?.animates = false
       let next = picker()
       main.showPicker(next, at: anchor, in: view, edge: .maxX)
       original.onDismiss()
       let current = try #require(panel(LaunchPopover.self, in: main))
       #expect(current.state === next)
-      panel(NSPopover.self, in: current)?.animates = false
       main.closePicker()
       #expect(!main.pickingProfile)
     }

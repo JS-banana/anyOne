@@ -439,6 +439,7 @@ fn with_snapshot(snapshot: &state::WorkspaceSnapshot, emit: impl FnOnce(&AnyoneW
                 last_error: optional(s.last_error.as_deref()),
                 recovery_confirmation: s.recovery_confirmation,
                 adopted: s.adopted,
+                can_excerpt: s.can_excerpt,
                 visible: s.visible,
                 displaced: s.displaced,
                 created_at: s.created_at,
@@ -568,6 +569,7 @@ impl ForeignCallback {
             notification_subcall_id: 0,
             notification_run_us: 0,
             preview: ptr::null(),
+            excerpt: ptr::null(),
         };
         let send = |event: &_| {
             IN_CALLBACK.with(|flag| {
@@ -710,6 +712,40 @@ impl ForeignCallback {
                         send(&event);
                     });
                 }
+            }
+            state::Event::Excerpt { request, result } => {
+                use AnyoneExcerptStatus::*;
+                use state::ExcerptProblem::*;
+                let mut rows = Vec::new();
+                let status = match result {
+                    Ok(turns) => {
+                        rows.extend(turns.iter().map(|turn| AnyoneExcerptTurn {
+                            time_ms: turn.time_ms.unwrap_or_default(),
+                            prompt: AnyoneText::borrowed(&turn.prompt),
+                            reply: optional(turn.reply.as_deref()),
+                        }));
+                        AnyoneExcerptReady
+                    }
+                    Err(Missing) => AnyoneExcerptMissing,
+                    Err(Denied) => AnyoneExcerptDenied,
+                    Err(Changed | Cancelled) => AnyoneExcerptChanged,
+                    Err(Invalid) => AnyoneExcerptInvalid,
+                    Err(TooLong) => AnyoneExcerptTooLong,
+                    Err(Unavailable) => AnyoneExcerptUnavailable,
+                };
+                let borrowed = AnyoneExcerpt {
+                    status,
+                    turns: if rows.is_empty() {
+                        ptr::null()
+                    } else {
+                        rows.as_ptr()
+                    },
+                    count: rows.len(),
+                };
+                event.kind = AnyoneWorkspaceExcerpt;
+                event.request = request;
+                event.excerpt = &borrowed;
+                return send(&event);
             }
             state::Event::FilePreview { request, result } => {
                 event.kind = AnyoneWorkspaceCommand;

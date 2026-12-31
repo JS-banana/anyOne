@@ -121,6 +121,8 @@ struct WorkspaceTitleBarContent: Equatable {
   let model: String?
   let usage: WorkspaceSnapshot.SessionUsage?
 
+  var isShell: Bool { agent == nil && title != nil }
+
   /// Split model name and uppercase effort tag cleanly for the titlebar capsule
   /// while always prioritizing observed effort over static model suffixes.
   var modelDisplay: (name: String, effortBadge: String?)? {
@@ -217,7 +219,7 @@ struct WorkspaceTitleBarContent: Equatable {
       if let configuration {
         toolDetail = configuration
       } else if session.agentKind == "agy", let partner = current?.currentPartner {
-        toolDetail = partner ? "第三方模型" : "Gemini"
+        toolDetail = partner ? "第三方模型" : session.activeModel ?? "Gemini"
       } else if session.agentKind == "claude", let name = session.activeModel,
         name.lowercased().hasPrefix("claude-")
       {

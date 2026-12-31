@@ -27,14 +27,14 @@ enum Theme {
   static let banner = DesignTokens.Surface.banner
   static let popover = DesignTokens.Surface.elevated
   static let pickerBody = DesignTokens.Surface.elevated
-  static let settingsBody = DesignTokens.Surface.canvas
+  static let settingsBody = DesignTokens.Surface.settingsBody
 
   static let neutral = DesignTokens.Text.secondary
   static let muted = DesignTokens.Text.tertiary
   static let amber = DesignTokens.Semantic.waiting
   static let warning = DesignTokens.Semantic.warning
-  static let running = DesignTokens.Semantic.accent
-  static let ready = DesignTokens.Semantic.gitAdded
+  static let running = DesignTokens.Semantic.running
+  static let ready = DesignTokens.Semantic.success
   static let error = DesignTokens.Semantic.error
   static let highlight = DesignTokens.Semantic.running
   static let success = DesignTokens.Semantic.success

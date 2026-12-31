@@ -12,7 +12,7 @@ struct RemainingQuotaStrip: View {
     let dense = layout.dense
     let increased = Theme.contrast(systemContrast) == .increased
     let summary = content.pools.map(\.spoken).joined(separator: "\n")
-    let tool = content.agent.map(AgentAppearance.name) ?? "全部额度"
+    let tool = content.agent.map(AgentAppearance.name) ?? (content.isShell ? "Shell" : "全部额度")
     let help = [
       [tool, content.configuration, content.model].compactMap { $0 }.joined(separator: " · "),
       summary.isEmpty ? nil : summary, content.metricsHelp,
@@ -22,20 +22,22 @@ struct RemainingQuotaStrip: View {
       HStack(spacing: dense ? 7 : 9) {
         HStack(spacing: 5) {
           if let agent = content.agent {
-            AgentIcon(agent: agent, size: dense ? 14 : 15)
+            AgentIcon(agent: agent, size: dense ? 15 : 18)
+          } else if content.isShell {
+            ShellActionIcon().foregroundStyle(DesignTokens.Text.secondary.color)
           }
           if let modelDisplay = content.modelDisplay, !dense {
-            Text(verbatim: modelDisplay.name)
-              .fontWeight(.semibold)
-              .foregroundStyle(DesignTokens.Text.primary.color)
+            Text(verbatim: AgentAppearance.modelName(modelDisplay.name, agent: content.agent ?? ""))
+              .font(.system(size: 13, weight: .medium))
+              .foregroundStyle(DesignTokens.Semantic.action.color)
               .truncationMode(.middle)
             if let badge = modelDisplay.effortBadge {
               effortTag(badge)
             }
           } else {
             Text(tool)
-              .fontWeight(.semibold)
-              .foregroundStyle(DesignTokens.Text.primary.color)
+              .font(.system(size: 13, weight: .medium))
+              .foregroundStyle(DesignTokens.Semantic.action.color)
               .fixedSize()
           }
         }
@@ -61,25 +63,16 @@ struct RemainingQuotaStrip: View {
             .foregroundStyle(DesignTokens.Text.secondary.color)
             .fixedSize()
         }
-        if layout.showsSpeed, let speed = content.outputSpeed {
-          rule
-          Text(verbatim: speed)
-            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-            .foregroundStyle(DesignTokens.Semantic.running.color)
-            .minimumScaleFactor(0.85)
-            .frame(minWidth: 46, alignment: .trailing)
-            .fixedSize()
-        }
       }
       .font(.system(size: dense ? 11 : 12, weight: .medium).monospacedDigit())
       .lineLimit(1)
       .padding(.horizontal, dense ? 9 : 11)
-      .frame(height: 26)
+      .frame(height: 29)
       .background {
         Capsule()
           .fill(
             hovering
-              ? DesignTokens.Surface.field.color : DesignTokens.Surface.field.color.opacity(0.68)
+              ? DesignTokens.Surface.field.color : DesignTokens.Surface.field.color.opacity(0.72)
           )
       }
       .overlay {
@@ -107,7 +100,7 @@ struct RemainingQuotaStrip: View {
   private func effortTag(_ text: String) -> some View {
     let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.micro, style: .continuous)
     return Text(verbatim: text)
-      .font(.system(size: 9.5, weight: .semibold))
+      .font(.system(size: 10, weight: .medium))
       .tracking(0.4)
       .foregroundStyle(DesignTokens.Text.secondary.color)
       .padding(.horizontal, 4.5)
@@ -153,9 +146,9 @@ struct QuotaReading: View {
       case .amber: DesignTokens.Semantic.waiting.color
       case .red: DesignTokens.Semantic.error.color
       }
-    let fraction = CGFloat(limit.displayPercent ?? 0) / 100
+    let fraction = max(0, min(1, CGFloat(limit.displayPercent ?? 0) / 100))
     HStack(spacing: dense ? 4 : 6) {
-      if showWindow {
+      if showWindow && style != .ring {
         Text(limit.window.rawValue)
           .foregroundStyle(DesignTokens.Text.secondary.color)
       }
@@ -169,7 +162,11 @@ struct QuotaReading: View {
             .animation(
               MotionTokens.animation(.selection, reduceMotion: reduceMotion), value: fraction)
         }
-        .frame(width: dense ? 12 : 15, height: dense ? 12 : 15)
+        .frame(width: dense ? 10 : 11, height: dense ? 10 : 11)
+        if showWindow {
+          Text(dense ? limit.window.rawValue : limit.window.spoken)
+            .foregroundStyle(DesignTokens.Text.secondary.color)
+        }
       case .bar:
         Capsule().fill(DesignTokens.Fill.chip.color)
           .overlay(alignment: .leading) {
@@ -187,7 +184,8 @@ struct QuotaReading: View {
         Text(limit.displayText)
           .fontWeight(.semibold)
           .frame(width: showWindow ? (dense ? 32 : 36) : nil, alignment: .trailing)
-          .foregroundStyle(limit.severity == .normal ? DesignTokens.Text.primary.color : color)
+          .foregroundStyle(
+            limit.severity == .normal && style != .ring ? DesignTokens.Text.primary.color : color)
       }
     }
     .fixedSize()

@@ -52,13 +52,16 @@ struct SidebarTrack: View {
   }
   let state: State
   let contrast: ColorSchemeContrast
+  var projectTint: Color?
   private var elbow: CGFloat? { kind == .session ? SidebarAppearance.sessionHeight / 2 : nil }
 
   var body: some View {
     ZStack(alignment: .topLeading) {
       SidebarBranch(last: last, elbow: elbow, curveRadius: kind.curveRadius)
         .stroke(
-          DesignTokens.Stroke.tree.color,
+          contrast == .increased
+            ? DesignTokens.Stroke.tree.color
+            : projectTint?.opacity(0.35) ?? DesignTokens.Stroke.tree.color,
           lineWidth: contrast == .increased ? 1.4 : 1)
       if let tint = state.tint {
         SidebarBranch(last: true, elbow: elbow, curveRadius: kind.curveRadius)

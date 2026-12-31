@@ -1,6 +1,7 @@
 //! Agent launch/recovery specifications and read-only session metadata.
 //! This module never spawns processes or writes vendor data.
 
+pub(crate) mod excerpt;
 mod identity;
 pub(crate) mod lines;
 #[path = "../../anyone/src/settings.rs"]

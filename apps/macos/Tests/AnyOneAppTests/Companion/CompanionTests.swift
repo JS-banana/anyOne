@@ -723,13 +723,18 @@ struct CompanionTests {
     let projects = (1...13).map {
       WorkspaceSnapshot.Project(id: Int64($0), name: "P\($0)", root: "/tmp/\($0)")
     }
+    // Projects without sessions now appear under "其他项目". Keep the
+    // intervening projects folded but occupied so P13 genuinely starts offscreen.
+    let middle = (2...12).map { id in
+      WorkspaceSnapshot.Session.make(
+        projectID: Int64(id), cwd: "/tmp/\(id)", lifecycle: AnyoneDormant.rawValue)
+    }
     let source = WorkspaceSnapshot.make(
       projects: projects,
-      sessions: [
-        row(a, AnyoneRunning.rawValue),
-        .make(id: b, projectID: 13, cwd: "/tmp/13", lifecycle: AnyoneDormant.rawValue),
+      sessions: [row(a, AnyoneRunning.rawValue)] + middle + [
+        .make(id: b, projectID: 13, cwd: "/tmp/13", lifecycle: AnyoneDormant.rawValue)
       ], focused: a)
-    main.showSnapshot(source, selected: a, collapsed: [13], now: Date(), preview: nil)
+    main.showSnapshot(source, selected: a, collapsed: Set(2...13), now: Date(), preview: nil)
     let host = try #require(main.window.contentView)
     host.layoutSubtreeIfNeeded()
     // Let the hosting view finish installing its initial scroll target
@@ -830,7 +835,7 @@ struct CompanionTests {
     defer { window.close() }
     let host = try #require(window.contentView)
     let dock = CompanionView(frame: NSRect(x: 132, y: 500, width: 36, height: 36))
-    let project = NSView(frame: NSRect(x: 9, y: 388, width: 280, height: 38))
+    let project = NSView(frame: NSRect(x: 9, y: 388, width: 280, height: 40))
     let rowAnchor = NSView(frame: NSRect(x: 14, y: 220, width: 270, height: 52))
     for view in [dock, project, rowAnchor] { host.addSubview(view) }
     let sidebar = SidebarState()
@@ -844,7 +849,7 @@ struct CompanionTests {
     let cue = CompanionCue(id: a, project: 1, mood: .waiting)
     #expect(
       guide.present(cue, in: window, sidebar: sidebar, terminal: nil, selected: nil, preview: true))
-    #expect((host.subviews.last as? SidebarFlowView)?.destination == CGPoint(x: 10, y: 131))
+    #expect((host.subviews.last as? SidebarFlowView)?.destination == CGPoint(x: 10, y: 132))
     guide.cancel()
     sidebar.lowPower = true
     #expect(!guide.present(cue, in: window, sidebar: sidebar, terminal: nil, selected: nil))
@@ -953,8 +958,8 @@ struct CompanionTests {
     #expect(window.firstResponder === text && !dock.isHidden && guide.current == cue)
     #expect(light.hitTest(NSPoint(x: 18, y: 228)) == nil)
     let destination = try #require(light.destination)
-    #expect(destination == CGPoint(x: 33, y: 332))
-    #expect(destination.x + 1 == target.frame.minX + SidebarAppearance.sessionIconInset)
+    #expect(destination == CGPoint(x: 41, y: 332))
+    #expect(destination.x + 3 == target.frame.minX + SidebarAppearance.sessionIconInset)
     let pulse = try #require(light.layer?.sublayers?.first)
     let animation = try #require(pulse.animation(forKey: "hint"))
     #expect(animation.repeatCount == 0 && animation.duration == SidebarFlowView.hintDuration)

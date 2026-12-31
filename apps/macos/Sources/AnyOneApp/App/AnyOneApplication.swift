@@ -348,6 +348,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationDidResignActive(_ notification: Notification) {
+    mainWindow?.panels.close(.excerpt)
     workspace?.submit(.setAppActive(false))
     mainWindow?.updateSubcallObservation()
   }
@@ -469,7 +470,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  @objc private func showProfileSettings() { presentSettings(.lastPage) }
+  @objc private func showProfileSettings() { mainWindow?.openSettings(.lastPage) }
 
   private func presentSettings(_ destination: SettingsDestination) {
     guard !terminating, let workspace else { return }

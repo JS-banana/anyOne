@@ -538,6 +538,7 @@ struct WorkspaceSidebarContent: Equatable {
     let collapsed: Bool
     let git: WorkspaceGitSummary
     let sessions: [Row]
+    var parentHint: String?
 
     var finishedRuns: [WorkspaceSnapshot.FinishedRun] { sessions.compactMap(\.archivableRun) }
 
@@ -570,6 +571,8 @@ struct WorkspaceSidebarContent: Equatable {
     let isDefault: Bool
     let reason: Activity.Reason?
     var activity: Activity.Kind? { reason?.kind }
+    var shortModel: String?
+    var checkoutLabel: String?
     var inShell = false
     var hasExited = false
     var displaced = false
@@ -742,6 +745,7 @@ struct WorkspaceSidebarContent: Equatable {
     daemonUpdating = snapshot?.daemonUpdating ?? false
     daemonAliveSessionsValid = snapshot?.daemonAliveSessionsValid ?? false
     let rows = Dictionary(grouping: snapshot?.sessions ?? [], by: \.projectID)
+    let names = Dictionary(grouping: snapshot?.projects ?? [], by: \.name)
     var requests: [UUID] = []
     var errors: [UUID] = []
     var warnings: [UUID] = []
@@ -761,11 +765,22 @@ struct WorkspaceSidebarContent: Equatable {
         // another checkout's numbers while waiting for that snapshot.
         git = .init(cwd: current.cwd, refreshing: true)
       }
+      let projectRows = rows[project.id] ?? []
+      // Shorten the common sibling-worktree case only when the leaf identifies
+      // exactly one launch directory. Paths in actions and help stay untouched.
+      var leaves: [String: Set<Data>] = [:]
+      for row in projectRows where !row.cwd.utf8.elementsEqual(project.root.utf8) {
+        if let leaf = row.cwd.split(separator: "/").last {
+          leaves[String(leaf), default: []].insert(Data(row.cwd.utf8))
+        }
+      }
+      let duplicate = names[project.name, default: []].count > 1
+      let parent = project.root.split(separator: "/").dropLast().suffix(2).joined(separator: "/")
       return Group(
         id: project.id, name: project.name, root: project.root,
         collapsed: collapsed.contains(project.id),
         git: git,
-        sessions: (rows[project.id] ?? []).map { session in
+        sessions: projectRows.map { session in
           let status = WorkspaceSessionStatus(session.displayedStatus, unread: session.unread)
           let error: String?
           if !status.failed {
@@ -811,6 +826,14 @@ struct WorkspaceSidebarContent: Equatable {
           }
           let close = WorkspacePresentation.closeAction(for: session, calls: calls)
           let title = WorkspacePresentation.title(session)
+          let directory = WorkspaceDirectory(
+            project: project, session: session, rootAliases: rootAliases)
+          let leaf =
+            directory?.isRoot == true
+            ? nil : session.cwd.split(separator: "/").last.map(String.init)
+          let compact = leaf.flatMap {
+            leaves[$0]?.count == 1 ? WorkspaceDirectory.display($0) : nil
+          }
           return Row(
             run: Run(session), title: title,
             agent: session.displayedAgent,
@@ -818,18 +841,22 @@ struct WorkspaceSidebarContent: Equatable {
             closeTitle: close?.title,
             unread: session.unread,
             model: session.modelSummary,
-            directory: WorkspaceDirectory(
-              project: project, session: session, rootAliases: rootAliases),
+            directory: directory,
             lastActive: session.lastActiveAt,
             subcalls: calls,
             extraRunningSubcalls: session.extraRunningSubcalls,
             isDefault: session.shellAgent == nil
               && session.profileID.map(defaults.contains) == true,
             reason: reason,
+            shortModel: AgentAppearance.displayedModel(
+              session.activeModel, showing: session.usage.observedEffort ?? session.effort
+            )
+            .map { AgentAppearance.modelName($0, agent: session.displayedAgent) },
+            checkoutLabel: directory?.label.map { compact ?? $0 },
             inShell: session.shellAgent != nil, hasExited: session.finishedRunUS > 0,
             displaced: session.displaced,
             archivableRun: close == .archive ? session.finishedRun : nil, errorDetail: error)
-        })
+        }, parentHint: duplicate ? WorkspaceDirectory.display(parent.isEmpty ? "/" : parent) : nil)
     }
     bridge = showCompanion ? groups.map(BridgePoint.init) : []
     let waiting = requests + errors + warnings

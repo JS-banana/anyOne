@@ -314,7 +314,7 @@ struct TerminalInputSession: Sendable {
 
   // Ordered on the terminal's input queue. Results contain no screen contents.
   func find(_ text: String, action: UInt32, query: TerminalFindQuery? = nil) -> (
-    index: Int, total: Int
+    index: Int, total: Int, row: Int, column: Int
   )? {
     guard let runtime, query?.cancelled != true else { return nil }
     defer { withExtendedLifetime((runtime, query)) {} }
@@ -326,7 +326,7 @@ struct TerminalInputSession: Sendable {
       }
     }
     guard result.status == UInt32(AnyoneOk.rawValue) else { return nil }
-    return (result.index, result.total)
+    return (result.index, result.total, Int(result.viewport_row), Int(result.viewport_column))
   }
 
   // The formatter can traverse the full scrollback. Call on the paste queue.

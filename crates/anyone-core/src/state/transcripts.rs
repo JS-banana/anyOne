@@ -43,6 +43,7 @@ pub(super) fn observed_model(row: &store::Session) -> Option<&str> {
 #[derive(Default)]
 struct File {
     lines: Lines,
+    rotated: bool,
     usage: Usage,
     dirty: bool,
     // v7 had already counted tokens up to this point, but saved no costs.
@@ -345,6 +346,18 @@ impl Transcripts {
 }
 
 impl Session {
+    // In-memory identity only. Rendering a toolbar must never stat a transcript.
+    pub(super) fn primary_cursor(&self) -> Option<Position> {
+        let file = self
+            .transcripts
+            .files
+            .get(self.row.transcript_path.as_deref()?)?;
+        if file.rotated {
+            return None;
+        }
+        file.checkpoint()
+    }
+
     pub(super) fn transcript_replaced(&self) -> bool {
         let Some(path) = &self.row.transcript_path else {
             return false;
@@ -1019,8 +1032,12 @@ impl Transcripts {
                     if backfill_finished {
                         file.pi_backfill = None;
                     }
-                    scanned.changed |=
-                        tokens != file.tokens() || (primary && rate != file.usage.rate());
+                    file.rotated |= reset;
+                    scanned.changed |= tokens != file.tokens()
+                        || (primary
+                            && (rate != file.usage.rate()
+                                || reset
+                                || (was.is_none() && position.is_some())));
                     file.dirty |= file.pi_backfill.is_none()
                         && (reset || backfill_finished || was != position);
                     round.consume(&path, batch.read);

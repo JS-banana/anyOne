@@ -22,11 +22,11 @@ enum SettingsPage: String, CaseIterable, Identifiable {
   var symbol: String {
     switch self {
     case .general: "gearshape"
-    case .appearance: "paintpalette"
+    case .appearance: "circle.lefthalf.filled"
     case .terminal: "terminal"
-    case .profiles: "paperplane"
+    case .profiles: "play"
     case .quotas: "gauge.medium"
-    case .companion: "face.smiling"
+    case .companion: "heart"
     case .subcalls: "arrow.branch"
     case .shortcuts: "keyboard"
     case .about: "info.circle"
@@ -120,106 +120,108 @@ struct WorkspaceSettings: View {
   @FocusState private var navigationFocused: Bool
 
   var body: some View {
-    let navShape = RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-    return NavigationSplitView {
-      VStack(alignment: .leading, spacing: 0) {
-        Text("设置")
-          .font(.system(size: 16, weight: .semibold))
-          .foregroundStyle(DesignTokens.Text.primary.color)
-          .padding(.horizontal, 19).padding(.top, 10).padding(.bottom, 14)
-        if let marker = instance.marker {
-          Text(marker).font(.system(size: 11, weight: .semibold)).monospacedDigit()
-            .foregroundStyle(DesignTokens.Semantic.testMarker.color)
-            .padding(.horizontal, 19).padding(.bottom, 8)
-        }
-        VStack(spacing: 2) {
-          ForEach(SettingsPage.allCases) { page in
-            let selected = state.page == page
-            Button {
-              state.page = page
-              navigationFocused = true
-            } label: {
-              HStack(spacing: 9) {
-                Image(systemName: page.symbol)
-                  .font(.system(size: 13.5, weight: .medium))
-                  .frame(width: 18)
-                  .foregroundStyle(
-                    selected ? DesignTokens.Text.accent.color : DesignTokens.Text.secondary.color
-                  )
-                  .accessibilityHidden(true)
-                Text(page.rawValue)
-                  .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                  .foregroundStyle(
-                    selected ? DesignTokens.Text.primary.color : DesignTokens.Text.secondary.color
-                  )
-                  .fixedSize()
-                Spacer(minLength: 0)
-              }
-              .frame(height: 32).padding(.leading, 11).padding(.trailing, 10)
-              .background {
-                if selected {
-                  navShape
-                    .fill(DesignTokens.Fill.rowSelected.color)
-                    .overlay(
-                      navShape.strokeBorder(DesignTokens.Stroke.selectedRim.color, lineWidth: 0.5)
-                    )
-                    .overlay(alignment: .leading) {
-                      Capsule()
-                        .fill(DesignTokens.Semantic.accent.color)
-                        .frame(width: 2.5, height: 16)
-                        .padding(.leading, 1.5)
-                    }
-                }
-              }
-              .contentShape(Rectangle())
-            }
-            .buttonStyle(SidebarRowStyle(radius: DesignTokens.Radius.control))
-            .focusable(false)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-          }
-        }
-        .padding(.horizontal, 10)
-        .focusable()
-        .focused($navigationFocused)
-        .onMoveCommand { direction in
-          guard direction == .up || direction == .down,
-            let index = SettingsPage.allCases.firstIndex(of: state.page)
-          else { return }
-          let next = index + (direction == .up ? -1 : 1)
-          guard SettingsPage.allCases.indices.contains(next) else { return }
-          state.page = SettingsPage.allCases[next]
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("设置分类")
-        .accessibilityValue(state.page.rawValue)
-        .onAppear { navigationFocused = state.page != .profiles }
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .background(DesignTokens.Surface.elevatedSide.color)
-      .navigationSplitViewColumnWidth(min: 178, ideal: 184, max: 184)
-      .toolbar(removing: .sidebarToggle)
-    } detail: {
+    HStack(spacing: 0) {
+      navigation
       VStack(alignment: .leading, spacing: 0) {
         HStack(spacing: 8) {
           Text(state.page.rawValue)
-            .font(.system(size: 18, weight: .semibold))
-            .foregroundStyle(DesignTokens.Text.primary.color)
+            .font(.system(size: 17, weight: .semibold))
             .fixedSize()
             .accessibilityAddTraits(.isHeader)
           Spacer(minLength: 8)
           if state.page == .quotas { QuotaPreview(preferences: state.quotas) }
         }
-        .frame(height: 34)
-        .padding(.horizontal, 24)
-        .padding(.top, 4)
-        .padding(.bottom, 6)
+        .frame(height: 56)
+        .padding(.horizontal, 30)
+        .padding(.bottom, 11)
         detail
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .background(DesignTokens.Surface.canvas.color)
+      .background(Theme.settingsBody.color)
     }
-    .navigationSplitViewStyle(.balanced)
+    .foregroundStyle(DesignTokens.Text.primary.color)
     .tint(DesignTokens.Semantic.accent.color)
+  }
+
+  private var navigation: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      // Leave the title-bar controls and drag region clear.
+      if let marker = instance.marker {
+        Text(marker).font(.system(size: 11, weight: .semibold)).monospacedDigit()
+          .foregroundStyle(DesignTokens.Semantic.testMarker.color)
+          .padding(.leading, 20).frame(height: 20)
+      }
+      VStack(alignment: .leading, spacing: 2) {
+        ForEach(SettingsPage.allCases) { page in
+          if page == .general || page == .profiles || page == .shortcuts {
+            Text(page == .general ? "应用" : page == .profiles ? "工作区" : "帮助")
+              .font(.system(size: 11, weight: .semibold))
+              .foregroundStyle(DesignTokens.Text.tertiary.color)
+              .padding(.horizontal, 11).frame(height: 22)
+              .padding(.top, page == .general ? 0 : 14)
+              .accessibilityAddTraits(.isHeader)
+          }
+          navigationButton(page)
+        }
+      }
+      .padding(.horizontal, 10)
+      .focusable()
+      .focused($navigationFocused)
+      .onMoveCommand { direction in
+        guard direction == .up || direction == .down,
+          let index = SettingsPage.allCases.firstIndex(of: state.page)
+        else { return }
+        let next = index + (direction == .up ? -1 : 1)
+        guard SettingsPage.allCases.indices.contains(next) else { return }
+        state.page = SettingsPage.allCases[next]
+      }
+      .accessibilityElement(children: .contain)
+      .accessibilityLabel("设置分类")
+      .accessibilityValue(state.page.rawValue)
+      .onAppear { navigationFocused = state.page != .profiles }
+    }
+    .padding(.top, instance.marker == nil ? 67 : 47)
+    .frame(width: 184)
+    .frame(maxHeight: .infinity, alignment: .topLeading)
+    .background(DesignTokens.Surface.chrome.color)
+    .overlay(alignment: .trailing) {
+      Rectangle().fill(DesignTokens.Stroke.hairline.color).frame(width: 1)
+    }
+  }
+
+  private func navigationButton(_ page: SettingsPage) -> some View {
+    let selected = state.page == page
+    return Button {
+      state.page = page
+      navigationFocused = true
+    } label: {
+      HStack(spacing: 9) {
+        Image(systemName: page.symbol).font(.system(size: 13.5, weight: .medium))
+          .frame(width: 17)
+          .foregroundStyle(
+            selected ? DesignTokens.Text.accent.color : DesignTokens.Text.secondary.color
+          )
+          .accessibilityHidden(true)
+        Text(page.rawValue)
+          .font(.system(size: 13, weight: selected ? .semibold : .medium))
+          .foregroundStyle(
+            selected ? DesignTokens.Text.selected.color : DesignTokens.Text.primary.color
+          )
+          .fixedSize()
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, 10).frame(height: 34)
+      .background {
+        if selected {
+          RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .fill(DesignTokens.Fill.currentSession.color)
+        }
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(SidebarRowStyle(radius: 7))
+    .focusable(false)
+    .accessibilityAddTraits(selected ? .isSelected : [])
   }
 
   @ViewBuilder private var detail: some View {
@@ -227,119 +229,103 @@ struct WorkspaceSettings: View {
     case .profiles:
       PresetEditor(view: editor)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.horizontal, 22).padding(.bottom, 14)
-    case .appearance:
-      AppearanceSettings(state: state)
-    case .terminal:
-      TerminalSettings(state: state)
-    case .quotas:
-      QuotaSettings(state: state)
+        .padding(.horizontal, 30).padding(.bottom, 16)
+    case .appearance: AppearanceSettings(state: state)
+    case .terminal: TerminalSettings(state: state)
+    case .quotas: QuotaSettings(state: state)
     case .shortcuts:
       ScrollView {
         WorkspaceShortcutGuide(inSettings: true)
           .frame(maxWidth: .infinity)
       }
     default:
-      Form { rows }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .id(state.page)
+      SettingsPageContent { rows }.id(state.page)
     }
   }
 
   @ViewBuilder private var rows: some View {
     switch state.page {
     case .general:
-      Section("会话") {
-        HStack {
-          SettingCaption("新建会话", "⌘N 使用默认预设，⇧⌘N 可临时选择。")
-          Spacer()
+      SettingsGroup {
+        SettingRow("新建会话", "⌘N 使用默认预设，⇧⌘N 临时选择。", divided: true) {
           Button("管理预设") { state.page = .profiles }
         }
-        HStack {
-          SettingCaption(
-            "Agent 退出后",
-            state.autoArchive
-              ? "后续退出的 Agent 会在后台任务结束后移入历史。按 ⌘Y 可重新打开。"
-              : "主屏有内容时保留最后画面。按 ⌘W 移入历史。")
-          Spacer(minLength: 8)
-          Picker("Agent 退出后", selection: $state.autoArchive) {
-            Text("显示结束页").tag(false)
-            Text("自动移入历史").tag(true)
-          }
-          .labelsHidden().pickerStyle(.segmented).frame(width: 202)
+        SettingRow("Agent 退出后") {
+          SettingSegments(
+            "Agent 退出后", [(false, "显示结束页"), (true, "自动移入历史")], selection: $state.autoArchive)
         }
       }
-      Section("工作区") {
-        HStack {
-          SettingCaption("键盘操作", "在主窗口按 ⌘/ 也可以查看。")
-          Spacer()
-          Button("查看快捷键") { state.page = .shortcuts }
-        }
-      }
+      Text(
+        state.autoArchive
+          ? "后台任务结束后移入历史。按 ⌘Y 可重新打开。"
+          : "主屏有内容时保留最后画面。按 ⌘W 移入历史。"
+      )
+      .font(.system(size: 12)).foregroundStyle(DesignTokens.Text.secondary.color)
     case .companion:
-      Section {
-        Toggle(isOn: $state.showsCompanion) {
-          SettingCaption("显示伙伴", "点小卷查看「此刻」。隐藏后暂停伙伴提醒和完成计数。")
-        }.toggleStyle(.switch).accessibilityLabel("显示伙伴")
-        CompanionStyleEditor(style: $state.companionStyle).disabled(!state.showsCompanion)
-        Toggle(isOn: $state.motion) {
-          SettingCaption("伙伴动效", "右键可开启自由漫游。输入、滚动、低电量或减少动态时静止。")
-        }.toggleStyle(.switch).accessibilityLabel("伙伴动效").disabled(!state.showsCompanion)
+      SettingsGroup {
+        SettingRow("显示伙伴", "隐藏后暂停伙伴提醒和完成计数。", divided: true) {
+          Toggle("显示伙伴", isOn: $state.showsCompanion).labelsHidden().toggleStyle(.switch)
+        }
+        CompanionStyleEditor(style: $state.companionStyle)
+          .padding(.vertical, 8).disabled(!state.showsCompanion)
+        SettingRow("伙伴动效", "右键可漫游。输入、滚动、低电量或减少动态时静止。") {
+          Toggle("伙伴动效", isOn: $state.motion).labelsHidden().toggleStyle(.switch)
+        }.disabled(!state.showsCompanion)
       }
-      Section("可选提醒") {
-        Toggle(isOn: $state.reminders.breaks) {
-          SettingCaption("作息提醒", "窗口连续在前台 3 小时后，下一次工作区更新时提醒休息。")
-        }.accessibilityLabel("作息提醒")
-        Toggle(isOn: $state.reminders.recap) {
-          SettingCaption("昨日回顾", "昨天有完成记录时，今天首次打开工作区会看到完成轮数。")
-        }.accessibilityLabel("昨日回顾")
-      }.toggleStyle(.switch).disabled(!state.showsCompanion)
+      SettingsGroup("可选提醒") {
+        SettingRow("作息提醒", "窗口连续在前台 3 小时后，下次工作区更新时提醒。", divided: true) {
+          Toggle("作息提醒", isOn: $state.reminders.breaks).labelsHidden().toggleStyle(.switch)
+        }
+        SettingRow("昨日回顾", "昨天有完成记录时，今天首次打开工作区显示完成轮数。") {
+          Toggle("昨日回顾", isOn: $state.reminders.recap).labelsHidden().toggleStyle(.switch)
+        }
+      }.disabled(!state.showsCompanion)
     case .subcalls:
-      Section {
-        Toggle(isOn: state.subcall(\.autoOpen)) {
-          SettingCaption("自动显示详情", "前台会话出现新调用时显示时间线或日志。输入、选取文本或回看时不打断。")
-        }.accessibilityLabel("子调用自动显示详情")
-        Toggle(isOn: state.subcall(\.alerts)) {
-          SettingCaption("后台告警通知", "仅在应用位于后台时提醒，不包含任务或日志正文。")
-        }.accessibilityLabel("子调用后台告警通知")
-      }.toggleStyle(.switch)
+      SettingsGroup {
+        SettingRow("自动显示详情", "前台会话出现新调用时显示时间线或日志。输入、选取文本或回看时不打断。", divided: true) {
+          Toggle("子调用自动显示详情", isOn: state.subcall(\.autoOpen)).labelsHidden().toggleStyle(.switch)
+        }
+        SettingRow("后台告警通知", "仅在应用位于后台时提醒，不包含任务或日志正文。") {
+          Toggle("子调用后台告警通知", isOn: state.subcall(\.alerts)).labelsHidden().toggleStyle(.switch)
+        }
+      }
     case .about:
-      Section {
+      SettingsGroup {
         HStack(spacing: 16) {
           Image("AnyOneMark", bundle: .module).resizable().scaledToFit()
-            .frame(width: 66, height: 66).accessibilityHidden(true)
+            .frame(width: 64, height: 64).accessibilityHidden(true)
           VStack(alignment: .leading, spacing: 5) {
             Text("anyOne").font(.title2.weight(.semibold))
-            Text("Any Agent, One Window.").foregroundStyle(.secondary)
+            Text("Any Agent, One Window.").foregroundStyle(DesignTokens.Text.secondary.color)
           }
-        }.padding(.vertical, 10)
+        }.padding(.vertical, 16)
         let info = Bundle.main.infoDictionary
         if let version = info?["CFBundleShortVersionString"] as? String {
-          #if ANYONE_DISTRIBUTION
-            let build = (info?["CFBundleVersion"] as? String).map { "（构建 \($0)）" } ?? ""
-            LabeledContent("版本", value: version + build)
-          #else
-            LabeledContent("版本", value: version)
-          #endif
+          SettingRow("版本", divided: true) {
+            #if ANYONE_DISTRIBUTION
+              let build = (info?["CFBundleVersion"] as? String).map { "（构建 \($0)）" } ?? ""
+              Text(verbatim: version + build)
+            #else
+              Text(verbatim: version)
+            #endif
+          }
         }
         if let revision = state.sourceRevision {
-          LabeledContent("构建提交") { Text(revision).monospaced().textSelection(.enabled) }
+          SettingRow("构建提交") { Text(revision).monospaced().textSelection(.enabled) }
         }
       }
-      Section("软件更新") {
+      SettingsGroup("软件更新") {
         if instance != .standard {
-          Text("测试实例不检查更新。").foregroundStyle(.secondary)
+          Text("测试实例不检查更新。").foregroundStyle(.secondary).padding(.vertical, 14)
         } else {
           #if ANYONE_DISTRIBUTION
             UpdateControls(updates: updates)
           #else
-            Text("开发版不支持应用内更新。请从 GitHub 下载正式版。").foregroundStyle(.secondary)
+            Text("开发版不支持应用内更新。请从 GitHub 下载正式版。")
+              .foregroundStyle(.secondary).padding(.vertical, 14)
           #endif
         }
-        LabeledContent("版本记录") {
-          Button("在 GitHub 查看…", action: updates.showReleases)
-        }
+        SettingRow("版本记录") { Button("在 GitHub 查看…", action: updates.showReleases) }
       }
     default: EmptyView()
     }
@@ -351,38 +337,16 @@ struct WorkspaceSettings: View {
     @ObservedObject var updates: UpdateMenu
 
     var body: some View {
-      HStack {
-        SettingCaption(
-          "上次检查", updates.lastCheck?.formatted(date: .abbreviated, time: .shortened) ?? "尚未检查")
-        Spacer()
+      SettingRow(
+        "上次检查", updates.lastCheck?.formatted(date: .abbreviated, time: .shortened) ?? "尚未检查",
+        divided: true
+      ) {
         Button("检查更新…", action: updates.check).disabled(!updates.canCheck)
       }
-      Toggle(isOn: Binding(get: { updates.automatic }, set: updates.setAutomatic)) {
-        SettingCaption("自动检查更新", "定期检查新版本。安装和重启前会请你确认。")
-      }.toggleStyle(.switch).accessibilityLabel("自动检查更新")
+      SettingRow("自动检查更新", "定期检查新版本。安装和重启前会请你确认。", divided: true) {
+        Toggle("自动检查更新", isOn: Binding(get: { updates.automatic }, set: updates.setAutomatic))
+          .labelsHidden().toggleStyle(.switch)
+      }
     }
   }
 #endif
-
-struct SettingCaption: View {
-  let title: String
-  let explanation: String
-
-  init(_ title: String, _ explanation: String) {
-    self.title = title
-    self.explanation = explanation
-  }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 3) {
-      Text(title)
-        .font(.system(size: 13, weight: .medium))
-        .foregroundStyle(DesignTokens.Text.primary.color)
-      Text(explanation)
-        .font(.system(size: 11.5))
-        .foregroundStyle(DesignTokens.Text.secondary.color)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-    .padding(.vertical, 4)
-  }
-}

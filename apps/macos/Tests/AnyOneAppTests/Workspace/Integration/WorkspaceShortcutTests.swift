@@ -108,12 +108,10 @@ extension WorkspaceIntegrationTests {
         fromSubcall: true)
       controller.showPicker(picker, at: clicked.bounds, in: clicked, edge: .minY)
       let current = try #require(panel(LaunchPopover.self, in: controller))
-      let pickerPanel = try #require(panel(NSPopover.self, in: current))
-      pickerPanel.animates = false
       clicked.focus()
       try #require(window.firstResponder === reader)
       #expect(window.handleLogEscape?() == false)
-      let host = try #require(pickerPanel.contentViewController?.view)
+      let host = current.host
       let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
       host.addSubview(field)
       try #require(host.window?.makeFirstResponder(field) == true)

@@ -422,6 +422,8 @@ pub struct AnyoneWorkspaceSession {
     pub recovery_confirmation: bool,
     /// The process was attached without a verifiable launch snapshot.
     pub adopted: bool,
+    /// Only a capability. No excerpt, vendor path or vendor ID is in the snapshot.
+    pub can_excerpt: bool,
     pub visible: bool,
     pub displaced: bool,
     /// Unix epoch milliseconds.
@@ -666,6 +668,36 @@ pub enum AnyoneWorkspaceEventKind {
     AnyoneWorkspaceNotification = 6,
     AnyoneWorkspaceSubcallLog = 7,
     AnyoneWorkspaceSubcallTimeline = 8,
+    AnyoneWorkspaceExcerpt = 9,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnyoneExcerptStatus {
+    AnyoneExcerptReady = 0,
+    AnyoneExcerptMissing = 1,
+    AnyoneExcerptDenied = 2,
+    AnyoneExcerptChanged = 3,
+    AnyoneExcerptInvalid = 4,
+    AnyoneExcerptTooLong = 5,
+    AnyoneExcerptUnavailable = 6,
+}
+
+#[repr(C)]
+pub struct AnyoneExcerptTurn {
+    /// Unix milliseconds, or zero if the transcript supplied no time.
+    pub time_ms: i64,
+    pub prompt: AnyoneText,
+    /// Empty for a question without a verified visible reply.
+    pub reply: AnyoneText,
+}
+
+#[repr(C)]
+pub struct AnyoneExcerpt {
+    pub status: AnyoneExcerptStatus,
+    /// Newest first. A non-ready status always revokes the displayed body.
+    pub turns: *const AnyoneExcerptTurn,
+    pub count: usize,
 }
 
 #[repr(u32)]
@@ -772,7 +804,7 @@ pub struct AnyoneWorkspaceEvent {
     pub snapshot: *const AnyoneWorkspaceSnapshot,
     /// Command and warning status/category.
     pub status: AnyoneStatus,
-    /// Command only. A result can arrive before the enqueuing call returns.
+    /// Command or excerpt. A result can arrive before the enqueuing call returns.
     pub request: u64,
     pub outcome: AnyoneWorkspaceOutcome,
     /// LaunchReview only. Reply to this request once with resolve_launch.
@@ -805,6 +837,8 @@ pub struct AnyoneWorkspaceEvent {
     pub notification_run_us: i64,
     /// FilePreview command only. All nested data is borrowed for this callback.
     pub preview: *const AnyoneFilePreview,
+    /// Only for AnyoneWorkspaceExcerpt. Borrowed by this callback only.
+    pub excerpt: *const AnyoneExcerpt,
 }
 
 /// True for an explicit, nonempty ANYONE_HOME. No file or process queries.
@@ -851,7 +885,8 @@ pub unsafe extern "C" fn anyone_workspace_open(
 }
 
 /// Synchronously calls back once with a fixed snapshot (variants 0 to 3)
-/// or session/subcall notification (4 or 5) or file preview (6 or 7).
+/// or session/subcall notification (4 or 5), file preview (6 or 7),
+/// or excerpt (8 ready, 9 withdrawn, 10 empty).
 /// No I/O or workspace state;
 /// checks that the Swift side decodes this header's layout. As for a live
 /// update, the event, its arrays and all nested strings are borrowed only
@@ -1112,6 +1147,68 @@ pub unsafe extern "C" fn anyone_workspace_validate_directory(
             ws.validate_directory(project_id, workspace::path(cwd)?)
         })
     }
+}
+
+/// Request a bounded excerpt of the current primary run. A successful
+/// delivery can be followed by a revocation with the same request ID.
+/// A new request replaces any previous read for this workspace.
+///
+/// # Safety
+/// Pass a live workspace or NULL and writable request output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_read_excerpt(
+    ws: *const AnyoneWorkspace,
+    uuid: AnyoneUuid,
+    run_us: i64,
+    core_id: u64,
+    request: *mut u64,
+) -> AnyoneStatus {
+    // SAFETY: the caller lends the handle and writable output for this call.
+    unsafe {
+        workspace::submit(ws, request, |ws| {
+            if run_us <= 0 || core_id == 0 {
+                return Err(state::Error::Invalid);
+            }
+            ws.read_excerpt(uuid.into(), run_us, core_id)
+        })
+    }
+}
+
+/// Lock-free final check before showing or copying a delivered body.
+///
+/// # Safety
+/// Pass a live workspace or NULL, excluding concurrent close/free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_excerpt_current(
+    ws: *const AnyoneWorkspace,
+    request: u64,
+) -> bool {
+    if ws.is_null() || !ws.is_aligned() {
+        return false;
+    }
+    // SAFETY: the handle is live and immutably borrowed for this call.
+    unsafe { &(*ws).workspace }.excerpt_is_current(request)
+}
+
+/// Withdraw a particular read and its file watch. An older ID cannot
+/// withdraw a newer request. Discard late callbacks on the receiving side.
+///
+/// # Safety
+/// Pass a live workspace or NULL, excluding concurrent close/free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn anyone_workspace_withdraw_excerpt(
+    ws: *const AnyoneWorkspace,
+    request: u64,
+) {
+    boundary(
+        (),
+        AssertUnwindSafe(|| {
+            if !ws.is_null() && ws.is_aligned() {
+                // SAFETY: the caller keeps this checked handle alive for the call.
+                unsafe { &(*ws).workspace }.withdraw_excerpt(request);
+            }
+        }),
+    );
 }
 
 /// Searches archived sessions by project, title, agent or launch model.

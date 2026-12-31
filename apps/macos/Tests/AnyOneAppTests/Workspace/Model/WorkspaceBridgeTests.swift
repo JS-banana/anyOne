@@ -191,7 +191,30 @@ import UserNotifications
   @Test func rejectsAMissingCallbackOrAnUnknownVariant() {
     let invalid = UInt32(AnyoneInvalidArgument.rawValue)
     #expect(anyone_workspace_sample(0, nil, nil) == invalid)
-    #expect(anyone_workspace_sample(8, { _, _ in Issue.record("called back") }, nil) == invalid)
+    #expect(anyone_workspace_sample(11, { _, _ in Issue.record("called back") }, nil) == invalid)
+  }
+
+  @Test @MainActor func excerptCopiesBorrowedTextAndDeliversRevocationSeparately() async throws {
+    var packets = [(UInt64, WorkspaceExcerpt)]()
+    let callbacks = WorkspaceCallbacks(io: TerminalEvents(), commands: .main) { update in
+      if case .excerpt(let token, let body) = update { packets.append((token, body)) }
+    }
+    let context = Unmanaged.passUnretained(callbacks).toOpaque()
+    for variant: UInt32 in [8, 9, 10] {
+      #expect(anyone_workspace_sample(variant, onWorkspaceEvent, context) == AnyoneOk.rawValue)
+    }
+    withExtendedLifetime(callbacks) {}
+    await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+    try #require(packets.count == 3)
+    #expect(packets.map(\.0) == [.max - 9, .max - 9, 82])
+    #expect(
+      packets[0].1
+        == .ready([
+          .init(date: nil, prompt: "  原文\n第二行  ", reply: nil),
+          .init(date: Date(timeIntervalSince1970: 1_800_000_001), prompt: "test", reply: "答复"),
+        ]))
+    #expect(packets[1].1 == .changed && packets[2].1 == .ready([]))
+    #expect(WorkspaceExcerpt(AnyoneExcerpt(status: 0, turns: nil, count: 4)) == .invalid)
   }
 
   @Test @MainActor func previewIsCopiedBeforeTheBorrowedCallbackReturns() async throws {
@@ -287,6 +310,7 @@ import UserNotifications
     // The core flips this otherwise constant flag on one row of variant 2.
     if variant == 2 {
       sessions[1].verifyingExit = false
+      sessions[1].canExcerpt = true
       sessions[1].usage.observedModel = "3p-sample"
       sessions[1].usage.quotaPartner = true
     }

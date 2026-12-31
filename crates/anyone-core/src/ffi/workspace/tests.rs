@@ -1731,6 +1731,7 @@ fn workspace_session_exposes_observed_usage_during_callback() {
             last_error: None,
             recovery_confirmation: false,
             adopted: false,
+            can_excerpt: false,
             visible: false,
             displaced: false,
             created_at: 1,

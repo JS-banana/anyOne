@@ -602,6 +602,42 @@ extension WorkspaceIntegrationTests {
     }
   }
 
+  @Test @MainActor func lateLaunchAndFailureCannotTakeFocusFromTheSameTerminal() async throws {
+    let native = VisibleWorkspaceWindow(
+      contentRect: .init(x: 0, y: 0, width: 1000, height: 720),
+      styleMask: .titled, backing: .buffered, defer: false)
+    try await withWorkspaceWindow(nativeWindow: native) { main, workspace, project, shell, _ in
+      let create = WorkspaceRuntime.Command.createSession(
+        projectID: project.id, profileID: shell.id)
+      guard case .session(let first) = try await submit(create, to: workspace) else {
+        throw WorkspaceTestError.unexpectedOutcome
+      }
+      main.selectSession(first)
+      let terminal = try #require(main.terminal)
+      try await poll { terminal.hasUsableWorkspaceBinding }
+      let finish = main.trackSessionCreation(in: project.id)
+      let another = try await submit(create, to: workspace)
+      native.noteWorkspaceInteraction()
+      finish(.success(another))
+      #expect(main.selection == first && native.firstResponder === terminal)
+      let failure = main.trackSessionCreation(in: project.id)
+      native.noteWorkspaceInteraction()
+      failure(.failure(.stopped))
+      #expect(
+        native.attachedSheet == nil
+          && main.sidebarState.launchFailure?.contains(project.name) == true)
+      let later = main.trackSessionCreation(in: project.id)
+      main.openFind()
+      later(.success(another))
+      #expect(main.selection == first && !main.findBar.isHidden)
+      main.findBar.dismiss(restoreFocus: true)
+      let disabled = main.trackSessionCreation(in: project.id)
+      native.key = false
+      disabled(.success(another))
+      #expect(main.selection == first)
+    }
+  }
+
   @Test @MainActor func finishingCreationPreservesALaterSessionSelection() async throws {
     try await withWorkspaceWindow { window, workspace, project, preset, cwd in
       let first = try await submit(

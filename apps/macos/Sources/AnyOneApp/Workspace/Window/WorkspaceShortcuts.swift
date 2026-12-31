@@ -168,6 +168,12 @@ extension MainWindow: NSMenuItemValidation {
         }
         if pickingProfile {
           menuItem.title = "关闭启动面板"
+        } else if panels.open[.excerpt] != nil {
+          menuItem.title = "关闭最近消息"
+        } else if panels.open[.history] != nil {
+          menuItem.title = "关闭历史会话"
+        } else if !findBar.isHidden {
+          menuItem.title = "关闭查找"
         } else if panels.open[.changes] != nil {
           menuItem.title = "关闭改动清单"
         } else if panels.open[.activity] != nil {
@@ -207,9 +213,14 @@ extension MainWindow: NSMenuItemValidation {
   }
 
   private func canPerform(_ action: WorkspaceShortcut.Action) -> Bool {
-    if pickingProfile || panels.open[.activity] != nil || panels.open[.changes] != nil {
-      return action == .close
+    // ⌘W belongs to the open panel even when it shares the terminal's window.
+    let list = pickingProfile || panels.open[.activity] != nil || panels.open[.changes] != nil
+    if action == .close,
+      list || panels.open[.history] != nil || panels.open[.excerpt] != nil || !findBar.isHidden
+    {
+      return !isComposing && window.attachedSheet == nil
     }
+    if list && action != .history && action != .find && action != .choosePreset { return false }
     let historyShortcut = action == .history || action == .reopenLatest
     guard window.attachedSheet == nil,
       window.isKeyWindow || (historyShortcut && historyHasKeyWindow)
@@ -227,7 +238,7 @@ extension MainWindow: NSMenuItemValidation {
       return terminal != nil && terminalFont.applying(change) != terminalFont
     case .newSession: return currentProject != nil && defaultProfile != nil
     case .newTerminal: return snapshotValue != nil
-    case .choosePreset: return snapshotValue != nil
+    case .choosePreset: return snapshotValue != nil && !isComposing
     case .select(let number):
       return !isComposing
         && WorkspacePresentation.numberedSession(number, in: visibleSessionIDs) != nil
@@ -238,8 +249,8 @@ extension MainWindow: NSMenuItemValidation {
       return fileReading != nil || subcallDrawerHasFocus
         || selectedSession.flatMap { closeAction(for: $0) } != nil
     case .changes: return canOpenDirectoryPanel && selectedGitProject != nil
-    case .reopenLatest: return canReopenLatest
-    case .history: return true
+    case .reopenLatest: return canReopenLatest && !isComposing
+    case .history: return !isComposing
     case .addProject, .sidebar, .shortcuts: return true
     }
   }
@@ -279,6 +290,12 @@ extension MainWindow: NSMenuItemValidation {
     case .close:
       if pickingProfile {
         closePicker()
+      } else if panels.open[.excerpt] != nil {
+        panels.close(.excerpt)
+      } else if panels.open[.history] != nil {
+        panels.close(.history)
+      } else if !findBar.isHidden {
+        findBar.dismiss(restoreFocus: true)
       } else if panels.open[.changes] != nil {
         panels.close(.changes)
       } else if panels.open[.activity] != nil {

@@ -107,6 +107,7 @@ final class WorkspaceCallbacks: Sendable {
   enum Update: Sendable {
     case snapshot(WorkspaceSnapshot)
     case systemMetrics(WorkspaceSnapshot.SystemMetrics)
+    case excerpt(UInt64, WorkspaceExcerpt)
     case result(UInt64, Result<WorkspaceOutcome, WorkspaceError>)
     case subcallLog(WorkspaceSubcallLog)
     case subcallTimeline(WorkspaceSubcallTimeline)
@@ -199,6 +200,10 @@ final class WorkspaceCallbacks: Sendable {
           WorkspaceError(status: borrowed.status, detail: copy(borrowed.error_detail)))
       }
       copied = .result(borrowed.request, result)
+    case AnyoneWorkspaceExcerpt.rawValue:
+      guard borrowed.request != 0 else { return }
+      copied = .excerpt(
+        borrowed.request, borrowed.excerpt.map { WorkspaceExcerpt($0.pointee) } ?? .invalid)
     case UInt32(AnyoneWorkspaceWarning.rawValue):
       let uuid = borrowed.has_uuid ? UUID(uuid: borrowed.uuid.bytes) : nil
       copied = .diagnostic(.warning(WorkspaceError(status: borrowed.status), uuid))
@@ -461,6 +466,7 @@ final class WorkspaceRuntime {
   private(set) var terminalRuntime: TerminalRuntime?
   private(set) var snapshot: WorkspaceSnapshot?
   private var pending: [UInt64: Completion] = [:]
+  private var excerpt: (request: UInt64, receive: @MainActor (WorkspaceExcerpt) -> Void)?
   private var observers: [UUID: (WorkspaceSnapshot) -> Void] = [:]
   private(set) var mouseModes: [UInt64: TerminalMouseMode] = [:]
   var terminalEvent: ((WorkspaceIO.Event) -> Void)?
@@ -548,6 +554,33 @@ final class WorkspaceRuntime {
     _ = anyone_workspace_withdraw_notification(handle.raw, visit, &request)
   }
 
+  // Only enqueues an ID-checked read. On the main actor registration always
+  // precedes delivery, even if the worker responds before this call returns.
+  func readExcerpt(
+    for session: WorkspaceSnapshot.Session,
+    receive: @escaping @MainActor (WorkspaceExcerpt) -> Void
+  ) -> UInt64? {
+    guard let handle, session.canExcerpt, let core = session.coreID else { return nil }
+    if let excerpt { withdrawExcerpt(excerpt.request) }
+    var request: UInt64 = 0
+    let status = anyone_workspace_read_excerpt(
+      handle.raw, AnyoneUuid(bytes: session.id.uuid), session.runUS, core, &request)
+    guard status == AnyoneOk.rawValue, request != 0 else { return nil }
+    excerpt = (request, receive)
+    return request
+  }
+
+  func excerptIsCurrent(_ request: UInt64) -> Bool {
+    guard let handle, excerpt?.request == request else { return false }
+    return anyone_workspace_excerpt_current(handle.raw, request)
+  }
+
+  func withdrawExcerpt(_ request: UInt64) {
+    guard let handle, excerpt?.request == request else { return }
+    excerpt = nil
+    anyone_workspace_withdraw_excerpt(handle.raw, request)
+  }
+
   func submit(_ command: Command, completion: Completion? = nil) {
     guard let handle else {
       completion?(.failure(.stopped))
@@ -592,6 +625,7 @@ final class WorkspaceRuntime {
   /// explicit shutdown also disconnects once the last borrowed runtime ends.
   func shutdown() async {
     guard let handle else { return }
+    if let excerpt { withdrawExcerpt(excerpt.request) }
     terminalRuntime = nil
     self.handle = nil
     terminalEvent = nil
@@ -652,6 +686,10 @@ final class WorkspaceRuntime {
     case .systemMetrics(let metrics):
       snapshot?.system = metrics
       onSystemMetrics?(metrics)
+    case .excerpt(let request, let body):
+      guard let excerpt, excerpt.request == request else { return }
+      if case .ready = body, !excerptIsCurrent(request) { return }
+      excerpt.receive(body)
     case .result(let id, let outcome):
       let completion = pending.removeValue(forKey: id)
       // Creation decisions belong to the originating window selection.

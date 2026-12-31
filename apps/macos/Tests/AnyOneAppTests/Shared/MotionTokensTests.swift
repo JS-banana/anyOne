@@ -18,15 +18,16 @@ struct MotionTokensTests {
     #expect(MotionTokens.ambientFrameRate.maximum <= 30)
   }
 
-  @Test func concentricRadiiMatchInsets() {
+  @Test func projectAndSessionGeometryLeaveRoomForTheConnector() {
     #expect(
-      DesignTokens.Radius.card - DesignTokens.SidebarGeometry.sessionInset
+      DesignTokens.Radius.card - 4
         == DesignTokens.Radius.row)
     typealias Layout = DesignTokens.SidebarGeometry
     // Selection should span the row while the rail still connects to the mark.
     #expect(Layout.sessionInset == 6)
-    #expect(SidebarAppearance.sessionIconInset == Layout.trunkInList + Layout.elbowWidth + 1)
-    #expect(Layout.sessionInset + SidebarAppearance.sessionIconInset <= 27)
+    #expect(SidebarAppearance.sessionIconInset == Layout.trunkInList + Layout.elbowWidth + 3)
+    #expect(
+      SidebarAppearance.inset + Layout.sessionInset + SidebarAppearance.sessionIconInset == 45)
     #expect(Layout.trunkInList > Layout.selectionBarWidth + 4)
     #expect(Layout.subcallTrunkInList == SidebarAppearance.sessionIconInset + Layout.iconSize / 2)
     #expect(Layout.subcallDepthIndent <= 18)
@@ -35,13 +36,37 @@ struct MotionTokensTests {
         .subcallIconSize / 2)
   }
 
-  @Test func projectActionsStayLegibleWithoutHover() {
-    let ink = DesignTokens.Text.secondary
-    for active in [true, false] {
-      let base = active ? DesignTokens.Surface.cardHeaderActive : DesignTokens.Surface.cardHeader
-      let alpha = SidebarAppearance.actionOpacity(active: active)
-      for (fg, bg) in [(ink.dark, base.dark), (ink.light, base.light)] {
-        #expect(contrastRatio(blend(fg, over: bg, alpha: alpha), bg) >= 3)
+  @Test func projectActionsAndSelectedTextStayLegible() {
+    func color(_ tone: DesignTokens.Tone, dark: Bool, high: Bool) -> UInt32 {
+      dark ? (high ? tone.darkHC : tone.dark) : (high ? tone.lightHC : tone.light)
+    }
+    for dark in [true, false] {
+      for high in [true, false] {
+        func value(_ tone: DesignTokens.Tone) -> UInt32 { color(tone, dark: dark, high: high) }
+        let icon = value(DesignTokens.Semantic.action)
+        #expect(contrastRatio(value(DesignTokens.Text.onAccent), icon) >= 4.5)
+        let overlay = value(DesignTokens.Surface.elevated)
+        let tint = value(DesignTokens.Surface.launcherTint)
+        for alpha in [0.0, 0.08] {
+          let surface = blend(tint, over: overlay, alpha: alpha)
+          let options = blend(tint, over: surface, alpha: 0.04)
+          #expect(contrastRatio(value(DesignTokens.Text.secondary), options) >= 4.5)
+          #expect(contrastRatio(icon, blend(icon, over: options, alpha: 0.09)) >= 4.5)
+        }
+        for base in [DesignTokens.Surface.cardHeaderActive, DesignTokens.Surface.cardHeader] {
+          for opacity in [0.0, 0.07, 0.12, 0.16, 0.24, 0.27] {
+            let bg = blend(icon, over: value(base), alpha: opacity)
+            #expect(contrastRatio(icon, bg) >= 3)
+          }
+        }
+        let selected = value(DesignTokens.Fill.currentSession)
+        for tone in [DesignTokens.Text.selected, DesignTokens.Text.selectedDetail] {
+          for opacity in [0.0, 0.05, 0.095] {
+            let fg = blend(value(DesignTokens.Fill.rowPressed), over: value(tone), alpha: opacity)
+            let bg = blend(value(DesignTokens.Fill.rowPressed), over: selected, alpha: opacity)
+            #expect(contrastRatio(fg, bg) >= 4.5)
+          }
+        }
       }
     }
   }

@@ -14,9 +14,9 @@ anyOne/
 │   ├── anyone-core/              # Rust 核心：全部业务逻辑，编成静态库链接进 App（模块约束见 03 §2.2）
 │   │   ├── src/vt/               # libghostty-vt 封装：终端回调、渲染帧、键盘与鼠标编码、选区、查找、模式恢复
 │   │   ├── src/io/               # 单 IO 线程：kqueue、守护进程客户端、挂接回放与重连
-│   │   ├── src/state/            # state 线程：工作区、状态机、启动与恢复、关闭与历史、子调用、转录、git 改动、伙伴事件
+│   │   ├── src/state/            # state 线程：工作区、状态机、启动与恢复、关闭与历史、子调用、转录与摘录撤回、git 改动、伙伴事件
 │   │   ├── src/store/            # SQLite：表与迁移、额度、转录游标
-│   │   ├── src/agents/           # 各家 CLI 的启动与恢复参数、厂商 ID、标题与用量解析、tap 注入
+│   │   ├── src/agents/           # 各家 CLI 的启动与恢复参数、厂商 ID、标题与用量解析、按需主转录摘录、tap 注入
 │   │   ├── src/observe/          # libproc 观察：进程树、子调用识别、前台进程、系统指标
 │   │   ├── src/env/              # 登录 shell 环境水合与缓存
 │   │   ├── src/git/              # 只读 Git 探测、工作树清单、单文件预览与统一差异
@@ -31,12 +31,12 @@ anyOne/
 │   │   ├── Terminal/             # 终端视图、键盘、鼠标、粘贴、输入法、查找栏；Render/ 是 Metal 渲染器
 │   │   ├── Workspace/Window/     # 主窗口、顶栏、终端面板、欢迎页、结束页、快捷键
 │   │   ├── Workspace/Sidebar/    # 侧栏、连线与信号、子调用行
-│   │   ├── Workspace/Panels/     # 历史、改动、活动、额度等弹层，单文件预览与 Diff、子调用抽屉与时间线
-│   │   ├── Workspace/Launch/     # 启动选择器
+│   │   ├── Workspace/Panels/     # 历史、活动、额度、改动与只读摘录，单文件预览与 Diff、子调用抽屉与时间线
+│   │   ├── Workspace/Launch/     # 项目启动选择器、预设草稿、悬停与键盘导航
 │   │   ├── Workspace/Model/      # 工作区快照、运行时桥、展示判定
 │   │   ├── Companion/            # 小卷像素舞台、项目引导、提示与「此刻」面板
 │   │   ├── Settings/             # 设置窗口各页、伙伴外观与启动预设表单
-│   │   ├── Shared/               # 主题与 Agent 外观
+│   │   ├── Shared/               # 主题、Agent 外观、搜索框、按钮与动效
 │   │   ├── DevTools/             # --snapshot-ui、--render-fixture 离屏出图
 │   │   └── Marks.xcassets/       # 应用与 Agent 图标（打包脚本引用此路径）
 │   └── Tests/AnyOneAppTests/     # 与 Sources 同名分组；TestSupport/ 是测试辅助

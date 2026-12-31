@@ -8,14 +8,13 @@ enum SidebarAppearance {
   static let projectHeader: CGFloat = DesignTokens.SidebarGeometry.cardHeaderHeight
   static let sessionInset: CGFloat = DesignTokens.SidebarGeometry.sessionInset
   static let sessionIconInset = DesignTokens.SidebarGeometry.iconLeading
-  // Keep the terminal and menu visibly actionable before the first hover.
-  static func actionOpacity(active: Bool) -> Double { active ? 0.78 : 0.68 }
 
-  static func inset(for width: CGFloat) -> CGFloat { width < 280 ? 8 : 10 }
+  static let inset: CGFloat = 9
+  static let compactWidth: CGFloat = 280
 
   private static let folderColors = [
-    DesignTokens.Semantic.success, DesignTokens.Semantic.running, DesignTokens.Semantic.accent,
-    DesignTokens.Semantic.pi, DesignTokens.Semantic.waiting,
+    DesignTokens.Semantic.action, DesignTokens.Semantic.project, DesignTokens.Semantic.pi,
+    DesignTokens.Semantic.waiting, DesignTokens.Semantic.success,
   ]
   static func folderColor(_ id: Int64) -> Color {
     folderColors[Int(id.magnitude % UInt64(folderColors.count))].color
@@ -122,5 +121,33 @@ struct SidebarBranch: Shape {
       path.addLine(to: CGPoint(x: x, y: rect.maxY))
     }
     return path
+  }
+}
+
+/// Animate only the first presentation of an actual new session. The
+/// keyboard binding never waits for either the branch or the mark.
+struct SessionArrival: ViewModifier {
+  let enabled: Bool
+  let mark: Bool
+  @State private var settled = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  func body(content: Content) -> some View {
+    let entering = enabled && !settled && !reduceMotion
+    return
+      content
+      .opacity(entering ? 0.15 : 1)
+      .scaleEffect(
+        x: entering && mark ? 0.86 : 1, y: entering ? (mark ? 0.86 : 0.12) : 1,
+        anchor: mark ? .center : .top
+      )
+      .offset(x: entering && mark ? -4 : 0)
+      .onAppear {
+        guard entering else { return }
+        let duration = mark ? MotionTokens.markDuration : MotionTokens.connectorDuration
+        withAnimation(.easeOut(duration: duration).delay(mark ? MotionTokens.markDelay : 0)) {
+          settled = true
+        }
+      }
   }
 }

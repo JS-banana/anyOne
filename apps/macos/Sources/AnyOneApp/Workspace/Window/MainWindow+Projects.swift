@@ -180,14 +180,26 @@ extension MainWindow {
     return alert
   }
 
-  func showProfiles(for project: Int64?, cwd: String? = nil, fromProject: Bool = false) {
+  func showProfiles(
+    for project: Int64?, cwd: String? = nil, fromProject: Bool = false,
+    preferred: WorkspaceSnapshot.Profile? = nil
+  ) {
     guard let view = window.contentView, window.attachedSheet == nil,
       let picker = profilePicker(for: project, cwd: cwd)
     else { return }
+    if let preferred {
+      guard picker.profiles.contains(preferred) else { return }
+      picker.select(preferred.id)
+    }
     if !fromProject, selection == nil, let anchor = welcomePresetButton,
       anchor.window === window, !anchor.isHiddenOrHasHiddenAncestor, !anchor.visibleRect.isEmpty
     {
       showPicker(picker, at: anchor.visibleRect, in: anchor, edge: .minY, project: project)
+    } else if let project, !sidebar.isCollapsed,
+      let anchor = sidebarState.launchAnchors.object(forKey: NSNumber(value: project)),
+      anchor.window === window, !anchor.visibleRect.isEmpty
+    {
+      showPicker(picker, at: anchor.bounds, in: anchor, edge: .maxX, project: project)
     } else if let project, let anchor = visibleProjectAnchor(project) {
       let bounds = anchor.bounds
       let height = min(bounds.height, SidebarAppearance.projectHeader)
@@ -195,7 +207,8 @@ extension MainWindow {
       let rect = NSRect(x: bounds.minX, y: y, width: bounds.width, height: height)
       showPicker(picker, at: rect, in: anchor, edge: .maxX, project: project)
     } else {
-      let y = view.isFlipped ? view.bounds.minY + 40 : view.bounds.maxY - 40
+      let height = WorkspaceToolbarLayout.height
+      let y = view.isFlipped ? view.bounds.minY + height : view.bounds.maxY - height
       let rect = NSRect(x: view.bounds.midX, y: y, width: 1, height: 1)
       showPicker(picker, at: rect, in: view, edge: .minY, project: project)
     }
@@ -253,17 +266,36 @@ extension MainWindow {
         return current.subcallsBySession[session]?.contains { $0.id == id && $0.cwd == cwd } == true
       }
     }
-    picker.onLaunch = { [weak self] choice in
-      self?.closePicker()
-      self?.createFromPreset(choice, destination: destination)
+    if case .project(let id, let root, let cwd) = destination {
+      picker.targetName = snapshot.projects.first(where: { $0.id == id })?.name
+      var seen = Set<Data>()
+      let paths = [cwd, root] + snapshot.sessions.filter { $0.projectID == id }.map(\.cwd)
+      picker.locations = paths.filter { seen.insert(Data($0.utf8)).inserted }
+      picker.onChooseDirectory = { [weak self, weak picker] in
+        guard let self, let picker, let current: LaunchPopover = panels.panel(.launch),
+          current.state === picker
+        else { return }
+        closePicker()
+        projectPlus(id, chooseFolder: true)
+      }
+    }
+    picker.onLaunch = { [weak self, weak picker] choice in
+      guard let self, let picker, !isComposing else { return }
+      let final: PresetDestination
+      if case .project(let id, let root, _) = destination, let path = picker.directory {
+        final = .project(id, root, path)
+      } else {
+        final = destination
+      }
+      closePicker()
+      createFromPreset(choice, destination: final)
     }
     picker.onEdit = { [weak self, weak picker] in
-      let selected = picker?.selected
-      self?.closePicker()
+      let selected = picker?.active
       let id = selected.flatMap { profile in
         self?.snapshotValue?.profiles.contains(profile) == true ? profile.id : nil
       }
-      self?.onOpenSettings?(.profiles(id))
+      self?.openSettings(.profiles(id))
     }
     return picker
   }
@@ -280,14 +312,35 @@ extension MainWindow {
     -> WorkspaceRuntime.Completion
   {
     let revision = revision ?? advanceSelectionRevision()
+    let lastInput = window.lastTerminalInput
+    let key = window.isKeyWindow
+    let projectName = snapshotValue?.projects.first { $0.id == project }?.name
+    sidebarState.launchFailure = nil
     return { [weak self] result in
+      guard let self else { return }
+      let current =
+        self.selectionRevision == revision && self.window.lastTerminalInput == lastInput
+        && (!key || self.window.isKeyWindow) && !self.isComposing && self.findBar.isHidden
+      if !current {
+        // A late permission or rebuild request must be cancelled, including
+        // when the user typed in the same terminal without switching rows.
+        switch result {
+        case .success(.launchReview(let request, _)), .success(.rebuildTerminal(let request)):
+          self.workspace?.submit(.resolveLaunch(request, false))
+        case .failure(let error):
+          // An old request must not present a modal over current input.
+          let target = projectName.map { "「\($0)」" } ?? ""
+          self.sidebarState.launchFailure = "\(target)无法新建会话。\(error.message)"
+        default: break
+        }
+        return
+      }
       switch result {
       case .success(.launchReview(let request, let review)):
-        self?.reviewCreation(request, review, project: project, cwd: cwd, revision: revision)
+        self.reviewCreation(request, review, project: project, cwd: cwd, revision: revision)
       case .success(.rebuildTerminal(let request)):
-        self?.reviewCreation(request, nil, project: project, cwd: cwd, revision: revision)
+        self.reviewCreation(request, nil, project: project, cwd: cwd, revision: revision)
       case .success(.session(let id)):
-        guard let self, self.selectionRevision == revision else { return }
         if let created = self.snapshotValue?.sessions.first(where: { $0.id == id }) {
           guard project == 0 || created.projectID == project else { return }
           self.revealProject(created.projectID)
@@ -298,7 +351,7 @@ extension MainWindow {
           }
         }
         self.selectSession(id, from: .launchResult)
-      case .failure(let error): self?.showCommandError("无法新建会话", error.message)
+      case .failure(let error): self.showCommandError("无法新建会话", error.message)
       default: break
       }
     }

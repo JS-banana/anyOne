@@ -27,6 +27,13 @@ struct UISnapshotTests {
     try #require(process.terminationStatus == EXIT_SUCCESS)
 
     for name in [
+      "workspace-recent.png", "workspace-prompts.png", "workspace-question.png",
+      "workspace-excerpt-empty.png", "workspace-excerpt-denied.png",
+      "workspace-excerpt-changed.png",
+      "workspace-menu.png", "workspace-hover.png", "workspace-edited.png",
+      "workspace-second-hover.png", "workspace-search.png", "workspace-history-project.png",
+      "workspace-idle.png", "workspace-busy.png", "workspace-busy-narrow.png",
+      "workspace-busy-wide.png", "workspace-launch-project.png",
       "workspace.png", "workspace-empty.png", "workspace-empty-compact.png",
       "workspace-connecting.png", "workspace-adopted.png", "workspace-recovery.png",
       "workspace-ended.png",
@@ -67,7 +74,8 @@ struct UISnapshotTests {
       "workspace-paste-warning.png",
       "workspace-isolated-directory.png", "workspace-settings.png", "workspace-settings-error.png",
       "workspace-settings-long.png", "workspace-settings-general.png",
-      "workspace-settings-appearance.png",
+      "workspace-settings-appearance.png", "workspace-settings-general-narrow.png",
+      "workspace-settings-shortcuts-narrow.png", "workspace-settings-subcalls-narrow.png",
       "workspace-settings-terminal.png", "workspace-settings-companion.png",
       "workspace-settings-companion-narrow.png",
       "workspace-settings-shortcuts.png",
@@ -103,12 +111,10 @@ struct UISnapshotTests {
         #expect(image.width == 306 * 2 && (336...800).contains(image.height))
         continue
       }
-      if name == "workspace-activity.png" || name == "workspace-activity-stale.png" {
-        #expect(image.width == 336 * 2 && (480...680).contains(image.height))
-        continue
-      }
-      if name == "workspace-activity-empty.png" {
-        #expect(image.width == 336 * 2 && (160...215).contains(image.height))
+      if ["workspace-activity.png", "workspace-activity-stale.png", "workspace-activity-empty.png"]
+        .contains(name)
+      {
+        #expect(image.width == 398 * 2 && image.height == 396 * 2)
         continue
       }
       if ["workspace-sidebar-499.png", "workspace-sidebar-500.png"].contains(name) {
@@ -121,31 +127,26 @@ struct UISnapshotTests {
         continue
       }
       if name.hasPrefix("workspace-launch") {
-        #expect(image.width == 332 * 2)
-        let points =
-          switch name {
-          case "workspace-launch-empty.png": 110...155
-          // The unavailable-tool warning can wrap to a second line with different system fonts.
-          case "workspace-launch-missing.png", "workspace-launch-node.png": 270...294
-          case "workspace-launch-shell.png": 210...250
-          case "workspace-launch-invalid.png": 275...330
-          case "workspace-launch-search.png": 310...340
-          case "workspace-launch-many.png": 280...310
-          case "workspace-launch-agy.png": 275...310
-          default: 245...280
-          }
-        #expect(points.contains(image.height / 2), "\(name)")
+        let simple = [
+          "workspace-launch-empty.png", "workspace-launch-shell.png",
+          "workspace-launch-project.png",
+        ].contains(name)
+        #expect(image.width == (simple ? 289 : 533) * 2, "\(name)")
+        let height =
+          name == "workspace-launch-empty.png"
+          ? 172 : name == "workspace-launch-many.png" ? 361 : 320
+        #expect(image.height == height * 2, "\(name)")
         continue
       }
       if name.hasPrefix("workspace-settings") || name == "workspace-isolated-settings.png" {
         let compact = name.hasSuffix("-narrow.png")
-        #expect(image.width == (compact ? 760 : 900) * 2)
-        #expect(image.height == (compact ? 568 : 606) * 2)
+        #expect(image.width == (compact ? 760 : 866) * 2)
+        #expect(image.height == (compact ? 568 : 598) * 2)
         continue
       }
       if name == "workspace-shell-agent-narrow.png" {
         #expect(image.width == 240 * 2)
-        #expect(image.height == (900 - 40) * 2)
+        #expect(image.height == (900 - 44) * 2)
         continue
       }
       if [
