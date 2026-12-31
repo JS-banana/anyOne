@@ -294,7 +294,21 @@ struct SidebarFlowTests {
     #expect(SidebarTrack.State(.init(AnyoneReady.rawValue, unread: true)) == .completed)
   }
 
-  @Test func singleFlowFollowsVisibleSelectionThenProjectThenTreeOrder() async throws {
+  @Test func anExpandedParentKeepsTheSameElbowAndTheSpineReachesTheNextRow() {
+    let rect = CGRect(x: 0, y: 0, width: 18, height: 242)
+    let end = SidebarBranch(last: true, elbow: 28).path(in: rect).cgPath
+    let branch = SidebarBranch(last: false, elbow: 28).path(in: rect).cgPath
+    #expect(end.currentPoint == CGPoint(x: 18, y: 28))
+    #expect(branch.currentPoint == CGPoint(x: 0.5, y: rect.maxY))
+    let subcall = SidebarBranch(last: true).path(in: CGRect(x: 0, y: 0, width: 15, height: 40))
+    #expect(subcall.cgPath.currentPoint == CGPoint(x: 15, y: 20))
+  }
+}
+
+extension WorkspaceIntegrationTests {
+  // Each selection change waits for a SwiftUI layout pass. Run these transitions
+  // in sequence with the other window integration tests.
+  @Test @MainActor func singleFlowFollowsVisibleSelectionThenProjectThenTreeOrder() async throws {
     _ = NSApplication.shared
     let first = UUID()
     let owner = UUID()
@@ -362,18 +376,6 @@ struct SidebarFlowTests {
     }
   }
 
-  @Test func anExpandedParentKeepsTheSameElbowAndTheSpineReachesTheNextRow() {
-    let rect = CGRect(x: 0, y: 0, width: 18, height: 242)
-    let end = SidebarBranch(last: true, elbow: 28).path(in: rect).cgPath
-    let branch = SidebarBranch(last: false, elbow: 28).path(in: rect).cgPath
-    #expect(end.currentPoint == CGPoint(x: 18, y: 28))
-    #expect(branch.currentPoint == CGPoint(x: 0.5, y: rect.maxY))
-    let subcall = SidebarBranch(last: true).path(in: CGRect(x: 0, y: 0, width: 15, height: 40))
-    #expect(subcall.cgPath.currentPoint == CGPoint(x: 15, y: 20))
-  }
-}
-
-extension WorkspaceIntegrationTests {
   @Test @MainActor func oneVisibleBranchPulsesUntilInputEvenWhenItsProjectNeedsAttention()
     async throws
   {
